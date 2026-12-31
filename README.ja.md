@@ -116,7 +116,7 @@ GUI では「起動の設定」→「コンテキスト設定」で選べ、「�
 
 - **メモリの追い出し**: 起動のとき、そしてモデルを切り替えるときに 1 回だけ、各アプリの作業用のメモリを Windows に返させて、モデルに回します（Windows。既定で有効）。アプリは閉じません。追い出した量は起動の理由の欄に出ます。設定 `ram_squeeze` で無効にできます（下の「制限と既知の問題」も参照してください）。
 - **会話のキャッシュ**: 会話の続きを速く始めるためのキャッシュ（K/V）は、モデルと同じドライブに置きます。合計の上限は、既定で 20 GiB と、そのドライブの空きの 1 割の小さい方です。長い会話のキャッシュが大きいときは、いちばん大きいキャッシュの 6 倍まで広げます（ドライブの空きは 10 GiB 以上残します）。超えると古い順に削除されます。保存先と上限は設定 `sessions_dir`・`sessions_max_gib` で変えられます。
-- **ウェブ検索**: 会話の画面から検索を使えます。検索エンジンの [RustXNG](https://github.com/sahenjp/RustXNG)（AGPL-3.0）は配布物に含めず、初めて検索するときに、開発者が公開している GitLab から取得し、固定の SHA-256 で検証します。dsh への差し込み [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng) は MIT です。
+- **ウェブ検索**: 会話の画面から検索を使えます。検索エンジンの [RustXNG](https://github.com/RustXNG/RustXNG)（AGPL-3.0）は配布物に含めず、初めて検索するときに、開発者が公開している GitLab から取得し、固定の SHA-256 で検証します。dsh への差し込み [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng) は MIT です。
 
 ## 更新と削除
 
@@ -174,7 +174,7 @@ Sync-Strata は無料で、これからも無料です。応援していただ�
 ## 謝辞
 
 - [Strata](https://github.com/Niko1221/Strata)（Niko1221 と Strata の貢献者、MIT）: エンジンとアプリはこのフォークです。
-- ウェブ検索には [RustXNG](https://github.com/sahenjp/RustXNG)（AGPL-3.0）を使います。本体は配布物に含めず、初めて検索するときに、開発者が公開している GitLab から固定のファイルを取得し、SHA-256 で検証します。dsh への差し込み [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng) は MIT です。
+- ウェブ検索には [RustXNG](https://github.com/RustXNG/RustXNG)（AGPL-3.0）を使います。本体は配布物に含めず、初めて検索するときに、開発者が公開している GitLab から固定のファイルを取得し、SHA-256 で検証します。dsh への差し込み [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng) は MIT です。
 - [agentionai](https://huggingface.co/agentionai): Gyro の形式とカーネル、Gyro-S の重み（共通のコンポーネントはここから切り出しています）。
 - [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next): 元のモデル Qwen3.8-Flash-Next と [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)。
 - [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)（Apache-2.0）: Qwen4-35B-A3B の GGUF。Melc-L の共通の部品（[Melc-shared](https://huggingface.co/hiru2005/Melc-shared)）に、そのうちの 2 つのファイル（UD-Q4_K_XL の 2 つ目のファイルと、画像の読み取りの部品 mmproj-BF16）をそのまま含めています。
