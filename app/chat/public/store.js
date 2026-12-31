@@ -183,7 +183,8 @@ const Store = (() => {
   async function pollStrata() {
     if (!document.hidden) {
       try {
-        S.strata = await (await fetch("/m/strata", { cache: "no-store" })).json();
+        const got = await (await fetch("/m/strata", { cache: "no-store" })).json();
+        S.strata = got && got.online ? newerLive(got) : got;
       } catch {
         S.strata = null;
       }
@@ -194,6 +195,41 @@ const Store = (() => {
       || (st && st.job && !st.job.endedAt) || runningAll().length > 0;
     setTimeout(pollStrata, moving ? 1000 : 3000);
   }
+
+  // 12/26 engine 3 (the owner: the live tok/s moved once a second): while something is read or written, the moving numbers alone, a few times a
+  // second (/m/strata/live; the relay says how often).  Only StageLive hears of them ("strata-live"): "strata" also draws the list, the seat and
+  // the side column again, which stays at once a second (the page and the engine share the GPU)
+  const LIVE_KEYS = ["at", "age_ms", "state", "phase", "tok_s", "generated", "prompt_read", "prompt_total", "chat", "stage", "stage_tokens",
+    "stage_tok_s", "stage_s", "read_pct", "tok_mean"];
+  let liveMs = 250;       // 0: this relay has no such route, or it is turned off
+  let liveGot = null;     // {v, t}: the last one and when it came
+  function newerLive(st) {   // a /m/strata answer that is older than the numbers already here keeps these
+    if (!liveGot || !(liveGot.v.at > st.at)) return st;
+    for (const k of LIVE_KEYS) st[k] = liveGot.v[k];
+    st.age_ms = (liveGot.v.age_ms || 0) + (performance.now() - liveGot.t);
+    return st;
+  }
+  async function pollLive() {
+    const st = S.strata;
+    const on = !document.hidden && liveMs > 0 && !!st && st.online
+      && (st.state === "reading" || st.state === "generating" || runningAll().length > 0);
+    if (on) {
+      try {
+        const r = await fetch("/m/strata/live", { cache: "no-store" });
+        const v = r.ok ? await r.json() : null;
+        if (r.status === 404 || (v && v.every === 0)) liveMs = 0;
+        else if (v && v.every > 0) liveMs = v.every;
+        const cur = S.strata;
+        if (v && v.online && cur && cur.online && !(v.at <= cur.at)) {
+          liveGot = { v, t: performance.now() };
+          for (const k of LIVE_KEYS) cur[k] = v[k];
+          emit("strata-live");
+        }
+      } catch { /* the relay is away: pollStrata says so */ }
+    }
+    if (liveMs > 0) setTimeout(pollLive, on ? liveMs : 500);
+  }
+  setTimeout(pollLive, 1000);
 
   Api.mux.onDown = () => {
     if (S.conn === "online") setConn("offline", tr("Connection lost"));

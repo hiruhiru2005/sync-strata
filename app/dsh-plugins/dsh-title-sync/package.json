@@ -1,0 +1,16 @@
+{
+  "name": "dsh-title-sync",
+  "version": "0.1.0",
+  "description": "Sync-Strata's session-title provider for dsh: wraps @deepseek-ai/dsh-session-title-llm with UTF-8-safe truncation of oversized first prompts so long messages still receive LLM-generated titles.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js"
+  ],
+  "license": "MIT",
+  "private": true
+}

@@ -492,7 +492,8 @@ def update(c, after_each=None):
 def later(c):
     """あとで: 走っている prepare を止め（止める印），自動では流さない印を置く．途中まで落とした分は残る（次は続きから）"""
     os.makedirs(os.path.dirname(c.stop_path), exist_ok=True)
-    open(c.stop_path, "w").close()
+    with open(c.stop_path, "w", encoding="utf-8"):
+        pass
     _write_json(c.later_path, {"patch": c.p["id"], "at": time.time()})
     c.progress(state="later")
     return "later"

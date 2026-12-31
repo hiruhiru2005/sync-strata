@@ -69,19 +69,26 @@ function sessionCard(s, o) {
   const kids = Store.runningUnder(id); // 11/2: its subagents that run now
   const more = h("button", { class: "icon-btn small card-more", type: "button", "aria-label": tr("Actions"), html: ICONS.more });
   const cur = isCurrent(id);
+  const spinEl = running ? h("span", { class: "spinner" }) : null;
+  if (spinEl && typeof Fx !== "undefined" && Fx.phase) Fx.phase(spinEl, 900);
+  const iconBox = h("div", { class: `card-icon${running ? " running" : ""}${pinned ? " pinned" : ""}` }, spinEl || icon(pinned ? "pin" : "code"));
+  const titleEl = h("div", { class: "card-title" }, Store.title(id));
+  const stateLabel = h("span", {}, stateText);
+  const stateEl = h("span", { class: stateCls }, icon("laptop", "small"), stateLabel);
+  const kidsEl = kids ? h("span", { class: "sub-run sep" }, tr("• {0} sub running", [kids])) : null;
+  const wsEl = w ? h("span", { class: "muted sep ellipsis" }, `• ${Store.workspaceName(w)}`) : null;
+  const timeEl = h("span", { class: "card-time" }, fmtRowTime(s.updatedAt));
   const el = h("div", { class: `card${preview ? " waiting" : ""}${archived ? " archived" : ""}${cur ? " current" : ""}`, role: "button", tabindex: "0", "data-id": id, "aria-current": cur ? "page" : null },
     h("div", { class: "card-main" },
-      h("div", { class: `card-icon${running ? " running" : ""}${pinned ? " pinned" : ""}` }, running ? h("span", { class: "spinner" }) : icon(pinned ? "pin" : "code")),
+      iconBox,
       h("div", { class: "card-text" },
-        h("div", { class: "card-title" }, Store.title(id)),
-        h("div", { class: "card-sub" },
-          h("span", { class: stateCls }, icon("laptop", "small"), stateText),
-          kids ? h("span", { class: "sub-run sep" }, tr("• {0} sub running", [kids])) : null,
-          w ? h("span", { class: "muted sep ellipsis" }, `• ${Store.workspaceName(w)}`) : null)),
-      h("span", { class: "card-time" }, fmtRowTime(s.updatedAt)),
+        titleEl,
+        h("div", { class: "card-sub" }, stateEl, kidsEl, wsEl)),
+      timeEl,
       more),
     o.snippet ? h("div", { class: "card-snippet muted" }, o.snippet) : null,
     preview ? h("div", { class: "card-preview" }, preview) : null);
+  el._refs = { iconBox, titleEl, stateEl, stateLabel, kidsEl, wsEl, timeEl, running, pinned, archived, stateCls, cur };
   el.addEventListener("click", () => o.go(`#/s/${encodeURIComponent(id)}`));
   el.addEventListener("keydown", (e) => { if (e.key === "Enter") o.go(`#/s/${encodeURIComponent(id)}`); });
   more.addEventListener("click", (e) => { e.stopPropagation(); o.onMore(id); });
@@ -92,16 +99,73 @@ function sessionCard(s, o) {
 // Draws a list of items into `body` and animates the change: cards that moved slide to their new place, new cards
 // rise in, and (with ghost) a card that left slides away. Redraws nothing when the visible content is unchanged,
 // so a finger resting on a card is not interrupted by background updates.
+// 0.3.0 Patch Set 28 (P1-5): when list membership/order/structure is unchanged (common during streaming on wide iPad),
+// patch only changed card fields in-place to avoid full body.replaceChildren + 2x getBoundingClientRect + spinner teardown.
 // Items: {kind:"label", text} | {kind:"empty", text} | {kind:"archive", n} | {kind:"card", s, snippet}.
 function CardList(body, go, firstRise) {
   let lastSig = null;
+  let lastStructSig = null;
+  let cardNodes = new Map();   // id -> { el, sig }
   let first = firstRise;
+  const structSigOf = (d) => {
+    if (d.kind !== "card") return `${d.kind}|${d.text || d.n}`;
+    const id = d.s.sessionId;
+    const w = Store.workspaceOf(id);
+    return ["c", id, Store.isPinned(id), Store.isArchived(id), pendingPreview(id) || "", d.snippet || "", Store.runningUnder(id) > 0, !!w].join("|");
+  };
   const sigOf = (d) => {
     if (d.kind !== "card") return `${d.kind}|${d.text || d.n}`;
     const id = d.s.sessionId;
     const w = Store.workspaceOf(id);
     return ["c", id, Store.title(id), d.s.running, rowStage(id) || "", Store.runningUnder(id), pendingPreview(id) || "", fmtRowTime(d.s.updatedAt), w ? Store.workspaceName(w) : "",
       Store.isPinned(id), Store.isArchived(id), d.snippet || "", isCurrent(id)].join("|");
+  };
+  const patchCard = (el, s) => {
+    const r = el && el._refs;
+    if (!r) return false;
+    const id = s.sessionId;
+    const w = Store.workspaceOf(id);
+    const preview = pendingPreview(id);
+    const running = !!s.running;
+    const archived = Store.isArchived(id);
+    const pinned = Store.isPinned(id);
+    const live = rowStage(id);
+    const stateText = archived ? tr("Archived") : live || (running ? tr("Running") : preview ? tr("Needs reply") : tr("Idle"));
+    const stateCls = running ? "state run" : preview ? "state wait" : "state";
+    const kids = Store.runningUnder(id);
+    const cur = isCurrent(id);
+    const title = Store.title(id);
+    if (r.titleEl.textContent !== title) r.titleEl.textContent = title;
+    if (r.stateCls !== stateCls) { r.stateCls = stateCls; r.stateEl.className = stateCls; }
+    if (r.stateLabel.textContent !== stateText) r.stateLabel.textContent = stateText;
+    if (r.kidsEl && kids) {
+      const kt = tr("• {0} sub running", [kids]);
+      if (r.kidsEl.textContent !== kt) r.kidsEl.textContent = kt;
+    }
+    if (r.wsEl && w) {
+      const wt = `• ${Store.workspaceName(w)}`;
+      if (r.wsEl.textContent !== wt) r.wsEl.textContent = wt;
+    }
+    const tm = fmtRowTime(s.updatedAt);
+    if (r.timeEl.textContent !== tm) r.timeEl.textContent = tm;
+    if (r.cur !== cur) {
+      r.cur = cur;
+      el.classList.toggle("current", cur);
+      if (cur) el.setAttribute("aria-current", "page");
+      else if (el.removeAttribute) el.removeAttribute("aria-current");
+    }
+    if (r.running !== running) {
+      r.running = running;
+      r.iconBox.className = `card-icon${running ? " running" : ""}${pinned ? " pinned" : ""}`;
+      if (running) {
+        const sp = h("span", { class: "spinner" });
+        if (typeof Fx !== "undefined" && Fx.phase) Fx.phase(sp, 900);
+        r.iconBox.replaceChildren(sp);
+      } else {
+        r.iconBox.replaceChildren(icon(pinned ? "pin" : "code"));
+      }
+    }
+    return true;
   };
   const build = (d) => {
     if (d.kind === "label") return h("div", { class: "group-label" }, d.text);
@@ -124,9 +188,26 @@ function CardList(body, go, firstRise) {
 
   return {
     render(items, opts = {}) {
-      const sig = items.map(sigOf).join("\n");
+      const itemSigs = items.map(sigOf);
+      const sig = itemSigs.join("\n");
       if (sig === lastSig) return;
+      const structSig = items.map(structSigOf).join("\n");
+      if (structSig === lastStructSig && cardNodes.size > 0) {
+        let ok = true;
+        for (let i = 0; i < items.length; i++) {
+          const d = items[i];
+          if (d.kind !== "card") continue;
+          const rec = cardNodes.get(d.s.sessionId);
+          if (!rec || rec.el.parentNode !== body) { ok = false; break; }
+          if (rec.sig !== itemSigs[i]) {
+            if (!patchCard(rec.el, d.s)) { ok = false; break; }
+            rec.sig = itemSigs[i];
+          }
+        }
+        if (ok) { lastSig = sig; return; }
+      }
       lastSig = sig;
+      lastStructSig = structSig;
       const animate = !reducedMotion();
       const oldTops = new Map();
       const oldEls = new Map();
@@ -138,7 +219,12 @@ function CardList(body, go, firstRise) {
       }
       const oldBodyTop = body.getBoundingClientRect().top;
       const oldScroll = body.scrollTop;
-      body.replaceChildren(...items.map(build));
+      const built = items.map(build);
+      body.replaceChildren(...built);
+      cardNodes = new Map();
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].kind === "card") cardNodes.set(items[i].s.sessionId, { el: built[i], sig: itemSigs[i] });
+      }
       if (!animate) return;
       const cards = [...body.querySelectorAll(".card[data-id]")];
       const now = new Set(cards.map((c) => c.dataset.id));
@@ -347,10 +433,10 @@ function ListView(go) {
   const off = Store.on((topic) => {
     if (["sessions", "workspaces", "projections", "pending", "status"].includes(topic)) render();
     if (topic === "conn") { renderConn(); render(); }   // 12/07 (m1207-dsh-guard): the empty list's text follows the connection too
-    if (topic === "strata") { pill.replaceChildren(strataPill()); render(); }   // 0.2.0: the rows' live state too (redraws only what changed)
+    if (topic === "strata") { updateStrataPill(pill); render(); }   // 0.3.0 Patch Set 28 (P0-3): update pill in-place
   });
   const tick = setInterval(render, 30000);
-  pill.replaceChildren(strataPill());
+  updateStrataPill(pill);
   render();
   renderConn();
   loadAppVersion(() => { if (el.isConnected) render(); });
@@ -414,8 +500,13 @@ function NewView(go) {
       const w = currentWs();
       if (!w) throw new Error(tr("No workspace. Add a folder first"));
       const st = Store.S.strata;
-      if (atts && atts.some((a) => a.kind === "image") && st && st.online && !st.images) {   // 会話を作る前に（空の会話を残さない）
-        throw new Error(tr("The running Strata cannot read images. Restart Strata, then send again (the images are still in the box)"));
+      if (atts && atts.some((a) => a.kind === "image")) {
+        if (typeof Attach !== "undefined" && Attach.vulkanNoVision && Attach.vulkanNoVision() && !(st && st.online && st.images)) {
+          throw new Error(tr("Image reading is not available with the Vulkan backend on this PC."));
+        }
+        if (st && st.online && !st.images) {   // 会話を作る前に（空の会話を残さない）
+          throw new Error(tr("The running Strata cannot read images. Restart Strata, then send again (the images are still in the box)"));
+        }
       }
       const use = () => sel || newDefault();   // 12/09: chosen when the session is made (after the asks above), not when the button is pressed
       if (!creating) {

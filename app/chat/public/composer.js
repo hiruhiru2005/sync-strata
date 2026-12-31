@@ -33,6 +33,10 @@ const withFamily = (rest) => [lastFamily || modelFamily(), rest].filter(Boolean)
 // 11/15 本人: 選べる tail skip は R4・R7・R10．R10 は「省かない」（エンジンへは 0．会話の中継が strata-r10 → 0 に読み替える）
 const rLabel = (r) => (Number(r) === 10 ? tr("R10 (Tail-Skip off)") : `R${r}`);
 const SHOWN_R = [4, 7, 10];
+// 12/27 engine 3 (0.3.0): a PC whose GPU holds no expert (GET /m/spec: tail_skip_off) starts the engine with the tail skip off, and the engine
+// then ignores a conversation's R4 / R7.  Only R10 is offered there; every other PC gets SHOWN_R as before
+const tailOff = () => !!(Spec.v && Spec.v.tail_skip_off);
+const shownR = () => (tailOff() ? [10] : SHOWN_R);
 const fullModelName = (r) => withFamily(`${packLabel()} ${rLabel(r)}`);
 
 // 11/15: the PC's spec and the recommended tail skip (GET /m/spec; the PC's numbers also when opened on a phone)
@@ -52,10 +56,17 @@ const Spec = {
   rec(m) {
     const v = Spec.v;
     if (!v) return null;
-    return m && m.shape && v.recommended_r_melc != null ? v.recommended_r_melc : v.recommended_r;
+    // 12/18 engine 3 (per-shape split; the launcher's R_MELC_SHAPES): Melc's recommendation for q4_lite rows only.  Another shape
+    // (Mistral) has no recommendation yet: R10, nothing skipped (engine 2 low 1: Sync's R belongs to another model)
+    // 12/19 engine 3 (the owner's decision, via the manager 09:07): a shaped row that says r_rule "sync" (Balt) takes Sync's rule
+    if (m && m.shape && m.shape !== "q4_lite" && m.r_rule !== "sync") return 10;
+    return m && m.shape === "q4_lite" && v.recommended_r_melc != null ? v.recommended_r_melc : v.recommended_r;
   },
   reason(m) {
     const v = Spec.v;
+    // 12/19: a shape with no rule gets R10 because nothing is known for it, not because of this PC: no "recommended for this PC" text
+    if (m && m.shape && m.shape !== "q4_lite" && m.r_rule !== "sync") return "";
+    if (tailOff()) return tr("This PC does not use Tail-Skip. The experts do not fit in the GPU's memory, so skipping them would lower the quality.");
     return v ? tr("{2} is recommended for this PC.", [I18n.num(v.vram_gib || 0), I18n.num(v.ram_gib || 0), rLabel(Spec.rec(m))]) : "";
   },
 };
@@ -63,6 +74,29 @@ const Spec = {
 const shownPackRow = () => {
   const st = Store.S.strata;
   return (st && st.online && st.model_row) || (st && st.last_row) || null;
+};
+// 12/18 engine 3 (Balt-M; the owner 12/18 09:44 and 09:50: its thinking cannot be turned off, and its GUI offers Low, High and Max): the
+// efforts offered for the pack shown are the row's "efforts" (dsh effort ids; the relay's rowView passes them) when the row has them, else
+// dsh's list as before (Sync, Melc-L); an effort's name is the row's "effort_labels" for that id ({ja, en, zh}) when it has one (Balt-M's
+// medium is "High" and high is "Max": the relay sends them as high and max), else the usual name
+const packEfforts = (efforts) => {
+  const row = shownPackRow();
+  const allow = row && Array.isArray(row.efforts) ? row.efforts : null;
+  return allow ? (efforts || []).filter((e) => e && allow.includes(e.id)) : (efforts || []);
+};
+const packEffortName = (e) => {
+  const row = shownPackRow();
+  const lab = e && row && row.effort_labels && typeof row.effort_labels === "object" ? row.effort_labels[e.id] : null;
+  const s = lab && typeof lab === "object" ? (lab[I18n.lang] || lab.en) : null;
+  return typeof s === "string" && s ? s : effortName(e);
+};
+// c (the owner 12/18 10:07): a chat's effort the pack does not offer (an old chat's Off on Balt-M) is shown as the row's
+// "effort_fallback" (Low) - the relay sends it as that level (the row's effort_map: none -> low)
+const packEffortId = (id) => {
+  const row = shownPackRow();
+  const allow = row && Array.isArray(row.efforts) ? row.efforts : null;
+  const fb = row && typeof row.effort_fallback === "string" ? row.effort_fallback : null;
+  return typeof id === "string" && allow && !allow.includes(id) && fb && allow.includes(fb) ? fb : id;
 };
 const recTag = () => h("span", { class: "mini model-tag rec" }, tr("Recommended for this PC"));
 
@@ -113,7 +147,7 @@ function newSessionSelection() {
   if (!pick) return null;
   const m = Store.modelInfo(pick);
   if (!m) return pick;
-  const effs = ((m.reasoning && m.reasoning.efforts) || []).map((e) => e.id);
+  const effs = packEfforts((m.reasoning && m.reasoning.efforts) || []).map((e) => e.id);   // 12/18: the pack's efforts
   const eff = [NewEffort.get(), cfg && cfg.reasoningEffort, "low"].find((e) => e && effs.includes(e)) || null;
   return { provider: pick.provider, model: pick.model, ...(eff ? { reasoningEffort: eff } : {}) };
 }
@@ -131,8 +165,9 @@ function modelLabel(sel) {
   // （pack の名前＋順位．家族名より短いのでエフォートは隠れない）．モデルを選ぶ画面はフルの名前のまま（fullModelName）
   const name = rm ? `${packLabel()} ${rLabel(rm[1])}` : full.replace(/\s*\(.*\)\s*$/, "") + (vis ? tr(" (images)") : "");
   const effId = sel.reasoningEffort || (m && m.reasoning && m.reasoning.defaultEffort);
-  const eff = m && m.reasoning && m.reasoning.efforts.find((e) => e.id === effId);
-  return eff ? `${name} · ${effortName(eff)}` : name;   // 11/10: エフォートは「低」のように（エフォートの画面とそろえる，本人）
+  // 12/18 b (engine 2 low 1): an effort the pack does not offer (an old chat's Off on Balt-M) is not shown as the chat's effort
+  const eff = m && m.reasoning && packEfforts(m.reasoning.efforts).find((e) => e.id === packEffortId(effId));   // c: an old Off shows as Low
+  return eff ? `${name} · ${packEffortName(eff)}` : name;   // 11/10: エフォートは「低」のように（エフォートの画面とそろえる，本人）
 }
 
 // --- 11/14: スラッシュ命令（作者の決め：/compact などをスマホの入力欄からも使えるようにする）---
@@ -179,6 +214,23 @@ function showCommandResult(name, res) {
       h("div", { class: "msel-x-pad" })),
     h("div", { class: `cmd-result${bad ? " bad" : ""}` }, text)]);
 }
+
+// 0.2.2 #16: a file dropped on the page but outside a message box would make the browser open it in place of the chat page;
+// for files only, the page keeps the default from happening there (the box itself takes them).  Installed once.
+const DropGuard = (() => {
+  let done = false;
+  const files = (e) => !!(e.dataTransfer && e.dataTransfer.types && [...e.dataTransfer.types].includes("Files"));
+  function install() {
+    if (done) return;
+    done = true;
+    // over a message box the box decides (engine 2's mid 1 of 02:32: a "none" set here after the box's "copy" would win, and the
+    // browser would then send no drop to the box)
+    const inBox = (e) => !!(e.target && e.target.closest && e.target.closest(".composer"));
+    window.addEventListener("dragover", (e) => { if (files(e) && !inBox(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "none"; } });
+    window.addEventListener("drop", (e) => { if (files(e) && !inBox(e)) e.preventDefault(); });
+  }
+  return { install };
+})();
 
 // opts: {getSelection(), onSelect(sel), onSend(text, attachments), onStop(), isRunning(), placeholder,
 //        commandSessionId（11/14: あるときだけスラッシュ命令を扱う．まだ会話の無い新規の画面では渡さない）}
@@ -255,18 +307,27 @@ function Composer(opts) {
     renderAtts();
   }
 
+  let lastStopMode = null;
+  let lastChipLabel = null;
   function refresh() {
     const text = ta.value.trim();
     const has = !!text || atts.length > 0;
     const running = opts.isRunning ? opts.isRunning() : false;
-    const stopMode = !has && running && opts.onStop;
-    btn.innerHTML = ICONS[stopMode ? "stop" : "send"];
-    btn.classList.toggle("stop", !!stopMode);
+    const stopMode = !!(!has && running && opts.onStop);
+    if (stopMode !== lastStopMode) {
+      lastStopMode = stopMode;
+      btn.innerHTML = ICONS[stopMode ? "stop" : "send"];
+      btn.classList.toggle("stop", stopMode);
+      btn.setAttribute("aria-label", stopMode ? tr("Stop") : tr("Send"));
+    }
     btn.disabled = busy || (!has && !stopMode);
-    btn.setAttribute("aria-label", stopMode ? tr("Stop") : tr("Send"));
     plus.disabled = busy;
-    chip.textContent = modelLabel(opts.getSelection());
-    chip.append(icon("chevron", "small"));
+    const lbl = modelLabel(opts.getSelection());
+    if (lbl !== lastChipLabel) {
+      lastChipLabel = lbl;
+      chip.textContent = lbl;
+      chip.append(icon("chevron", "small"));
+    }
   }
 
   // 11/14: 候補．前方一致で /name・説明・入力の hint．押すと「/name 」（入力を取らない命令は「/name」）が入る
@@ -405,6 +466,61 @@ function Composer(opts) {
   });
   btn.addEventListener("click", act);
   plus.addEventListener("click", () => Attach.openSheetFor(addAtts));
+  // 0.2.2 #16 (12/16 engine 3; the author's answers 02:3x): Ctrl/⌘+V and drag & drop put copied or dropped files in the strip
+  // above the box, as the + sheet does (images as images, other files as files).  A copy that carries text pastes the text only,
+  // as before (the author's decision: Word, Excel and web pages put a picture of the text on the clipboard too).
+  const filesIn = (dt) => (dt && dt.files ? [...dt.files].filter((f) => f && (f.size > 0 || f.type)) : []);
+  // GH #27 polish: prefer clipboardData.items (kind === "file") with fallback to clipboardData.files,
+  // and give unnamed or default "image.png" clipboard images unique names so multiple screenshots do not collide.
+  const imgExtOf = (type) => {
+    const m = /^image\/([a-z0-9.+-]+)/i.exec(String(type || ""));
+    if (!m) return "png";
+    const sub = m[1].toLowerCase().replace(/^x-/, "");
+    return sub === "jpeg" ? "jpg" : sub === "svg+xml" ? "svg" : sub.replace(/[^a-z0-9]/g, "") || "png";
+  };
+  let pasteSeq = 0;
+  const renamePastedImage = (file) => {
+    if (!file || !Attach.isImage(file)) return file;
+    const raw = String(file.name || "").trim();
+    if (raw && raw.toLowerCase() !== "image.png") return file;
+    pasteSeq += 1;
+    const name = `paste-${Date.now()}-${pasteSeq}.${imgExtOf(file.type)}`;
+    return new File([file], name, { type: file.type || "image/png", lastModified: file.lastModified || Date.now() });
+  };
+  const pasteFilesIn = (dt) => {
+    if (!dt) return [];
+    const fromItems = dt.items
+      ? [...dt.items]
+          .filter((it) => it && it.kind === "file")
+          .map((it) => (typeof it.getAsFile === "function" ? it.getAsFile() : null))
+          .filter((f) => f && (f.size > 0 || f.type))
+      : [];
+    return (fromItems.length ? fromItems : filesIn(dt)).map(renamePastedImage);
+  };
+  const asAtts = (files) => files.map((file) => ({ file, kind: Attach.isImage(file) ? "image" : "file" }));
+  const carriesFiles = (dt) => !!(dt && dt.types && [...dt.types].includes("Files"));
+  ta.addEventListener("paste", (e) => {
+    const dt = e.clipboardData;
+    if (!dt || busy || (dt.getData("text/plain") || "").length) return;
+    const files = pasteFilesIn(dt);
+    if (!files.length) return;
+    e.preventDefault();
+    addAtts(asAtts(files));
+  });
+  let dragDepth = 0;
+  box.addEventListener("dragenter", (e) => { if (!carriesFiles(e.dataTransfer)) return; e.preventDefault(); dragDepth += 1; box.classList.add("drop-on"); });
+  box.addEventListener("dragover", (e) => { if (!carriesFiles(e.dataTransfer)) return; e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = busy ? "none" : "copy"; });
+  box.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) box.classList.remove("drop-on"); });
+  box.addEventListener("drop", (e) => {
+    if (!carriesFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepth = 0;
+    box.classList.remove("drop-on");
+    const files = filesIn(e.dataTransfer);
+    if (files.length && !busy) addAtts(asAtts(files));
+  });
+  DropGuard.install();
   if (sid) commandList(sid, true).catch(() => {}); // 11/14: 会話を開いたときに一覧を取っておく
   // 12/02（案 B の 4）: 札に pack の名前が出るので，動いている Strata の pack が替わったら（Sync-S → Sync-L）読み込み直さずに書き直す．
   // 書き直すのは名前が変わった時だけ（中継の答えは 1〜3 秒ごと）．札がページから外れたら聞くのをやめる
@@ -514,10 +630,10 @@ function openModelSheet(current, onSelect) {
   const isCur = (x) => !!current && current.provider === x.g.id && current.model === x.m.id;
   const cur = all.find(isCur) || null;
   const curM = cur && cur.m;
-  const efforts = (curM && curM.reasoning && curM.reasoning.efforts) || [];
+  const efforts = packEfforts((curM && curM.reasoning && curM.reasoning.efforts) || []);   // 12/18: the pack's efforts
   const curEff = current && (current.reasoningEffort || (curM && curM.reasoning && curM.reasoning.defaultEffort));
   // 旧の 2 つ（strata・strata-vision）は出さない（本人）．11/15: R4・R7・R10 だけ（R5・R6 を選んでいる古い会話は入力欄の名前で出る）
-  const shown = all.filter((x) => SHOWN_R.includes(rankOf(x.m)))
+  const shown = all.filter((x) => shownR().includes(rankOf(x.m)))
     .sort((a, b) => (rankOf(b.m) ?? -1) - (rankOf(a.m) ?? -1));
   const tags = new Map(); // r -> the place for the "recommended" mark (filled when /m/spec answers)
   const packRow = shownPackRow();   // 12/08: Melc's own recommended R when the pack shown is Melc
@@ -528,7 +644,7 @@ function openModelSheet(current, onSelect) {
     reasonEl.textContent = Spec.reason(packRow);
   });
   const pickModel = (x) => {
-    const effs = (x.m.reasoning && x.m.reasoning.efforts) || [];
+    const effs = packEfforts((x.m.reasoning && x.m.reasoning.efforts) || []);   // 12/18: an effort the pack lacks is not kept
     const eff = curEff && effs.some((e) => e.id === curEff) ? curEff : null;
     close();
     NewEffort.remember(eff);   // 12/09 (fix 2): the effort of the session now, for the next new session
@@ -544,7 +660,7 @@ function openModelSheet(current, onSelect) {
       h("div", { class: "msel-text" }, h("div", { class: "msel-name" }, title, tag), h("div", { class: "msel-note" }, note)),
       isCur(x) ? h("span", { class: "msel-check", html: ICONS.check }) : null);
   };
-  const effName = effortName(efforts.find((e) => e.id === curEff));
+  const effName = packEffortName(efforts.find((e) => e.id === packEffortId(curEff)));
   const s = openSheet([
     h("div", { class: "msel-head" },
       h("button", { class: "msel-x", type: "button", "aria-label": tr("Close"), html: ICONS.close, onclick: () => close() }),
@@ -564,7 +680,7 @@ function openModelSheet(current, onSelect) {
 // the effort sheet the model sheet's last row opens: the current model's efforts by name, a check on the one in use; ← goes
 // back to the model sheet
 function openEffortSheet(current, m, curEff, onSelect) {
-  const efforts = (m && m.reasoning && m.reasoning.efforts) || [];
+  const efforts = packEfforts((m && m.reasoning && m.reasoning.efforts) || []);   // 12/18: Balt-M's sheet has no Off
   const s = openSheet([
     h("div", { class: "msel-head" },
       h("button", { class: "msel-x", type: "button", "aria-label": tr("Back"), html: ICONS.back,
@@ -572,10 +688,10 @@ function openEffortSheet(current, m, curEff, onSelect) {
       h("div", { class: "msel-title" }, tr("Effort")),
       h("div", { class: "msel-x-pad" })),
     h("div", { class: "msel-group" }, efforts.map((e) => {
-      const on = e.id === curEff;
+      const on = e.id === packEffortId(curEff);   // c (the owner 10:07): an old Off is marked as Low
       return h("button", { class: `msel-item${on ? " current" : ""}`, type: "button",
         onclick: () => { s.close(); NewEffort.remember(e.id); onSelect({ provider: current.provider, model: current.model, reasoningEffort: e.id }); } },   // 12/09 (fix 2)
-      h("div", { class: "msel-text" }, h("div", { class: "msel-name" }, effortName(e))),
+      h("div", { class: "msel-text" }, h("div", { class: "msel-name" }, packEffortName(e))),
       on ? h("span", { class: "msel-check", html: ICONS.check }) : null);
     }))]);
 }

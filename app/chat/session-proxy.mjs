@@ -40,9 +40,24 @@
 // 1:03-2:40, cap 2.94 GiB and files of 1.5-2.2 GiB: 57 times "dropped X" then "restore refused: 404 no saved session named X",
 // each time the whole 130-150K tokens read again, 88-163 s).  Now prune() never drops the file being restored nor the one just saved (the total
 // may stay over the cap until the next save), and the cap may grow with the files: see capBytes().
+//
+// 12/15 (0.2.2 #1, engine 3; draft-cvec-cache-1215, the author's decision 15:4x through the manager 15:52): Strata binds a saved
+// conversation to its model and its resolved settings - the loaded control vector ("fewer refusals") among them (generate.cpp's config
+// fingerprint) - and refuses it under other ones (400 "... fingerprint differs").  This proxy then dropped the file, so each switch of
+// "fewer refusals" dropped the files of the other side (12/15 13:46-14:13, four files), and a long chat was read again from the start,
+// its pictures too, with nothing on the screen (a 157-message chat with 12 pictures: 91 s).  Now:
+//  (a) each file carries the key it was read under (ck: the launcher's engine identity, which now has the control vector, and the model's
+//      name).  A file is a candidate under its own key only, and a refusal for a fingerprint keeps the file (not tried again under that
+//      key): put the settings back and it is used again.  The 16 files, the cap, the 2 days and the one long file are as before (the oldest
+//      used goes first, whatever its key).  SESSION_KEEP_BY_KEY=0, or no engine identity (HEAD_FILE_PERSIST=0, no launcher): as before.
+//  (b) a request read again from the start because its file was refused or is of other settings says so in GET /proxy/current ("reread":
+//      {why, tokens, images}); the chat page shows it on the answer being written.  Nothing goes into the stream or the chat's record.
+//  (d) the log line of a request Strata did not record (the client left during the reading) no longer shows the numbers of the one
+//      before it (a refused restore set lastId to null, and after() then took Strata's last request for this one).
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Writable } from "node:stream";
@@ -84,6 +99,22 @@ function longSave() {
   }
   return process.env.LONG_SAVE === "one" ? "one" : "off";
 }
+// 12/22 GH#26: RAM conversation cache priority mode (auto | ssd | ram-only), hot-reloaded from settings.json like long_sessions.
+//   auto (default): use engine RAM conversation cache first; skip SSD save/restore while parked in RAM; fall back to SSD when RAM cache is off, evicted, or after restart.
+//   ssd: legacy behavior (always SSD save/restore on switch).
+//   ram-only: never write or restore SSD session files on conversation switches (strictly zero SSD wear during active switching).
+const normRamMode = (v) => (v === "ssd" || v === "ram-only" ? v : "auto");
+function ramCacheMode() {
+  if (process.env.RAM_CACHE_MODE_ONCE === "1") return normRamMode(process.env.RAM_CACHE_MODE);
+  if (SETTINGS_FILE) {
+    try {
+      const v = JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8").replace(/^\uFEFF/, "")).session_cache_mode;
+      if (v != null) return normRamMode(v);
+    } catch { /* no settings file: env/default */ }
+  }
+  return normRamMode(process.env.RAM_CACHE_MODE);
+}
+const RAM_BYTES_PER_TOKEN = Number(process.env.RAM_BYTES_PER_TOKEN || 14336);   // conservative 14 KiB/tok fallback when engine bytes unknown
 const isLong = (tokens) => (tokens || 0) > LONG_TOKENS;
 const MAX_AGE_MS = 2 * 24 * 3600e3;
 const ROOT_RESTORE = process.env.ROOT_RESTORE !== "0";   // 11/9: a new chat restores a file for its system prompt (prepare)
@@ -117,6 +148,10 @@ const HEAD_FILE_PERSIST = process.env.HEAD_FILE_PERSIST !== "0";
 const HEAD_WARM_FROM_FILE = process.env.HEAD_WARM_FROM_FILE === "1";
 // 16:1x (item 2: the other efforts' heads read in the background; see that section)
 const HEAD_EFFORT_PREFETCH = process.env.HEAD_EFFORT_PREFETCH !== "0";
+const FORK_PIN_QUEUE = process.env.FORK_PIN_QUEUE !== "0";   // 0.3.0-beta.5.3 (E2-B53-3): pin shared prefix for queued forked siblings
+const HEAD_DECODE_PREWARM = process.env.HEAD_DECODE_PREWARM !== "0" && process.env.SYNC_HEAD_DECODE_PREWARM !== "0";   // 0.3.0-beta.5.5 (E2-B55-1): startup Japanese decode prewarm
+const HEAD_DECODE_PREWARM_TOKENS = Math.max(16, Math.min(128, Number(process.env.SYNC_HEAD_DECODE_PREWARM_TOKENS || process.env.HEAD_DECODE_PREWARM_TOKENS || 64) || 64));
+const HEAD_DECODE_PREWARM_TIMEOUT_MS = Math.max(30000, Math.min(300000, Number(process.env.SYNC_HEAD_DECODE_PREWARM_TIMEOUT_MS || process.env.HEAD_DECODE_PREWARM_TIMEOUT_MS || 120000) || 120000));   // 0.3.0 Patch Set 31 (D48-1)
 // (the engine's identity, read here so that the warm-up's body in chat() can ask it; see "head files across runs")
 const HEAD_ENGINE_ID_FILE = process.env.HEAD_ENGINE_ID_FILE || "";
 let eidMtime = -1, eidCache = "";
@@ -124,11 +159,58 @@ function engineId() {
   if (HEAD_ENGINE_ID_FILE) {
     try {
       const m = fs.statSync(HEAD_ENGINE_ID_FILE).mtimeMs;
-      if (m !== eidMtime) { eidMtime = m; eidCache = fs.readFileSync(HEAD_ENGINE_ID_FILE, "utf8").split(/\r?\n/)[0].replace(/[\x00-\x1f]/g, "").trim().slice(0, 200); }
+      if (m !== eidMtime) { eidMtime = m; eidCache = fs.readFileSync(HEAD_ENGINE_ID_FILE, "utf8").split(/\r?\n/)[0].replace(/[\x00-\x1f]/g, "").trim().slice(0, 400); }   // 12/26: 400 (was 200): the weights' and the exe's hashes are in it
       return eidCache;
     } catch { eidMtime = -1; eidCache = ""; }
   }
-  return (process.env.HEAD_ENGINE_ID || "").slice(0, 200);
+  return (process.env.HEAD_ENGINE_ID || "").slice(0, 400);
+}
+// 12/18 engine 3 (Balt-M; the owner 12/18 09:50: its GUI efforts are Low, High and Max): dsh's effort ids as the running model names
+// them, e.g. {"medium": "high", "high": "max"}.  The launcher writes run\effort-map.json ({"model", "map"}; {} = as sent) when it
+// names the model (write_head_name); read when the file changes.  Only dsh's requests (model strata-rN) are mapped: an API client's
+// "high" stays high.  EFFORT_MAP_FILE unset or no file: nothing is mapped (as before)
+const EFFORT_MAP_FILE = process.env.EFFORT_MAP_FILE || "";
+let emMtime = -1, emCache = {}, emModel = "", emEfforts = null;
+function effortMap() {
+  if (!EFFORT_MAP_FILE) return {};
+  try {
+    const m = fs.statSync(EFFORT_MAP_FILE).mtimeMs;
+    if (m !== emMtime) {
+      const j = JSON.parse(fs.readFileSync(EFFORT_MAP_FILE, "utf8"));
+      const map = j && j.map && typeof j.map === "object" ? j.map : {};
+      emCache = Object.fromEntries(Object.entries(map).filter(([k, v]) => /^[a-z]{1,16}$/.test(k) && typeof v === "string" && /^[a-z]{1,16}$/.test(v)));
+      emModel = j && typeof j.model === "string" ? j.model : "";
+      emEfforts = j && Array.isArray(j.efforts) ? j.efforts.filter((x) => typeof x === "string" && /^[a-z]{1,16}$/.test(x)) : null;
+      emMtime = m;
+    }
+  } catch { emMtime = -1; emCache = {}; emModel = ""; emEfforts = null; }
+  return emCache;
+}
+// b (engine 2 small 1): the efforts the launcher wrote for the model it named, when mid (the head's model name, "<base> <name>") is that
+// model - the effort prefetch's list for a model the table below does not know (Balt-M: its base name is not fixed yet)
+function mapModelEfforts(mid) {
+  effortMap();
+  const s = String(mid || "");
+  return emModel && emEfforts && emEfforts.length && (s === emModel || s.endsWith(" " + emModel)) ? emEfforts : null;
+}
+// a copy of j with its effort (reasoning_effort, chat_template_kwargs.reasoning_effort) mapped; j itself when nothing changes
+function mappedEffortBody(j, map) {
+  if (!j || !map || !Object.keys(map).length) return j;
+  let out = j;
+  if (typeof j.reasoning_effort === "string" && map[j.reasoning_effort]) out = { ...out, reasoning_effort: map[j.reasoning_effort] };
+  const c = j.chat_template_kwargs;
+  if (c && typeof c === "object" && typeof c.reasoning_effort === "string" && map[c.reasoning_effort]) {
+    out = { ...out, chat_template_kwargs: { ...c, reasoning_effort: map[c.reasoning_effort] } };
+  }
+  // c (the owner 12/18 10:07): an Off said as enable_thinking false goes as the map's none too (the model has no off).  d (engine 2's
+  // small 1): enable_thinking false wins over any effort, as serve reads it (mistral5_dialect.template_kwargs): it goes as map.none
+  const c2 = j.chat_template_kwargs;
+  if (map.none && c2 && typeof c2 === "object" && c2.enable_thinking === false) {
+    const { enable_thinking, ...rest } = c2;
+    if (typeof rest.reasoning_effort === "string") rest.reasoning_effort = map.none;
+    out = { ...out, chat_template_kwargs: rest, reasoning_effort: map.none };
+  }
+  return out;
 }
 const MOVED_MAX = 2000;
 // 11/18 W11: dsh writes "powered by the strata-rN model" into its system message (N = the model name's rank).  When HEAD_MODEL_NAME is
@@ -153,8 +235,29 @@ function headModelName() {
   }
   return HEAD_MODEL_NAME_ENV;
 }
+// 12/15 (a): the key of what Strata reads now - sha256 (head 16) of the engine identity (HEAD_ENGINE_ID_FILE: the engine's version, K/V,
+// context, GPU and, from this draft on, the control vector "cv=") and the model's name.  "" = no keys (SESSION_KEEP_BY_KEY=0, or no
+// engine identity): every file is a candidate and a refusal drops it, as before.
+const KEEP_BY_KEY = process.env.SESSION_KEEP_BY_KEY !== "0";
+const REFUSED_KEYS_MAX = 4;   // a file remembers at most this many keys it was refused under (the newest)
+let keyMemo = { src: null, key: "" };
+function curKey() {
+  if (!KEEP_BY_KEY) return "";
+  const id = engineId();
+  if (!id) return "";
+  const src = `${id}|${headModelName() || ""}`;
+  if (keyMemo.src !== src) keyMemo = { src, key: crypto.createHash("sha256").update(src, "utf8").digest("hex").slice(0, 16) };
+  return keyMemo.key;
+}
+// may this file be restored under key k: its own key (a file of an older proxy has none: any key) and not refused under k
+const keyOk = (e, k) => !k || ((!e.ck || e.ck === k) && !(Array.isArray(e.refusedUnder) && e.refusedUnder.includes(k)));
+const fpRefusal = (r) => r.status === 400 && /fingerprint differs/.test(String((r.body && r.body.error && r.body.error.message) || ""));
+// 12/15 (b): the pictures in a request's messages (dsh sends them as image_url parts; a tool result may hold some too)
+const countImages = (j) => j.messages.reduce((n, m) => n + (m && Array.isArray(m.content)
+  ? m.content.filter((p) => p && typeof p.type === "string" && /^(image_url|input_image|image)$/.test(p.type)).length : 0), 0);
 // also the name an earlier request was given (a head recorded before a model switch is brought to the current name)
-const PERSONA_RE = /powered by the (?:strata(?:-r[0-9]+|-vision)?|Qwen3\.8-Flash-Next Sync-[A-Za-z]+) model/g;
+// Matches strata(-rN|-vision), all 12 v2 models (Sync/Melc/Balt v2 S/M/L/XL with or without base prefix), and all legacy v1 models.
+const PERSONA_RE = /powered by the (?:strata(?:-r[0-9]+|-vision)?|(?:Qwen3\.8-Flash-Next|Qwen4-35B-A3B|Mistral-5-Nano) [^\r\n]+?|(?:Sync|Melc|Balt)(?: v[0-9]+ [^\r\n]+?|-[A-Za-z0-9]+(?: \([^)\r\n]+\))?)) model/g;
 function unifyPersona(j, name) {
   if (!name) return false;
   let changed = false;
@@ -477,7 +580,138 @@ let warmed = null;
 let lastId = null;    // Strata's id of the last request this proxy sent (/metrics "requests"[0].id)
 let slotsOffUntil = 0; // Strata said 501 (started without slot_save_path): requests just pass, asking again later
 const slotsOff = () => Date.now() < slotsOffUntil;
-const stats = { requests: 0, continued: 0, saves: 0, restores: 0, refusals: 0, save_ms: 0, restore_ms: 0, warms: 0, warms_dropped: 0 };
+// 12/20 (item-m5n-proxy-side) + 12/22 (C16 narrowing): protect live Balt session & pin from dsh title helper.
+let slotsNone = false;
+const SIDE_NOFILES_MODE = (() => {
+  const v = (process.env.HEAD_SIDE_NOFILES || "title").trim().toLowerCase();
+  if (v === "0" || v === "off" || v === "false") return "off";
+  if (v === "1" || v === "all") return "all";
+  return "title";
+})();
+function isEphemeralTitleSide(j, job) {
+  if (!job.first) return false;
+  const ms = Array.isArray(j.messages) ? j.messages : [];
+  if (ms.length === 0 || ms.length > 2) return false;
+  if (!ms[0] || (ms[0].role !== "system" && ms[0].role !== "developer")) return false;
+  if (!(lastWarm || (live && live.chat))) return false;
+  // 0.3.0-beta.2: dsh title-generation side requests carry job.chat="session-..." with headKey===null and
+  // max_tokens<=128 (64); on engines with no session files (Balt m5n), letting them reach strata-m5n triggers
+  // Session::reset() which zeroes kva_ and clears pin_pos_=-1, wiping both the live turn and the pinned head.
+  const mt = Number(j.max_tokens ?? j.max_completion_tokens ?? 0);
+  const shortTitleCap = mt > 0 && mt <= 128;
+  const sysTxt = typeof ms[0].content === "string"
+    ? ms[0].content
+    : (Array.isArray(ms[0].content) ? ms[0].content.map((p) => (p && typeof p.text === "string" ? p.text : "")).join(" ") : "");
+  const titlePrompt = /\b(title|headline|summarize the conversation|name this chat)\b|タイトル|見出し/i.test(sysTxt.slice(0, 400));
+  // C16 narrowing: external OpenAI API clients without job.chat & with max_tokens > 128 (or unset) and normal
+  // system prompt are allowed through; only ephemeral short-cap or title-prompt helpers are refused with 400.
+  if (!job.chat) return shortTitleCap || titlePrompt;
+  const sameLiveChat = !!(live && live.chat && live.chat === job.chat);
+  return isMainChat(job.chat) && (shortTitleCap || sameLiveChat);
+}
+// 12/26 engine 3 (the manager 21:47): dsh's title helper asks for at most 64 tokens.  A model with no "thinking off" (the launcher's effort map
+// has "none": Balt) spends them all on thinking, dsh drops the cut answer and keeps the title made from the first message (12/26: 7 of 7) -
+// and each one took the engine for 2.8-4.4 s and put the chat aside.  Such a request is refused at once (dsh's title is the same).
+// Only dsh's own (a strata-rN model and a chat id), without tools, one message under a system text that asks for a title.
+// HEAD_SIDE_THINK_TITLE=0: sent on as before
+const REFUSE_THINK_TITLE = process.env.HEAD_SIDE_THINK_TITLE !== "0";
+function isTitleOfThinker(j, job) {
+  if (!REFUSE_THINK_TITLE || !job.first || !job.chat || job.headKey !== null) return false;
+  if (!/^strata-r[0-9]+$/.test(String(j.model || "")) || !effortMap().none) return false;
+  if (Array.isArray(j.tools) && j.tools.length) return false;
+  const ms = j.messages;
+  if (ms.length !== 2 || !ms[0] || (ms[0].role !== "system" && ms[0].role !== "developer")) return false;
+  const mt = Number(j.max_tokens ?? j.max_completion_tokens ?? 0);
+  if (!(mt > 0 && mt <= 128)) return false;
+  const c = ms[0].content;
+  const sys = typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => (p && typeof p.text === "string" ? p.text : "")).join(" ") : "";
+  return /\btitle\b/i.test(sys.slice(0, 400));
+}
+const stats = { requests: 0, continued: 0, saves: 0, restores: 0, refusals: 0, save_ms: 0, restore_ms: 0, warms: 0, warms_dropped: 0,
+  ram_hits: 0, ram_borrows: 0, ram_skips: 0, ram_evictions: 0, ram_misses: 0, ram_park_refused: 0, ram_disk_backups: 0, fork_pins: 0, decode_prewarms: 0 };
+// 12/22 GH#26: mirror of conversations parked in the engine's RAM cache (newest-used first, synced against GET /metrics conversation_cache)
+let ramParked = [];   // [{seq, tokens, chat, pinned, hn, ck, usedAt}]
+let ramEpoch = { parks: 0, restores: 0, evictions: 0, refused: 0 };
+let ramLastCc = null;
+const isRamActive = (cc) => ramCacheMode() !== "ssd" && !!(cc && cc.enabled === true && Number(cc.slots) > 0 && Number(cc.budget_mib) > 0);
+const engineKeepsParked = () => !!(ramLastCc && ramLastCc.restore_keeps_parked === true);
+// Decision #35 (Trap G): strata-m5n keeps checkpoints & pin= under ckpt=0; generate.cpp (Sync/Melc) disables both (#830).
+const engineCkpt0KeepsPin = () => !!(ramLastCc && (ramLastCc.ckpt0_keeps_pin === true || (ramLastCc.ckpt0_keeps_pin !== false && ramLastCc.restore_keeps_parked === true)));
+function clearRamMirror(whyText) {
+  if (ramParked.length && whyText) log(`  RAM cache mirror cleared (${whyText}; was ${ramParked.length})`);
+  ramParked = [];
+}
+function syncRamState(cc) {
+  ramLastCc = cc || null;
+  if (!cc || !cc.enabled || !(Number(cc.slots) > 0) || !(Number(cc.budget_mib) > 0)) {
+    clearRamMirror(ramParked.length ? "engine RAM cache off" : null);
+    ramEpoch = { parks: 0, restores: 0, evictions: 0, refused: 0 };
+    return;
+  }
+  const parks = Number(cc.parks) || 0, restores = Number(cc.restores) || 0;
+  const evictions = Number(cc.evictions) || 0, refused = Number(cc.refused_total) || 0;
+  const parked = Number(cc.parked) || 0, slotsMax = Number(cc.slots) || 0;
+  // Engine restarted (counters went backwards) or engine cleared its cache (#879 non-finite recovery)
+  if (parks < ramEpoch.parks || restores < ramEpoch.restores || parked === 0) {
+    clearRamMirror(parked === 0 && ramParked.length ? "engine parked=0 (restarted or cleared)" : null);
+  } else {
+    const cap = Math.min(parked, slotsMax);
+    if (ramParked.length > cap) ramParked.length = cap;
+  }
+  ramEpoch = { parks, restores, evictions, refused };
+}
+const availHostRamBytes = () => (typeof os.availableMemory === "function" ? os.availableMemory() : os.freemem());
+const totalHostRamBytes = () => os.totalmem();
+function estimateRamBytes(entry, cc) {
+  const parkedToks = ramParked.reduce((s, p) => s + (p.tokens || 0), 0);
+  const fixedMib = (cc.fixed_mib != null && Number.isFinite(Number(cc.fixed_mib)) && Number(cc.fixed_mib) >= 0) ? Number(cc.fixed_mib) : 64;
+  const fixedBytes = fixedMib * 1024 * 1024;
+  const defBpt = (Number(cc.bytes_per_token) > 0) ? Number(cc.bytes_per_token) : RAM_BYTES_PER_TOKEN;
+  const varBytes = Math.max(0, (Number(cc.bytes) || 0) - ramParked.length * fixedBytes);
+  const bpt = (varBytes > 0 && parkedToks >= 4096) ? (varBytes / parkedToks) : defBpt;
+  return fixedBytes + (entry.tokens || 0) * Math.max(512, bpt);
+}
+function ramWillFit(entry, cc) {
+  if (!entry || !cc || !(Number(cc.budget_mib) > 0)) return false;
+  const budgetBytes = Number(cc.budget_mib) * 1024 * 1024;
+  return estimateRamBytes(entry, cc) <= budgetBytes * 0.90;
+}
+function ramParkRisk(entry, cc, incomingHit = null, ramOverride = null) {
+  if (!entry || !cc || !(Number(cc.budget_mib) > 0)) return { ok: false, backup: true, why: "no RAM cache" };
+  const budgetBytes = Number(cc.budget_mib) * 1024 * 1024;
+  const est = estimateRamBytes(entry, cc);
+  if (est > budgetBytes * 0.90) return { ok: false, backup: true, why: "exceeds RAM budget" };
+  const total = ramOverride ? ramOverride.totalBytes : totalHostRamBytes();
+  const avail = ramOverride ? ramOverride.availBytes : availHostRamBytes();
+  if (!(avail > 0) || !(total > 0)) return { ok: true, backup: false, why: "ram unknown" };
+  // Engine exact floor_mib when reported (Balt m5n), else general-user fallback clamp(total * 3%, 1024..2560 MiB)
+  const floorMib = (cc.floor_mib != null && Number.isFinite(Number(cc.floor_mib)) && Number(cc.floor_mib) > 0)
+    ? Number(cc.floor_mib)
+    : Math.max(1024, Math.min(2560, Math.round((total / (1024 * 1024)) * 0.03)));
+  const floorBytes = floorMib * 1024 * 1024;
+  // Dynamic safety cushion: clamp(total * 1.5%, 256 MiB, 512 MiB) -> 256M@16G, 360M@24G, 480M@32G, 512M@64G+
+  const cushion = Math.max(256 * 1024 * 1024, Math.min(512 * 1024 * 1024, Math.round(total * 0.015)));
+  const inCredit = incomingHit ? estimateRamBytes(incomingHit, cc) : 0;
+  const ccBytes = Number(cc.bytes) || 0;
+  const effParkedBytes = Math.max(0, ccBytes - inCredit);
+  const effParkedCount = Math.max(0, ramParked.length - (incomingHit ? 1 : 0));
+  const slotsMax = Number(cc.slots) || 0;
+  // 1. Admission risk: even after shedding all other parked entries, OS avail likely fails engine ram_floor
+  if (avail + inCredit + effParkedBytes < floorBytes + est + cushion) {
+    return { ok: false, backup: true, why: `tight RAM (avail ${Math.round(avail / 1048576)} MiB < floor ${floorMib} + est ${Math.round(est / 1048576)} MiB)` };
+  }
+  // 2. Eviction / pressure backup risk: parking will evict an existing slot OR post-park headroom is tight
+  //    (likely evicted later during a long turn). Back up to SSD (~0.1s M5NS) while STILL parking in RAM!
+  const willEvict = (slotsMax > 0 && effParkedCount >= slotsMax)
+    || (effParkedBytes + est > budgetBytes)
+    || (avail + inCredit < floorBytes + est + cushion);
+  const tightPostPark = (avail + inCredit - est) < (floorBytes + 2 * cushion);
+  if (willEvict || tightPostPark) {
+    return { ok: true, backup: true, why: willEvict ? "RAM eviction likely" : `post-park RAM tight (${Math.round((avail + inCredit - est) / 1048576)} MiB)` };
+  }
+  // Ample headroom (e.g. 64 GiB+ or light 32 GiB): strictly 0 SSD writes!
+  return { ok: true, backup: false, why: "ample RAM" };
+}
 let warming = null;   // 11/18 W11: the warm-up job being sent to Strata now
 
 // 11/27 (0.2.0, m1127-use-lanapi): Strata with an API key answers 401 to a request without it - this proxy's own calls (/metrics,
@@ -504,9 +738,13 @@ function call(method, pathname, body, timeoutMs, signal) {   // 16:1x: signal (t
   });
 }
 
-async function lastRequest() {
+async function fetchMetrics() {
   const r = await call("GET", "/metrics", null, 5000);
-  return r.status === 200 && r.body && Array.isArray(r.body.requests) ? r.body.requests[0] || null : undefined;
+  if (r.status !== 200 || !r.body || !Array.isArray(r.body.requests)) return { top: undefined, cc: undefined };
+  return { top: r.body.requests[0] || null, cc: r.body.conversation_cache || null };
+}
+async function lastRequest() {
+  return (await fetchMetrics()).top;
 }
 
 const why = (r) => `${r.status} ${(r.body && r.body.error && (r.body.error.kind ? r.body.error.kind + ": " : "") + r.body.error.message) || ""}`.trim();
@@ -573,6 +811,7 @@ async function slots(action, file) {
     if (!slotsOff()) log(`Strata cannot save sessions (${why(r)}): passing requests through, asking again in 5 minutes`);
     slotsOffUntil = Date.now() + 5 * 60000;
   }
+  if (r.status === 501) slotsNone = true; else if (r.status === 200 || r.status === 404) slotsNone = false;
   return { ...r, ms: Date.now() - t0 };
 }
 
@@ -585,7 +824,9 @@ async function save(keep = []) {
   }
   // An older file of the same conversation is replaced (its messages are the start of what Strata holds now).
   // 12/10 (the move): a file holds at least its head (hn: 2 as before, or 1 + the head's messages) and the first user message
-  const same = entries.filter((e) => e.seq.length >= (e.hn || 2) + 1 && isPrefix(e.seq, live.seq)).sort((a, b) => b.seq.length - a.seq.length);
+  // 12/15 (a): of the key the conversation was read under only (live.ck) - a file of other settings stays beside it
+  const k = live.ck || "";
+  const same = entries.filter((e) => e.seq.length >= (e.hn || 2) + 1 && isPrefix(e.seq, live.seq) && keyOk(e, k)).sort((a, b) => b.seq.length - a.seq.length);
   const e = same[0] || { file: `dsh-${crypto.randomBytes(4).toString("hex")}.bin` };
   const r = await slots("save", e.file);
   if (r.status !== 200) {
@@ -598,7 +839,8 @@ async function save(keep = []) {
   // file too: restoring a file saved after fix 3 gave 6,869, one saved before it 5,622, 12/09 17:40).  true / false from this proxy on;
   // a file of an older proxy has no pin field (unknown: taken as the root only)
   Object.assign(e, { seq: live.seq, tokens: r.body.n_saved, bytes: r.body.n_written, usedAt: Date.now(), chats: addChat(e.chats, live.chat),
-    pin: !!live.pinned, ...(live.hn && live.hn !== 2 ? { hn: live.hn } : {}) });   // 12/10 (the move): hn only when not 2 (the index stays as before)
+    pin: !!live.pinned && !live.forkPin, ...(live.hn && live.hn !== 2 ? { hn: live.hn } : {}) });   // 12/10 (the move): hn only when not 2 (the index stays as before)
+  if (k) { e.ck = k; delete e.refusedUnder; }   // 12/15 (a): written now under this key (without keys the index stays as before)
   if (!same[0]) entries.push(e);
   for (const old of same.slice(1)) drop(old, "superseded");
   // 12/04 (the long-context type): one long file at most - the one just written stays
@@ -610,18 +852,33 @@ async function save(keep = []) {
   prune([e, ...keep]);
 }
 
+// 12/15 (a): a file Strata refused for its fingerprint (another model or other settings) under key k: kept, and not tried again under k
+function keepOther(e, k) {
+  e.refusedUnder = [...(Array.isArray(e.refusedUnder) ? e.refusedUnder : []).filter((x) => x !== k), k].slice(-REFUSED_KEYS_MAX);
+  writeIndex();
+  log(`  kept ${e.file}: ${e.ck === k ? "refused under its own key (something outside the key differs)" : "saved with other settings"}`
+    + ` (key ${e.ck ? e.ck.slice(0, 8) : "unknown"}, now ${k.slice(0, 8)}); not tried again under these settings`);
+}
+// "ok", "kept" (refused for its fingerprint and kept: 12/15 (a)), "dropped" (404, another 400) or "failed" (Strata's conversation as it was or unknown)
 async function restore(e) {
+  const k = curKey();
   const r = await slots("restore", e.file);
   if (r.status !== 200) {
     stats.refusals++;
     log(`  restore refused: ${why(r)} (${(r.ms / 1000).toFixed(1)} s)`);
-    if (r.status === 404 || r.status === 400) drop(e, "Strata cannot use it");
+    let out = "failed";
+    if (k && fpRefusal(r)) { keepOther(e, k); out = "kept"; }   // 12/15 (a): before, dropped too
+    else if (r.status === 404 || r.status === 400) { drop(e, "Strata cannot use it"); out = "dropped"; }
     // A refusal for RAM leaves Strata's conversation as it was; anything else (not loaded, an engine that ended and is
     // started again) leaves it unknown.
     if (!(r.status === 503 && r.body && r.body.error && r.body.error.kind === "memory")) { live = null; lastId = null; }
-    return;
+    return out;
   }
-  live = { seq: e.seq, tokens: r.body.n_restored, fresh: true, pinned: !!e.pin, hn: e.hn || 2, pinMem: false };   // 12/09 (fix 4): a file saved with its pin; 12/10 hn
+  if (k && !e.ck) e.ck = k;   // 12/15 (a): a file of an older proxy that Strata took is of these settings
+  if (!(ramLastCc && ramLastCc.restore_keeps_parked === true)) {
+    clearRamMirror("SSD restore cleared engine RAM cache");   // GH#26: generate.cpp RESTORE calls conversations.clear()
+  }
+  live = { seq: e.seq, tokens: r.body.n_restored, fresh: true, pinned: !!e.pin, hn: e.hn || 2, pinMem: false, ck: k };   // 12/09 (fix 4): a file saved with its pin; 12/10 hn
   // 12/10 13:3x (しおり; the 3080 trial with the RAM conversation cache off): pinMem false - a conversation file holds the root and its
   // deepest checkpoint only, so Strata does not hold the head's end (the pin) after this restore
   e.usedAt = Date.now();
@@ -629,6 +886,7 @@ async function restore(e) {
   stats.restores++;
   stats.restore_ms += r.ms;
   log(`  restored ${e.file}: ${fmt(r.body.n_restored)} tokens, ${(r.ms / 1000).toFixed(1)} s`);
+  return "ok";
 }
 
 // --- head files (12/10, the person's しおり) ---
@@ -728,6 +986,16 @@ function dropHeadFile(h, whyText) {
   log(`head file dropped ${h.file} (${whyText})`);
   writeHeadFiles();
 }
+// 12/26 engine 3 (the manager 21:47): Strata refused h.  When it says "fingerprint differs" the model's files (or the settings the engine
+// checks) are not those h was saved with, so the head files of this model saved in the same run or before it are refused too: they go now
+// (before, "effort low has a head file already" kept them, and the first chat of that effort read its whole head: 12/26 21:16)
+function dropRefusedHead(h, r) {
+  dropHeadFile(h, "Strata cannot use it");
+  if (!fpRefusal(r)) return;
+  for (const x of [...headFiles]) {
+    if (x.mid === h.mid && x.run !== HEAD_RUN && (x.run === h.run || (x.at || 0) <= (h.at || 0))) dropHeadFile(x, "saved with the same earlier model files as the refused one");
+  }
+}
 // the same head: the model, the head's length and its hashes (the tool list and effort, the system message(s), the moved reminders)
 const sameHead = (h, job) => h.mid === job.mid && h.hn === job.hn && job.seq.length > job.hn && lcp(h.seq, job.seq) >= job.hn;
 // prepare() of the launcher's warm-up: a usable head file of its head is put back instead of reading the warm-up (job.served: pump does
@@ -741,11 +1009,12 @@ async function serveWarmFromFile(job) {
   if (r.status !== 200) {
     stats.refusals++;
     log(`  head restore refused (the warm-up is read instead): ${why(r)} (${(r.ms / 1000).toFixed(1)} s)`);
-    if (r.status === 404 || r.status === 400) dropHeadFile(h, "Strata cannot use it");
+    if (r.status === 404 || r.status === 400) dropRefusedHead(h, r);
     if (!(r.status === 503 && r.body && r.body.error && r.body.error.kind === "memory")) { live = null; lastId = null; }
     return false;
   }
   const top = await lastRequest();
+  if (!engineKeepsParked()) clearRamMirror("warm head file restore cleared engine RAM cache");
   live = null;
   warmed = { id: top ? top.id : null, seq: job.seq.slice(0, job.hn), pinned: true, fromFile: true };
   h.usedAt = Date.now();
@@ -793,7 +1062,21 @@ function headFor(job, best, common, warmCovers) {
 // (nothing else goes to Strata between it and the save), and only when the head ends with a user message (the moved reminders): a head of
 // system messages only gets no head-only request and no file.  Any failure: no file (today's path).
 const HEAD_ONLY_TAIL_MAX = 512;   // the warm-up's own tail (its short user message and the turn marks) is at most this many tokens
-function headOnlyBody(job) {
+const BALT_MODEL_RE = /(?:^|[\s_-])(?:Mistral-5-Nano|Balt)(?:$|[\s_-])/i;
+function isBaltSystemOnlyToolsOmitted(job, wj) {
+  // 12/31 0.3.0 (Finding #3): Mistral-5-Nano (Balt) Tekken chat template only renders [AVAILABLE_TOOLS]
+  // when a user message is present. Sending a system-only headOnlyBody ([system] + tools, no user message)
+  // evaluates ~1,181 tokens instead of ~6,448, clobbering the engine's warmed 6,448-tok pinned KV
+  // (causing Turn 1 to re-read ~5,359 tokens) and causing firstUseHeadFile to save a corrupt 1,181-tok
+  // head file. When moved <system-reminder> user messages ARE present (sys === false), tools render
+  // normally and head-only works as usual.
+  if (!wj || !Array.isArray(wj.tools) || !wj.tools.length) return false;
+  const mid = String((job && job.mid) || headModelName() || "");
+  if (BALT_MODEL_RE.test(mid)) return true;
+  const em = effortMap();
+  return !!(em && typeof em === "object" && em.none);
+}
+function headOnlyBody(job, noPark = false) {
   let wj = null;
   try { wj = JSON.parse(job.body.toString("utf8")); } catch { return null; }
   const hb = wj && headOf(wj);
@@ -801,9 +1084,11 @@ function headOnlyBody(job) {
   const msgs = hb.messages;
   const sys = !!msgs.length && msgs[msgs.length - 1].role !== "user";   // the head ends with its system/developer message(s): nothing was moved
   if (!msgs.length || (sys && !HEAD_SYSTEM_ONLY)) return { noUser: true };
+  if (sys && isBaltSystemOnlyToolsOmitted(job, wj)) return { noUser: true, sysToolsOmitted: true };
   const b = { ...wj, messages: msgs, stream: false, max_tokens: 1, strata_prefix: { ...(wj.strata_prefix || {}), messages: msgs.length } };
   delete b.stream_options;
   delete b.max_completion_tokens;
+  if (noPark && engineCkpt0KeepsPin()) b.strata_checkpoint = false;   // 0.3.0-beta.5.3 (E2-B53-2) / Decision #35: only when ckpt=0 keeps pin= & SAVE
   // 15:4x (F3): tail skip 0, so the head file is the same whatever R the engine (or the request) has (HEAD_WARM_BY_MODEL=0: as before)
   if (WARM_BY_MODEL || (HEAD_FILE_PERSIST && engineId())) b.strata_tune = { ...(b.strata_tune && typeof b.strata_tune === "object" ? b.strata_tune : {}), tail_skip: 0 };   // 16:2x: E2 low 1
   return sys ? { body: b, sys: true } : { body: b };
@@ -837,6 +1122,7 @@ async function sendHeadOnly(job, prevTop, ho, signal) {
 }
 // save the head file (Strata holds the head alone after a head-only request whose prompt was P) and list it; false: refused
 async function writeHeadFile(job, P, note = "", runOnly = false) {   // runOnly (E2 16:12): no eid - this run only
+  if (ramCacheMode() === "ram-only") return false;   // GH#26 Patch Set 14: strictly zero SSD head writes in ram-only
   const file = `head-${slugOf(job.mid)}-${job.headKey}.bin`;
   const r = await slots("save", file);
   if (r.status !== 200) {
@@ -871,6 +1157,7 @@ async function writeHeadFile(job, P, note = "", runOnly = false) {   // runOnly 
   return true;
 }
 async function saveHeadFile(job, top) {
+  if (ramCacheMode() === "ram-only") { log(`  head skipped (ram-only: no SSD write)`); return; }
   if (!job.headKey || !warmed) return;
   if (!warmed.pinned) { log(`  head skipped (the warm-up was read without a pin: no head file)`); return; }
   if (job.gone) { log(`  head skipped (the warm-up was cancelled: no head file)`); return; }
@@ -883,9 +1170,14 @@ async function saveHeadFile(job, top) {
   }
   if (!headRoomOk()) return;
   // the head-only request
-  const ho = headOnlyBody(job);
+  const ho = headOnlyBody(job, true);
   if (!ho) { log(`  head skipped (the warm-up's head could not be read: no head-only request)`); return; }
-  if (ho.noUser) { log(`  head skipped (the head ends with no user message: no head-only request)`); return; }
+  if (ho.noUser) {
+    log(ho.sysToolsOmitted
+      ? `  head skipped (system-only head omits tools on this model: keeping the warm-up's head in Strata)`
+      : `  head skipped (the head ends with no user message: no head-only request)`);
+    return;
+  }
   const o = await sendHeadOnly(job, top, ho);
   if (o.fresh) warmed = { ...warmed, id: lastId };   // Strata holds the head alone now (its pin as the warm-up's)
   if (!o.ok) {
@@ -896,6 +1188,7 @@ async function saveHeadFile(job, top) {
   const W = top.prompt_tokens || 0;
   if (!(o.P > 0 && o.P <= W && W - o.P <= HEAD_ONLY_TAIL_MAX)) {
     warmed = null;   // what Strata read was not the head: it is not known to hold it
+    firstUseFailed.add(`${job.mid}|${job.headKey}`);   // 12/31 Finding #3 defense-in-depth: do not retry the same mismatched head-only call on Turn 1
     log(`  head skipped (the head-only request's prompt ${fmt(o.P)} is not the warm-up's head (the warm-up's prompt ${fmt(W)}): no head file)`);
     return;
   }
@@ -909,6 +1202,7 @@ async function saveHeadFile(job, top) {
 // file.  All in this request's turn of the queue: the next request (dsh's title helper) comes after.  Any failure: no head file; what
 // Strata holds is then this chat (the head-only request not taken), the head alone (taken and answered), or unknown (live null).
 async function firstUseHeadFile(job, top) {
+  if (ramCacheMode() === "ram-only") return;   // GH#26: ram-only avoids SSD writes
   if (headFiles.some((x) => usableHead(x) && !x.bad && sameHead(x, job))) return;   // this run has it (12/12 B: a bad one is dropped and made again; HEAD_BAD_MAX)
   const fk = `${job.mid}|${job.headKey}`;
   if (firstUseFailed.has(fk)) {   // E2 14:16 low 1: once per head in a run
@@ -919,7 +1213,12 @@ async function firstUseHeadFile(job, top) {
   if (slotsOff() || !live) return;
   const ho = headOnlyBody(job);
   if (!ho) return;
-  if (ho.noUser) { log(`  head skipped (the head ends with no user message: no head-only request)`); return; }
+  if (ho.noUser) {
+    log(ho.sysToolsOmitted
+      ? `  head skipped (system-only head omits tools on this model: no head-only request)`
+      : `  head skipped (the head ends with no user message: no head-only request)`);
+    return;
+  }
   if (!headRoomOk()) return;
   // (1) this chat first: a file for its next turn (Strata will hold the head alone after this)
   if (!live.fresh) {
@@ -972,17 +1271,37 @@ async function firstUseHeadFile(job, top) {
 // xhigh, high, low, off) -> low, high; Sync (Qwen3.8-Flash-Next, tokenizer\chat_template.jinja 60-64: xhigh, medium, low; high is read as
 // xhigh) -> low, medium, high (dsh sends high, not xhigh: no two names of one rendering).  "none" (dsh's off) neither takes.  A model not in
 // the table: the efforts recorded for it in warm-head.json (dsh sent them).  HEAD_PREFETCH_EFFORTS (a list) narrows the table's set.
-const EFFORTS_BY_BASE = { "Qwen4-35B-A3B": ["low", "high"], "Qwen3.8-Flash-Next": ["low", "medium", "high"] };
+// 12/19 engine 3 (the owner 12/19 10:37: Melc-L offers Off, Low, High and Extra high; Sync Off, Low, Medium and Extra high): the table is
+// in dsh's ids and the rows' effort_map names them for the model (run\effort-map.json) - Melc medium -> high and high -> xhigh, so
+// its three ids are three prompts now (before, medium and high were both the template's high: two heads); Sync high -> xhigh (the
+// prompt it was: serve read high as xhigh).  One model's three heads and another's are HEAD_FILES_MAX (6)
+const EFFORTS_BY_BASE = {
+  "Qwen4-35B-A3B": ["low", "medium", "high"],
+  "Qwen3.8-Flash-Next": ["low", "medium", "high"],
+  "Mistral-5-Nano": ["low", "medium", "high"],
+};
+const KNOWN_MODEL_EFFORTS_RE = /^(?:Sync|Melc|Balt)(?:\s+v\d+\b|-[A-Za-z0-9]+)/i;
 const PREFETCH_ONLY = process.env.HEAD_PREFETCH_EFFORTS ? String(process.env.HEAD_PREFETCH_EFFORTS).split(",").map((x) => x.trim()).filter((x) => /^[a-z]{1,16}$/.test(x)) : null;
 function effortsFor(mid) {
-  const base = String(mid || "").includes(" ") ? String(mid).slice(0, String(mid).lastIndexOf(" ")) : "";
-  let list = EFFORTS_BY_BASE[base];
+  const s = String(mid || "").trim();
+  // 1. Authoritative per-model efforts from run\effort-map.json (catalog "efforts") when present
+  let list = mapModelEfforts(s);
+  // 2. Prefix match against known base families (handles multi-word v2 names like "Qwen3.8-Flash-Next Sync v2 M (FITQ v2.0.0)")
+  if (!list) {
+    const baseKey = Object.keys(EFFORTS_BY_BASE).find((k) => s === k || s.startsWith(k + " "));
+    if (baseKey) list = EFFORTS_BY_BASE[baseKey];
+  }
+  // 3. Bare v2/v1 family display names without base prefix (e.g. "Sync v2 S (FITQ v2.0.0)", "Balt v2 M (FITQ v2.0.0)", "Sync-S")
+  if (!list && KNOWN_MODEL_EFFORTS_RE.test(s)) list = ["low", "medium", "high"];
+  // 4. Fallback to efforts previously recorded in warm-head.json for unknown custom models
   if (!list) list = [...new Set(heads.filter((h) => h.model_id === mid).map((h) => effortOf(h.body)).filter((x) => typeof x === "string"))];
   return PREFETCH_ONLY ? list.filter((x) => PREFETCH_ONLY.includes(x)) : list;
 }
 let prefetchPending = null;   // the warm-up job whose head is in Strata now (prefetch starts from it when the queue is idle)
 let prefetchRun = null;       // {ctl, done}: the prefetch running now
 let prefetchOff = false;      // a real request cancelled one, or one ran: no more in this run
+let decodePrewarmDone = false;   // 0.3.0-beta.5.4 (E2-B54-1) + Patch Set 31 (D48-1): latched on HTTP 200 or >=2 non-cancelled failures
+let decodePrewarmAttempts = 0;   // 0.3.0 Patch Set 31 (D48-1): failed attempt counter (cap 2)
 const effortOf = (j) => (j && j.reasoning_effort !== undefined ? j.reasoning_effort : j && j.chat_template_kwargs && typeof j.chat_template_kwargs === "object" ? j.chat_template_kwargs.reasoning_effort : undefined);
 function withEffort(j, e) {
   const b = JSON.parse(JSON.stringify(j));
@@ -992,7 +1311,7 @@ function withEffort(j, e) {
 }
 // pump(), when it ends with nothing queued
 function startPrefetch() {
-  if (!HEAD_EFFORT_PREFETCH || !HEAD_FILE_KEEP || prefetchOff || prefetchRun || !prefetchPending || busy || queue.length || slotsOff()) return;
+  if (!HEAD_EFFORT_PREFETCH || !HEAD_FILE_KEEP || ramCacheMode() === "ram-only" || prefetchOff || prefetchRun || !prefetchPending || busy || queue.length || slotsOff()) return;
   const wjob = prefetchPending;
   prefetchPending = null;
   const ctl = { cancelled: false, by: null, at: 0, abort: null };
@@ -1017,11 +1336,43 @@ function cancelPrefetch(job) {
   c.at = Date.now();
   if (c.abort) c.abort.abort();
 }
+// 12/26 engine 3 (the manager 21:47): the warm-up's head file was refused at the end of the prefetch: before, the file was only dropped, and
+// the next new chat read its whole head (12/26 21:18, 9,854 tokens).  Now the head-only request is sent (1 token when the engine still holds
+// the pinned head, the head otherwise) and the file is saved again, in the prefetch's turn; a real request stops it as it stops the prefetch.
+// true: Strata holds the head alone (as after a warm-up), whether the file could be saved or not
+async function remakeHead(job, ctl) {
+  live = null; warmed = null;
+  if (ctl.cancelled || !headRoomOk()) return false;
+  const ho = headOnlyBody(job, true);
+  if (!ho || ho.noUser) return false;
+  const top = await lastRequest();
+  if (ctl.cancelled) return false;
+  ctl.abort = new AbortController();
+  const o = await sendHeadOnly(job, top, ho, ctl.abort.signal);
+  ctl.abort = null;
+  if (ctl.cancelled) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 3000) {
+      const t = await lastRequest();
+      if (t && (!top || t.id !== top.id)) break;   // the partial request is recorded: the engine has let it go
+      await sleep(100);
+    }
+    return false;
+  }
+  if (!o.ok || !(o.P >= HEAD_FILE_MIN_REUSED)) { log(`  prefetch: the head could not be read again (${o.ok ? `its prompt ${fmt(o.P)}` : o.failed}): no head file`); return false; }
+  warmed = { id: lastId, seq: job.seq.slice(0, job.hn), pinned: true };
+  await writeHeadFile(job, o.P, " (made again: the one before was refused)");
+  return true;
+}
 async function prefetchEfforts(job, ctl) {
+  if (ramCacheMode() === "ram-only") return;
   checkEngineId();
   let wj = null;
   try { wj = JSON.parse(job.body.toString("utf8")); } catch { return; }
   const main = effortOf(wj);
+  // 12/18 (Balt-M): wj is the body that was sent (mapped); the efforts below are dsh's ids - compare in dsh's ids, send mapped
+  const em = /^strata-r[0-9]+$/.test(String(wj && wj.model || "")) ? effortMap() : {};
+  const mainDsh = Object.keys(em).find((k) => em[k] === main) || main;
   const mainFile = headFiles.find((x) => usableHead(x) && !x.bad && sameHead(x, job));
   if (typeof main !== "string" || !mainFile) { log(`  prefetch skipped (${typeof main !== "string" ? "no effort in the head" : "no head file of the warm-up's head"})`); return; }
   const hname = headModelName();
@@ -1029,14 +1380,14 @@ async function prefetchEfforts(job, ctl) {
   const efforts = effortsFor(job.mid);
   for (const e of efforts) {
     if (ctl.cancelled) break;
-    if (e === main) continue;
+    if (e === mainDsh) continue;
     const vb = withEffort(wj, e);
     const hb = headOf(vb);
     if (!hb) break;
-    const pj = { n: job.n, mid: job.mid, hn: job.hn, seq: seqOf(vb), headKey: hash(hname ? { ...hb, model: null } : hb), body: Buffer.from(JSON.stringify(vb), "utf8"), req: job.req };
+    const pj = { n: job.n, mid: job.mid, hn: job.hn, seq: seqOf(vb), headKey: hash(hname ? { ...hb, model: null } : hb), body: Buffer.from(JSON.stringify(mappedEffortBody(vb, em)), "utf8"), req: job.req };
     if (headFiles.some((x) => usableHead(x) && !x.bad && sameHead(x, pj))) { log(`  prefetch: effort ${e} has a head file already`); continue; }
     if (!headRoomOk()) break;
-    const ho = headOnlyBody(pj);
+    const ho = headOnlyBody(pj, true);
     if (!ho || ho.noUser) break;
     const top = await lastRequest();
     if (ctl.cancelled) break;
@@ -1062,17 +1413,92 @@ async function prefetchEfforts(job, ctl) {
     if (ctl.cancelled) break;
     await writeHeadFile(pj, o.P, ` (prefetched: effort ${e})`);
   }
+  // 0.3.0-beta.5.4 (E2-B54-1) + Patch Set 31 (D48-1): short Japanese+tech decode prewarm (adapt ON, ckpt=0 -> 0 RamSlotCache slots)
+  // Executed BEFORE `if (!touched) return;` so 2nd+ startups (all 3 head-*.bin already persisted) warm VRAM experts too.
+  if (HEAD_DECODE_PREWARM && !decodePrewarmDone && !ctl.cancelled && engineKeepsParked() && mainFile) {
+    const hbMain = headOf(wj);
+    if (hbMain && Array.isArray(hbMain.messages) && hbMain.messages.length) {
+      // D48-1: if effort prefetch ran (touched===true), Strata currently holds another effort's KV;
+      // restore mainFile BEFORE decode prewarm (~93 ms) so prewarm prefills ~27 user tokens instead of 9,779!
+      if (touched) {
+        const rPre = await slots("restore", mainFile.file);
+        if (ctl.cancelled) { live = null; warmed = null; return; }
+        if (rPre.status !== 200) {
+          stats.refusals++;
+          log(`  prefetch: pre-prewarm restore of ${mainFile.file} refused (${why(rPre)}): skipping decode prewarm`);
+          live = null; warmed = null;
+          if (rPre.status === 404 || rPre.status === 400) { dropRefusedHead(mainFile, rPre); await remakeHead(job, ctl); }   // 12/26
+          return;
+        }
+        if (!engineKeepsParked()) clearRamMirror("warm head file restore cleared engine RAM cache");
+        mainFile.usedAt = Date.now();
+        writeHeadFiles();
+        log(`  prefetch: restored ${mainFile.file} before decode prewarm (${fmt(rPre.body && rPre.body.n_restored)} tokens, ${(rPre.ms / 1000).toFixed(1)} s)`);
+      }
+      const url = (job.req && typeof job.req.url === "string" && job.req.url) || "/v1/chat/completions";
+      const prewarmBody = {
+        ...wj,
+        messages: [
+          ...hbMain.messages,
+          { role: "user", content: "実装方針と検証手順を日本語で簡潔に箇条書きで答えてください。" },
+        ],
+        stream: false,
+        max_tokens: HEAD_DECODE_PREWARM_TOKENS,
+        temperature: 0.2,
+        strata_checkpoint: false,
+        strata_tune: { ...(wj.strata_tune && typeof wj.strata_tune === "object" ? wj.strata_tune : {}), tail_skip: 0 },
+      };
+      delete prewarmBody.stream_options;
+      delete prewarmBody.max_completion_tokens;
+      // 12/26 engine 3 (the manager 21:47): the head's end is marked here too (as in the head-only request).  When another request took the
+      // engine between the warm-up and this one, this one reads the whole head again: without the mark the next new chat could not go back
+      // to the head's end (12/26 21:18: 9,754 tokens in common, reused 0).  Held already, the mark changes nothing
+      if (engineCkpt0KeepsPin()) prewarmBody.strata_prefix = { messages: hbMain.messages.length };
+      else delete prewarmBody.strata_prefix;
+      const topBefore = await lastRequest();
+      if (!ctl.cancelled) {
+        const tp0 = Date.now();
+        ctl.abort = new AbortController();
+        touched = true;
+        const hr = await call("POST", url, prewarmBody, HEAD_DECODE_PREWARM_TIMEOUT_MS, ctl.abort.signal);
+        ctl.abort = null;
+        if (ctl.cancelled) {
+          const t0 = Date.now();
+          let seen = false;
+          while (Date.now() - t0 < 3000) {
+            const t = await lastRequest();
+            if (t && (!topBefore || t.id !== topBefore.id)) { seen = true; break; }
+            await sleep(100);
+          }
+          log(`  prefetch: the engine ${seen ? "let the aborted decode prewarm go" : "showed no stop of the decode prewarm"} in ${Date.now() - t0} ms`);
+        } else {
+          const topAfter = await lastRequest();
+          if (topAfter && (!topBefore || topAfter.id !== topBefore.id)) lastId = topAfter.id;
+          if (hr.status === 200) {
+            decodePrewarmDone = true;
+            stats.decode_prewarms++;
+            log(`  prefetch: Japanese decode prewarm done (${HEAD_DECODE_PREWARM_TOKENS} tok max, ${((Date.now() - tp0) / 1000).toFixed(1)} s)`);
+          } else {
+            decodePrewarmAttempts++;
+            if (decodePrewarmAttempts >= 2) decodePrewarmDone = true;
+            log(`  prefetch: Japanese decode prewarm failed (${why(hr)}, attempt ${decodePrewarmAttempts}/2, ${((Date.now() - tp0) / 1000).toFixed(1)} s)`);
+          }
+        }
+      }
+    }
+  }
   if (ctl.cancelled) { live = null; warmed = null; return; }   // what Strata holds is unknown: the request that came takes today's path
   if (!touched) return;                                         // nothing was sent: Strata still holds the main head
   const r = await slots("restore", mainFile.file);              // the main effort's head back in Strata
   if (r.status !== 200) {
     stats.refusals++;
     log(`  prefetch: the warm-up's head file was refused (${why(r)}): Strata holds another effort's head`);
-    if (r.status === 404 || r.status === 400) dropHeadFile(mainFile, "Strata cannot use it");
     live = null; warmed = null;
+    if (r.status === 404 || r.status === 400) { dropRefusedHead(mainFile, r); await remakeHead(job, ctl); }   // 12/26
     return;
   }
   const top = await lastRequest();
+  if (!engineKeepsParked()) clearRamMirror("warm head file restore cleared engine RAM cache");
   live = null;
   warmed = { id: top ? top.id : null, seq: job.seq.slice(0, job.hn), pinned: true, fromFile: true };
   mainFile.usedAt = Date.now();
@@ -1085,11 +1511,14 @@ async function restoreHead(h, job) {
   if (r.status !== 200) {
     stats.refusals++;
     log(`  head restore refused: ${why(r)} (${(r.ms / 1000).toFixed(1)} s)`);
-    if (r.status === 404 || r.status === 400) dropHeadFile(h, "Strata cannot use it");
+    if (r.status === 404 || r.status === 400) dropRefusedHead(h, r);
     if (!(r.status === 503 && r.body && r.body.error && r.body.error.kind === "memory")) { live = null; lastId = null; }
     return false;
   }
-  live = { seq: h.seq, tokens: r.body.n_restored, fresh: true, pinned: true, hn: h.hn, pinMem: true };   // the head file holds the head's end
+  if (!(ramLastCc && ramLastCc.restore_keeps_parked === true)) {
+    clearRamMirror("head file restore cleared engine RAM cache");   // GH#26: generate.cpp RESTORE calls conversations.clear()
+  }
+  live = { seq: h.seq, tokens: r.body.n_restored, fresh: true, pinned: true, hn: h.hn, pinMem: true, ck: curKey() };   // the head file holds the head's end; 12/15 (a) ck
   h.usedAt = Date.now();
   writeHeadFiles();
   job.headFile = h;
@@ -1101,35 +1530,148 @@ async function restoreHead(h, job) {
 }
 // --- end of head files ---
 
+// 0.3.0-beta.5.3 (E2-B53-3): pin shared prefix when parallel forked siblings are already queued behind job.
+function applyForkPin(job, restoredMsgs = 0) {
+  if (!FORK_PIN_QUEUE || job.forkPin || job.warm || job.compaction || job.first || (job.images || 0) > 0 || job.pin !== "added" || !queue.length) return;
+  let forkMsgs = 0, matchCount = 0;
+  for (const q of queue) {
+    if (q.gone || q.warm || q.compaction || q.mid !== job.mid || q.headKey !== job.headKey) continue;
+    if (job.chat && q.chat && q.chat === job.chat) continue;
+    const c = lcp(job.seq, q.seq);
+    if (c > job.hn && c < job.seq.length) {
+      const shared = c - 1;
+      if (shared > forkMsgs) forkMsgs = shared;
+      matchCount++;
+    }
+  }
+  if (!matchCount || forkMsgs <= restoredMsgs) return;
+  try {
+    const parsed = JSON.parse(job.body.toString("utf8"));
+    if (!parsed || !Array.isArray(parsed.messages) || forkMsgs >= parsed.messages.length) return;
+    parsed.strata_prefix = { messages: forkMsgs };
+    job.body = Buffer.from(JSON.stringify(parsed), "utf8");
+    job.forkPin = true;
+    stats.fork_pins = (stats.fork_pins || 0) + 1;
+    log(`  fork pin: pinning ${forkMsgs} shared messages for ${matchCount} queued sibling(s)`);
+  } catch { /* keep original body */ }
+}
+
 // Before a request: keep it as it is when it continues what Strata holds; otherwise save that and restore the longest
 // saved conversation the request continues, when that reaches further than what Strata would reuse anyway.
 async function prepare(job) {
   if (job.warm) {   // 11/18 W11: no save or restore around a warm-up (15:5x: but a usable head file of its head serves it)
     job.note = "warm head";
+    // 0.3.0-beta.5.3 (E2-B53-2): populate ramLastCc before warm-up #1; inject strata_checkpoint=false on engines
+    // that preserve RamSlotCache on restore (after chat() computed job.pin="own", so warmed.pinned stays true).
+    const { cc } = await fetchMetrics();
+    if (cc !== undefined) syncRamState(cc);
     if (HEAD_FILE_KEEP && HEAD_FILE_PERSIST && HEAD_WARM_FROM_FILE && job.headKey && !slotsOff()) await serveWarmFromFile(job);   // 19:4x: "1" only
+    if (!job.served && engineCkpt0KeepsPin()) {
+      try {
+        const wb = JSON.parse(job.body.toString("utf8"));
+        if (wb && typeof wb === "object" && wb.strata_checkpoint !== false) {
+          wb.strata_checkpoint = false;
+          job.body = Buffer.from(JSON.stringify(wb), "utf8");
+        }
+      } catch { /* keep original warm body */ }
+    }
     return;
   }
+  // 12/15 (a): the key this request is read under (after() gives it to live, save() to the file); (d): Strata's last request before
+  // this one is sent (topBefore: its id, null = none; undefined = /metrics did not answer, after() then uses lastId as before)
+  const k = curKey();
+  job.ck = k;
+  job.reread = null;   // 12/15 (b): prepare() runs again after a hold
+  job.topBefore = undefined;   // 12/15 (d; E2 16:19 small 1): nor the first try's value when this try passes through (slotsOff)
+  job.ramHit = null; job.ramOutgoing = null; job.ccBefore = null;   // 12/22 GH#26
+  const seenTop = (t) => { job.topBefore = t === undefined ? undefined : t ? t.id : null; };
   if (live && isPrefix(live.seq, job.seq)) {
     // 11/13: only while Strata still holds it (an unanswered /metrics keeps the old belief, as a failed check did not drop it before)
-    const top = await lastRequest();
-    if (top === undefined || (top && top.id === lastId)) { job.note = job.compaction ? "continues (summary)" : "continues"; stats.continued++; return; }
+    const { top, cc } = await fetchMetrics();
+    seenTop(top);
+    if (cc !== undefined) syncRamState(cc);
+    if (top === undefined || (top && top.id === lastId)) {
+      // 0.3.0-beta.5.3 (E2-B53-3): live-fork parent disk backup before child extends live in-place
+      if (job.chat && live.chat && job.chat !== live.chat && ramCacheMode() !== "ram-only" && !slotsOff()
+          && !live.fresh && !live.noSave && !job.compaction && live.tokens >= MIN_SAVE_TOKENS) {
+        log(`  live-fork parent backup: saving live chat before child …${job.chat.slice(-6)} extends it`);
+        await save([]);
+      }
+      applyForkPin(job, live.seq.length - 1);
+      job.note = job.compaction ? "continues (summary)" : "continues";
+      stats.continued++;
+      return;
+    }
     log(`  Strata answered someone else since (or restarted): what it holds is unknown`);
     live = null;
   }
-  if (slotsOff()) { job.note = "pass"; return; }
-  const top = await lastRequest();
+  const mode = ramCacheMode();
+  const { top, cc } = await fetchMetrics();
+  seenTop(top);
+  if (cc !== undefined) syncRamState(cc);
   if (live && !(top && top.id === lastId)) {
     log(`  Strata answered someone else since (or restarted): what it holds is unknown`);
     live = null;
   }
+  const ramOn = isRamActive(cc);
+  if (ramOn) job.ccBefore = cc ? { ...cc } : null;
   const common = live ? lcp(live.seq, job.seq) : 0;
-  const best = entries.filter((e) => isPrefix(e.seq, job.seq) && e.seq.length > common)
-    .sort((a, b) => b.seq.length - a.seq.length)[0];
-  // 11/9: a new chat shares only the tool list and the system message with the saved ones. An engine started with
-  // STRATA_QL_SESSION_ROOT=1 keeps the checkpoint at the end of that system prompt in its files, so restoring the
-  // smallest file whose first two hashes match lets Strata read only what follows the system prompt (~8-11K tokens of
-  // dsh's instructions and tools, 6-7 s, otherwise read again for every new chat and subagent). A file that gave
-  // nothing back (an engine without it) is marked and not tried again. ROOT_RESTORE=0 turns this off.
+  // 12/22 GH#26: check engine RAM conversation cache first so active multi-agent switches avoid SSD save/restore
+  // (and avoid generate.cpp's RESTORE -> conversations.clear() wiping out every other parked agent!).
+  const ramBest = ramOn
+    ? ramParked.filter((p) => keyOk(p, k) && p.seq.length < job.seq.length && isPrefix(p.seq, job.seq) && p.seq.length > common)
+        .sort((a, b) => b.seq.length - a.seq.length)[0] || null
+    : null;
+  if (slotsOff() && !ramOn) { job.note = "pass"; return; }
+  const ssdBest = (!slotsOff() && mode !== "ram-only")
+    ? entries.filter((e) => keyOk(e, k) && e.seq.length < job.seq.length && isPrefix(e.seq, job.seq) && e.seq.length > common)   // 12/15 (a): of this key; 0.3.0-beta.5.4 (#32): strict prefix (< job.seq.length)
+        .sort((a, b) => b.seq.length - a.seq.length)[0] || null
+    : null;
+  // Case A: RAM cache hit (>= any SSD match) -> skip SSD restore; in auto mode, proactively back up `live`
+  // to SSD (~0.1s M5NS) ONLY when OS RAM headroom or eviction pressure puts parking at risk (0 SSD on ample RAM!).
+  if (ramOn && ramBest && (!ssdBest || ramBest.seq.length >= ssdBest.seq.length)) {
+    job.ramHit = ramBest;
+    job.ramOutgoing = (live && !live.noSave && !job.compaction) ? { ...live } : null;
+    job.ccBefore = cc ? { ...cc } : null;
+    job.note = "switch (RAM cache)";
+    stats.ram_hits++;
+    if (mode === "auto" && live && !live.fresh && !live.noSave && !job.compaction && live.tokens >= MIN_SAVE_TOKENS && !slotsOff()) {
+      const risk = ramParkRisk(live, cc, ramBest);
+      if (risk.backup) {
+        log(`  hybrid RAM->disk backup before RAM switch (${risk.why})`);
+        await save(ssdBest ? [ssdBest] : []);
+        if (live && live.fresh) stats.ram_disk_backups++;
+      } else {
+        stats.ram_skips++;
+      }
+    } else if (live && !live.fresh && !live.noSave && !job.compaction && live.tokens >= MIN_SAVE_TOKENS) {
+      stats.ram_skips++;
+    }
+    applyForkPin(job, ramBest.seq.length - 1);
+    return;
+  }
+  // Case B: RAM-only mode -> strictly zero SSD save or SSD restore on switches (even if engine RAM cache is off/unavailable)
+  if (mode === "ram-only") {
+    const ramHeadCovers = ramOn && ((live && lcp(live.seq, job.seq) >= job.hn)
+      || ramParked.some((p) => keyOk(p, k) && lcp(p.seq, job.seq) >= job.hn));
+    if (ramOn) {
+      job.ramOutgoing = (live && !live.noSave && !job.compaction) ? { ...live } : null;
+      job.ccBefore = cc ? { ...cc } : null;
+    }
+    job.note = ramHeadCovers ? "new (RAM head borrow)" : "new (RAM only)";
+    if (ramHeadCovers) stats.ram_borrows++;
+    if (live && !live.fresh && !live.noSave && !job.compaction && live.tokens >= MIN_SAVE_TOKENS) stats.ram_skips++;
+    applyForkPin(job, 0);
+    return;
+  }
+  const best = ssdBest;
+  // 12/22 GH#26: when RAM cache is active and holds/parks a conversation sharing this request's head, do NOT call
+  // restoreHead()/restore(partial) (which calls conversations.clear() in generate.cpp and destroys all parked agents!).
+  // Instead let the engine's built-in RAM borrow reuse the head prefix in ~5 ms while keeping parked agents alive.
+  const ramHeadCovers = ramOn && !best && (
+    (live && live.pinned && lcp(live.seq, job.seq) >= job.hn) ||
+    ramParked.some((p) => keyOk(p, k) && p.pinned && lcp(p.seq, job.seq) >= job.hn)
+  );
   let partial = null;
   // 12/09 engine 3 (fix 4, plan 3): the order for a new chat's head.  (1) The warm-up Strata answered last, when nothing came since and it
   // has the same tools, effort and system message, and was read with a pin: nothing to restore (the pin is in Strata).  (2) Else the
@@ -1139,8 +1681,8 @@ async function prepare(job) {
   // 15:5x: a warm-up served from a head file on an engine that answered nothing yet (no request at all: top null) covers too
   const warmCovers = !live && !!warmed && (top ? top.id === warmed.id : HEAD_FILE_PERSIST && !!warmed.fromFile && top === null && warmed.id === null)
     && lcp(warmed.seq, job.seq) >= job.hn;
-  if (!best && ROOT_RESTORE && job.seq.length >= job.hn + 1 && common < job.hn) {
-    const cands = entries.filter((e) => !e.noRoot && e.seq.length > 2 && lcp(e.seq, job.seq) >= 2);
+  if (!best && !ramHeadCovers && ROOT_RESTORE && job.seq.length >= job.hn + 1 && common < job.hn) {
+    const cands = entries.filter((e) => keyOk(e, k) && !e.noRoot && e.seq.length > 2 && lcp(e.seq, job.seq) >= 2);   // 12/15 (a): of this key
     // 12/10 (the move): with reminders in the head, a file with the whole head (lcp >= hn: its pin covers them) comes before one with only
     // the tools and the system message (lcp 2: its pin or root is earlier); within each, as before.  hn 2: the same order as before.
     const full = (e) => (job.hn > 2 && lcp(e.seq, job.seq) >= job.hn ? 0 : 1);
@@ -1148,12 +1690,13 @@ async function prepare(job) {
     const pinnedFiles = cands.filter((e) => e.pin === true).sort(bySize);
     if (!(warmCovers && warmed.pinned)) partial = pinnedFiles[0] || (warmCovers ? null : cands.sort(bySize)[0]) || null;
   }
-  const hf = HEAD_FILE_KEEP && job.first ? headFor(job, best, common, warmCovers) : null;   // 12/10 (しおり): this run's head file, or null
+  const hf = HEAD_FILE_KEEP && job.first && !ramHeadCovers ? headFor(job, best, common, warmCovers) : null;   // 12/10 (しおり): this run's head file, or null
   // 15:5x (item 1): an old chat whose saved file is gone (or never was): its head from the head file (job.first false: a real request)
-  const oh = HEAD_FILE_KEEP && HEAD_FILE_PERSIST && !best && !hf && job.first === false && !job.compaction && job.headKey ? oldChatHead(job, common, warmCovers) : null;
-  const today = best ? `switch to ${best.file}` : partial ? `new, system prompt from ${partial.file}` : warmCovers && common < job.hn ? "new (from the warm-up)" : "new";
+  const oh = HEAD_FILE_KEEP && HEAD_FILE_PERSIST && !best && !hf && !ramHeadCovers && job.first === false && !job.compaction && job.headKey ? oldChatHead(job, common, warmCovers) : null;
+  const today = best ? `switch to ${best.file}` : ramHeadCovers ? "new (RAM head borrow)" : partial ? `new, system prompt from ${partial.file}` : warmCovers && common < job.hn ? "new (from the warm-up)" : "new";
   job.note = hf ? `new, head from ${hf.file}` : oh ? `old chat, head from ${oh.file}` : today;
-  job.fromWarm = !best && !hf && !partial && warmCovers && common < job.hn;   // 12/10 (E2 13:40 low 2): the note "new (from the warm-up)", as a flag
+  job.fromWarm = !best && !hf && !partial && !ramHeadCovers && warmCovers && common < job.hn;   // 12/10 (E2 13:40 low 2): the note "new (from the warm-up)", as a flag
+  if (ramHeadCovers) stats.ram_borrows++;
   if (job.compaction) job.note += " (summary: nothing saved)";
   // 11/27 (the owner's decision: count the pruner after B): the same chat as the one Strata holds (its system message and first user
   // message too) with an earlier message changed and not fewer messages - dsh's tool-result pruner (or another rewrite of the history)
@@ -1161,10 +1704,29 @@ async function prepare(job) {
   else if (live && common >= job.hn + 1 && common < live.seq.length && job.seq.length >= live.seq.length - 1)
     job.note += ` (history rewritten from message ${common - 1})`;
   else if (live && live.noSave) job.note += " (after a summary)";
-  // 11/27: the file chosen for the restore is held through the save's prune (it used to be dropped first when it was the oldest used)
-  // 11/27: not before a summarization request, and not what a summarization request left (live.noSave)
-  if (live && !live.fresh && !live.noSave && !job.compaction && live.tokens >= MIN_SAVE_TOKENS && !slotsOff()) await save([best, partial]);
-  if (best && !slotsOff()) await restore(best);
+  // 12/22 GH#26 + 0.3.0-beta.5.2 (E2-B52-1): skip SSD save when engine RAM cache will park `live`
+  // (no SSD restore is going to overwrite live, and `live` fits RAM budget + OS headroom);
+  // in auto mode, proactively back up `live` to disk when eviction or tight post-park headroom is likely.
+  const willRestoreSsd = !!(best || hf || oh || partial);
+  const parkRisk = (ramOn && !willRestoreSsd && !!live && !live.noSave && !job.compaction)
+    ? ramParkRisk(live, cc, null)
+    : null;
+  const ramParksLive = !!(parkRisk && parkRisk.ok);
+  if (ramParksLive) {
+    if (mode === "auto" && parkRisk.backup && !live.fresh && live.tokens >= MIN_SAVE_TOKENS && !slotsOff()) {
+      log(`  hybrid RAM->disk backup (${parkRisk.why})`);
+      await save([best, partial]);
+      if (live && live.fresh) stats.ram_disk_backups++;
+    } else if (!live.fresh && live.tokens >= MIN_SAVE_TOKENS) {
+      stats.ram_skips++;
+    }
+    job.ramOutgoing = { ...live };
+    job.ccBefore = cc ? { ...cc } : null;
+  } else if (live && !live.fresh && !live.noSave && !job.compaction && live.tokens >= MIN_SAVE_TOKENS && !slotsOff()) {
+    await save([best, partial]);
+  }
+  let got = null;   // 12/15 (b): how the restore of best went
+  if (best && !slotsOff()) got = await restore(best);
   else {
     // 12/10 (しおり): the head file, then the request in the same turn of the queue (pump sends it right after prepare); refused: today's
     // note and today's path (the partial file, as before).  Without a head file (and with HEAD_FILE_KEEP=0) this is the code before.
@@ -1183,16 +1745,90 @@ async function prepare(job) {
       if (live && live.seq === partial.seq) job.partial = partial;
     }
   }
+  // 12/15 (b): read again from the start - its file was refused (kept as of other settings, or dropped), or this chat's files are all
+  // of other settings.  GET /proxy/current gives it to the chat page while the request runs; one line here
+  let rr = null;
+  if (best && got && got !== "ok") rr = { why: got === "kept" ? "other_settings" : "refused", tokens: best.tokens || 0 };
+  else if (!best && k && !slotsOff()) {
+    const other = entries.filter((e) => !keyOk(e, k) && e.seq.length > common && isPrefix(e.seq, job.seq)).sort((a, b) => b.seq.length - a.seq.length)[0];
+    if (other) rr = { why: "other_settings", tokens: other.tokens || 0 };
+  }
+  if (rr) {
+    job.reread = { ...rr, images: job.images || 0 };
+    log(`  read again from the start: ${rr.why === "other_settings" ? "its file is of other settings" : "its file was refused"}`
+      + ` (about ${fmt(rr.tokens)} tokens, ${job.reread.images} pictures)`);
+  }
+  applyForkPin(job, best ? best.seq.length - 1 : 0);
 }
 
 // After a request: what Strata holds is now this request's conversation (its prompt and the answer it wrote).
 async function after(job) {
-  const top = await lastRequest();
-  if (!top || top.id === lastId) {
-    log(`#${job.n} ${job.note}, ${job.seq.length - 1} messages: Strata recorded no request (an error before the model)`);
+  const { top, cc } = await fetchMetrics();
+  // 12/15 (d): compared with Strata's last request before this one was sent (prepare's topBefore).  lastId alone was null after a refused
+  // restore, so a request Strata did not record (the client left during the reading) took the one before it for its own (12/15 13:47:44
+  // "#174 switch to dsh-ca2bca94.bin ... out 531, stop": #173's numbers).  A warm-up or a pass has no topBefore: lastId, as before
+  const before = job.topBefore !== undefined ? job.topBefore : lastId;
+  if (!top || top.id === before || top.id === lastId) {
+    if (cc !== undefined) syncRamState(cc);
+    log(`#${job.n} ${job.note}, ${job.seq.length - 1} messages: Strata recorded no request (${job.gone ? "the client left before it was recorded" : "an error before the model"})`);
     return;
   }
   lastId = top.id;
+  // 12/22 GH#26: reconcile RAM conversation cache mirror with engine's real ConvCacheLog counters
+  if (cc !== undefined) {
+    const prev = job.ccBefore;
+    if (!cc || !cc.enabled || !(Number(cc.slots) > 0) || !(Number(cc.budget_mib) > 0) ||
+        (prev && ((Number(cc.parks) || 0) < (Number(prev.parks) || 0) || (Number(cc.restores) || 0) < (Number(prev.restores) || 0)))) {
+      clearRamMirror(ramParked.length ? "engine restarted or RAM cache disabled" : null);
+    } else if ((Number(cc.parked) || 0) === 0) {
+      if (job.ramOutgoing && prev && (Number(cc.refused_total) || 0) > (Number(prev.refused_total) || 0)) {
+        stats.ram_park_refused++;
+        log(`  RAM park skipped by engine (${cc.last_refused || "refused"}): not tracked in RAM mirror`);
+      }
+      clearRamMirror(ramParked.length ? "engine parked=0 after request" : null);
+    } else {
+      // 1. Incoming RAM hit was taken out of parked into live by the engine
+      if (job.ramHit) {
+        ramParked = ramParked.filter((p) => p !== job.ramHit);
+        const restored = prev && (Number(cc.restores) || 0) > (Number(prev.restores) || 0);
+        const minExpect = Math.min((job.ramHit.tokens || 0) * 0.5, Math.max(0, (job.ramHit.tokens || 0) - 2048));
+        if (!restored && (top.reused || 0) < minExpect && minExpect >= 1024) {
+          stats.ram_misses++;
+          log(`  RAM cache mirror miss: expected ~${fmt(job.ramHit.tokens)} tokens reused, got ${fmt(top.reused)} (resyncing mirror)`);
+          clearRamMirror("stale mirror self-heal");
+        }
+      }
+      // 2. Outgoing live conversation: confirm engine actually parked it (not refused for ram_floor/budget/short)
+      if (job.ramOutgoing && prev) {
+        const parkedNow = (Number(cc.parks) || 0) > (Number(prev.parks) || 0);
+        const refusedNow = (Number(cc.refused_total) || 0) > (Number(prev.refused_total) || 0);
+        if (parkedNow) {
+          const out = job.ramOutgoing;
+          ramParked = ramParked.filter((p) => !(keyOk(p, out.ck || "") && isPrefix(p.seq, out.seq)));
+          ramParked.unshift({ seq: out.seq, tokens: out.tokens, chat: out.chat, pinned: !!out.pinned,
+            hn: out.hn || 2, ck: out.ck || "", usedAt: Date.now() });
+        } else if (refusedNow) {
+          stats.ram_park_refused++;
+          log(`  RAM park skipped by engine (${cc.last_refused || "refused"}): not tracked in RAM mirror`);
+        }
+      }
+      // 3. Evictions: engine evicts strictly LRU (oldest at tail of ramParked)
+      if (prev) {
+        const evDelta = Math.max(0, (Number(cc.evictions) || 0) - (Number(prev.evictions) || 0));
+        if (evDelta > 0) {
+          stats.ram_evictions += evDelta;
+          for (let i = 0; i < evDelta && ramParked.length; i++) ramParked.pop();
+        }
+      }
+      // 4. Hard clamp to engine's real parked count & slot limit
+      const cap = Math.min(Number(cc.parked) || 0, Number(cc.slots) || 0);
+      if (ramParked.length > cap) ramParked.length = cap;
+    }
+    ramLastCc = cc || null;
+    ramEpoch = cc && cc.enabled
+      ? { parks: Number(cc.parks) || 0, restores: Number(cc.restores) || 0, evictions: Number(cc.evictions) || 0, refused: Number(cc.refused_total) || 0 }
+      : { parks: 0, restores: 0, evictions: 0, refused: 0 };
+  }
   // 12/09 (fix 4, plan 2): the head's key (its first 8) and how the pin went - added (by this proxy), own (the request had it: the
   // launcher's warm-up), ckpt0 (a strata_prefix with strata_checkpoint false: the engine ignores the pin), no (no head, or a head
   // without it) - at the end of the line (the readers of these lines read from the start)
@@ -1220,7 +1856,8 @@ async function after(job) {
     else pinMem = prevPinMem;
   }
   live = { seq: job.seq, tokens: (top.prompt_tokens || 0) + (top.output_tokens || 0), fresh: false, noSave: !!job.compaction, chat: job.chat,
-    pinned: job.pin === "own" || job.pin === "added", hn: job.hn, ...(HEAD_FILE_KEEP ? { pinMem } : {}) };   // 12/10 hn   // 12/09 (fix 4, plan 3): saved with the file (pin)
+    pinned: job.pin === "own" || job.pin === "added", hn: job.hn, ...(job.forkPin ? { forkPin: true } : {}), ...(HEAD_FILE_KEEP ? { pinMem } : {}),   // 12/10 hn   // 12/09 (fix 4, plan 3): saved with the file (pin)
+    ck: job.ck !== undefined ? job.ck : curKey() };   // 12/15 (a): the key it was read under (a pass: the key now)
   addUsage(job.chat, top);   // 11/27 (0.2.0, engine 2; the chat page's 11): this chat's running totals
   if (job.partial && (top.reused || 0) < 1000) {   // the restored file held no checkpoint at the system prompt's end
     job.partial.noRoot = true;
@@ -1362,7 +1999,7 @@ async function pump() {
       if (h === "failed") {                 // 11/19 0.1.2: started LOAD_TRIES times and it stopped again each time
         log(`#${job.n} Strata's engine stopped again after ${LOAD_TRIES} starts: answering with an error`);
         failJob(job, `Strata's engine stopped and did not stay up after ${LOAD_TRIES} starts. `
-          + "Close the app and open it again; if it happens again, see run\strata-auto.log (the engine's log).");
+          + "Close the app and open it again; if it happens again, see run\\strata-auto.log (the engine's log).");
         break;
       }
       if (job.gone) break;
@@ -1432,7 +2069,10 @@ function chat(req, res, body, warm = false) {
   const hn = hb && mv && mv.head > 0 ? 1 + hb.messages.length : 2;
   const added = pinHead(j, hb, warm);
   if (added) dirty = true;
-  if (dirty) body = Buffer.from(JSON.stringify(j), "utf8");
+  // 12/18 engine 3 (Balt-M): the body sent says the model's level for dsh's effort (effortMap) - after the head is taken, so the head, its
+  // key and warm-head.json keep dsh's ids and a replay (warm-up, prefetch) is mapped once, here
+  const sent = tm ? mappedEffortBody(j, effortMap()) : j;
+  if (dirty || sent !== j) body = Buffer.from(JSON.stringify(sent), "utf8");
   const headKey = hb ? hash(hname ? { ...hb, model: null } : hb) : null;   // 11/18 W11: with the unified head the model (rank) does not make another head
   // 12/09 (fix 4, plan 2): how the pin went with this request (the log line's "pin")
   const pin = added ? "added" : j.strata_prefix === undefined ? "no" : j.strata_checkpoint === false ? "ckpt0" : "own";
@@ -1440,6 +2080,7 @@ function chat(req, res, body, warm = false) {
     compaction: !warm && isCompaction(j), chat: chatId ?? null,   // 11/27
     hn, mv: MOVE_REMINDERS ? (mv ? `${mv.moved}/${mv.head}` : "off") : null,   // 12/10 (the move): moved now / reminders in the head; off = a chat begun before
     first: !warm && !j.messages.some((m) => m && m.role === "assistant"), mid: hname || (typeof j.model === "string" ? j.model : ""),   // 12/10 (しおり)
+    images: warm ? 0 : countImages(j),   // 12/15 (b): the pictures read again with the chat when its file cannot be used
     // 16:2x (E2 16:12; 16:3x E2 16:15 new low 1): the tail skip it is read at - null when the request names none (a model name that is not
     // strata-rN is read at the engine's start-up R: CUDA serve's default 7)
     tail: j.strata_tune && typeof j.strata_tune === "object" && j.strata_tune.tail_skip !== undefined && j.strata_tune.tail_skip !== null ? Number(j.strata_tune.tail_skip) : null };
@@ -1461,6 +2102,25 @@ function chat(req, res, body, warm = false) {
     }
   }
   if (tm) log(`#${job.n} model ${j.model}: tail skip ${tm[1]}`);
+  const ramHandlesSide = !!(typeof isRamActive === "function" && isRamActive(ramLastCc));
+  if (!warm && isTitleOfThinker(j, job)) {   // 12/26
+    log(`#${job.n} a title request refused: this model always thinks, so its ${Number(j.max_tokens ?? j.max_completion_tokens)} tokens would hold no title`);
+    stats.side_refused = (stats.side_refused || 0) + 1;
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "this model always thinks: a title cannot be written within the request's max_tokens", type: "side_request_refused" } }));
+    return;
+  }
+  if (SIDE_NOFILES_MODE !== "off" && slotsNone && !ramHandlesSide && !warm && !job.compaction) {
+    const refuseSide = headKey === null && (SIDE_NOFILES_MODE === "all" || isEphemeralTitleSide(j, job));
+    if (refuseSide) {
+      log(`#${job.n} a side request (no system message and tools) refused: Strata keeps no session files, and it would drop the conversation it holds and its pin`);
+      stats.side_refused = (stats.side_refused || 0) + 1;
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "this Strata engine keeps no session files: a request without the chat's head would drop the conversation it holds", type: "side_request_refused" } }));
+      return;
+    }
+    if (lastWarm && headKey && headKey !== lastWarm.key) log(`#${job.n} another head than the warm-up's (Strata keeps no session files: the conversation it holds is dropped)`);
+  }
   // A streaming client that waits its turn (or a save and a restore) gets the stream's headers and SSE comments, as
   // Strata itself sends while a request waits in its queue, so it does not give up on a silent connection.
   if (j.stream) {
@@ -1510,6 +2170,7 @@ async function saveLive(res) {
       else if (live.fresh) out = { saved: true, why: "already saved", tokens: live.tokens };
       else if (live.tokens < MIN_SAVE_TOKENS) out = { saved: false, why: `short (${live.tokens} tokens)` };
       else if (isLong(live.tokens) && !longSaveOk(live.tokens).ok) out = { saved: false, why: longSaveOk(live.tokens).why };   // 12/04
+      else if (ramCacheMode() === "ram-only") out = { saved: false, why: "session_cache_mode is ram-only" };
       else if (slotsOff()) out = { saved: false, why: "Strata cannot save sessions now" };
       else {
         const top = await lastRequest();
@@ -1547,13 +2208,15 @@ async function forget(req, res) {
     const want = new Set(ids);
     const hit = entries.filter((e) => (e.chats || []).some((c) => want.has(c)));
     for (const e of hit) drop(e, "its chat was deleted");
+    const beforeRam = ramParked.length;
+    ramParked = ramParked.filter((p) => !(p.chat && want.has(p.chat)));   // 12/22 GH#26: drop deleted chat from RAM mirror too
     const forgotLive = !!(live && live.chat && want.has(live.chat));
     let goneUsage = 0;   // 11/27 (engine 2): a deleted chat's running totals go too
     for (const id of want) if (usage[id]) { delete usage[id]; goneUsage++; }
     if (goneUsage) writeUsage();
     if (forgotLive) { live = null; lastId = null; }
     writeIndex();
-    out = { removed: hit.map((e) => e.file), forgot_live: forgotLive, unknown: entries.filter((e) => !(e.chats || []).length).length };
+    out = { removed: hit.map((e) => e.file), forgot_live: forgotLive, forgot_ram: beforeRam - ramParked.length, unknown: entries.filter((e) => !(e.chats || []).length).length };
   } catch (e) { out = { error: { message: e.message } }; }
   busy = false;
   pump();
@@ -1565,6 +2228,7 @@ async function forget(req, res) {
 // chat's running totals.
 //  - GET /proxy/current: {"chat": the request in flight (from its restore to its end; null: none, a warm-up, or a client without
 //    dsh's chat id), "n", "since" (ms), "waiting": the chats queued behind it, oldest first}.  Cheap: the relay reads it every second.
+//    12/15 (b): and "reread" (null, or {why, tokens, images} while the request in flight is read again from the start: see prepare()).
 //  - GET /proxy/usage?chats=<id>,<id>,... (at most 64): {"chats": {id: row}, "sum": row over the listed chats, "at"}, row =
 //    {requests, input (prompt tokens), cached (reused of them), output, prefill_tok_s (read / prompt time), decode_tok_s (the
 //    engine's generated / decode time)}.  Added up from Strata's row of each finished request (after()), kept in
@@ -1643,7 +2307,9 @@ const usageRow = (x) => ({ requests: x.requests, input: x.input, cached: x.cache
   decode_tok_s: x.decode_ms > 0 ? Math.round((10 * x.dgen) / (x.decode_ms / 1000)) / 10 : null });
 function currentView(res) {
   const body = { chat: (running && running.chat) || null, n: running ? running.n : null, since: running ? running.at : null,
-    waiting: queue.filter((q) => !q.warm && !q.gone && q.chat).map((q) => q.chat) };
+    waiting: queue.filter((q) => !q.warm && !q.gone && q.chat).map((q) => q.chat),
+    // 12/15 (b): {why: "other_settings" | "refused", tokens: the file's, images: the request's} while a request read again from the start runs
+    reread: running && running.chat && running.reread ? running.reread : null };
   res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
 }
@@ -1669,8 +2335,20 @@ function status(res) {
     heads: heads.map((h) => ({ count: h.count, last: h.last, model: h.body.model, tools: (h.body.tools || []).length })),
     live: live && { messages: live.seq.length - 1, tokens: live.tokens, saved: live.fresh },
     files: entries.map((e) => ({ file: e.file, messages: e.seq.length - 1, tokens: e.tokens, gib: Number(gib(e.bytes || 0)), used: new Date(e.usedAt).toLocaleString("sv-SE"),
-      chats: (e.chats || []).length })),   // 11/27: how many chat ids a file carries (0: an older file); the ids themselves are not shown
+      chats: (e.chats || []).length,   // 11/27: how many chat ids a file carries (0: an older file); the ids themselves are not shown
+      ...(curKey() ? { these_settings: keyOk(e, curKey()) } : {}) })),   // 12/15 (a): false = kept for other settings
+    key: curKey() ? curKey().slice(0, 8) : null,   // 12/15 (a): the key now (null: no keys, as before)
+    ram_cache: {   // 12/22 GH#26: engine RAM conversation cache priority status
+      mode: ramCacheMode(),
+      active: isRamActive(ramLastCc),
+      slots: ramLastCc ? (ramLastCc.slots ?? null) : null,
+      budget_mib: ramLastCc ? (ramLastCc.budget_mib ?? null) : null,
+      engine_parked: ramLastCc ? (ramLastCc.parked ?? 0) : 0,
+      mirror_parked: ramParked.length,
+      bytes: ramLastCc ? (ramLastCc.bytes ?? 0) : 0,
+    },
     stats,
+    decode_prewarm: { enabled: HEAD_DECODE_PREWARM, tokens: HEAD_DECODE_PREWARM_TOKENS, timeout_ms: HEAD_DECODE_PREWARM_TIMEOUT_MS, done: decodePrewarmDone, attempts: decodePrewarmAttempts },
     ...(HEAD_FILE_KEEP ? { head_files: headFiles.map((h) => ({ file: h.file, tokens: h.tokens, gib: Number(gib(h.bytes || 0)), this_run: h.run === HEAD_RUN, bad: !!h.bad })) } : {}),   // 12/10 (しおり)
   };
   res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });

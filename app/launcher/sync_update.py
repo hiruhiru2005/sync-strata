@@ -147,7 +147,12 @@ if (-not $NoClose) {
     if ((Test-Path -LiteralPath $py) -and (Test-Path -LiteralPath $sy)) {
         Say 'エンジンと dsh を止めています（「全て閉じる」と同じ）…' 'Stopping the engine and dsh (the same as "close everything")...'
         $env:SYNC_HOME = $SyncHome
+        # 0.2.2 #6 (12/16 engine 3): python -X utf8 writes UTF-8 into the pipe, and PowerShell reads a program's output with
+        # [Console]::OutputEncoding (CP932 on Japanese Windows): the Japanese lines were garbled. Read it as UTF-8, then put it back.
+        $enc0 = $null
+        try { $enc0 = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
         $o = & $py -s -X utf8 $sy down --all
+        if ($null -ne $enc0) { try { [Console]::OutputEncoding = $enc0 } catch { } }
         foreach ($l in @($o)) { Write-Host ('  ' + $l) }
     }
     # "down" does not close the app frame (Sync-Strata.exe) itself: the update replaces its file, so it is closed here

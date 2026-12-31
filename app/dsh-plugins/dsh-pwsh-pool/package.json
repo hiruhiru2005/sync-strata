@@ -1,0 +1,16 @@
+{
+  "name": "dsh-pwsh-pool",
+  "version": "0.3.0",
+  "description": "1st-party sandboxed persistent PowerShell worker pool for Sync-Strata (DSH ctx.shell provider, Win32 ACL + CLM + Job Object preserved).",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js"
+  ],
+  "license": "MIT",
+  "private": true
+}

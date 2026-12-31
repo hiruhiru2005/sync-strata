@@ -159,15 +159,29 @@ const RING_R = 12.5, RING_L = 2 * Math.PI * RING_R;
 const RING_SVG = `<svg viewBox="0 0 32 32" class="ctx-ring" aria-hidden="true">
   <circle cx="16" cy="16" r="${RING_R}" class="ctx-track"/>
   <circle cx="16" cy="16" r="${RING_R}" class="ctx-arc" stroke-dasharray="0 ${RING_L.toFixed(2)}" transform="rotate(-90 16 16)"/>
-  <text x="16" y="16.6" class="ctx-num" text-anchor="middle" dominant-baseline="middle">—</text></svg><span class="spinner ctx-spin" aria-hidden="true"></span>`;
+  <text x="16" y="16.6" class="ctx-num" text-anchor="middle" dominant-baseline="middle">—</text></svg><span class="spinner ctx-spin" aria-hidden="true"><svg viewBox="0 0 32 32" class="ctx-spin-svg"><circle cx="16" cy="16" r="14.5" pathLength="360" stroke-dasharray="28 332" transform="rotate(-104 16 16)"/></svg></span>`;
 
 function ctxRingUpdate(btn, c, busy) {
-  if (!btn.querySelector(".ctx-ring")) btn.innerHTML = RING_SVG;
-  const frac = c.used != null && c.win ? Math.min(1, c.used / c.win) : 0;
-  btn.querySelector(".ctx-arc").setAttribute("stroke-dasharray", `${(frac * RING_L).toFixed(2)} ${RING_L.toFixed(2)}`);
-  btn.querySelector(".ctx-num").textContent = c.used != null && c.win ? `${Math.round((c.used / c.win) * 100)}%` : "—";
-  btn.className = `icon-btn ctx-meter ${ctxLevel(c)}${busy ? " busy" : ""}`;
-  btn.setAttribute("aria-label", c.used != null && c.win ? tr("Context {0} / {1} (tap for details)", [kTok(c.used), kTok(c.win)]) : tr("Context usage"));
+  if (!btn._ctxArc) {
+    if (!btn.querySelector(".ctx-ring")) btn.innerHTML = RING_SVG;
+    btn._ctxArc = btn.querySelector(".ctx-arc");
+    btn._ctxNum = btn.querySelector(".ctx-num");
+    btn._ctxSpin = btn.querySelector(".ctx-spin");
+    if (btn._ctxSpin && typeof Fx !== "undefined" && Fx.phase) Fx.phase(btn._ctxSpin, 900);
+  }
+  const has = c.used != null && !!c.win;
+  const frac = has ? Math.min(1, c.used / c.win) : 0;
+  const dash = `${(frac * RING_L).toFixed(2)} ${RING_L.toFixed(2)}`;
+  const num = has ? `${Math.round((c.used / c.win) * 100)}%` : "—";
+  const cls = `icon-btn ctx-meter ${ctxLevel(c)}${busy ? " busy" : ""}`;
+  const aria = has ? tr("Context {0} / {1} (tap for details)", [kTok(c.used), kTok(c.win)]) : tr("Context usage");
+  const key = `${dash}|${num}|${cls}|${aria}`;
+  if (btn._ctxKey === key) return;
+  btn._ctxKey = key;
+  if (btn._ctxArc) btn._ctxArc.setAttribute("stroke-dasharray", dash);
+  if (btn._ctxNum) btn._ctxNum.textContent = num;
+  if (btn.className !== cls) btn.className = cls;
+  btn.setAttribute("aria-label", aria);
 }
 
 // 11/14: the rows are shared by the sheet and the PC's side panel (wide.js); short: without the long note
@@ -305,7 +319,12 @@ function ChatView(go, sessionId, subInfo) {
   let touching = false;
   let gestureUntil = 0;   // この時刻までの動きは本人の操作（慣性・ホイール・キー）
   let lastTop = 0;
-  const toBottom = () => { sticky = true; scroller.scrollTop = scroller.scrollHeight; };
+  let scrollRaf = 0;
+  let jumpHidden = true;
+  const setJumpHidden = (hide) => {
+    if (hide !== jumpHidden) { jumpHidden = hide; jump.classList.toggle("hidden", hide); }
+  };
+  const toBottom = () => { sticky = true; scroller.scrollTop = scroller.scrollHeight; lastTop = scroller.scrollTop; setJumpHidden(true); };
   function keepBottom(fn) {
     const stick = sticky && !touching;
     fn();
@@ -318,12 +337,22 @@ function ChatView(go, sessionId, subInfo) {
   scroller.addEventListener("touchcancel", release, { passive: true });
   scroller.addEventListener("wheel", (e) => { gesture(400); if (e.deltaY < 0) sticky = false; }, { passive: true });
   scroller.addEventListener("keydown", (e) => { if (/^(PageUp|ArrowUp|Home)$/.test(e.key)) { gesture(600); sticky = false; } });
+  // 0.3.0 Patch Set 28 (P0-2): single passive rAF-coalesced scroll listener (at most 1 scrollHeight read per frame)
+  function syncScrollState() {
+    scrollRaf = 0;
+    const top = scroller.scrollTop;
+    const byUser = touching || performance.now() < gestureUntil;
+    if (byUser && top < lastTop - 1) sticky = false;
+    const g = scroller.scrollHeight - top - scroller.clientHeight;
+    if (g <= 48) sticky = true;
+    lastTop = top;
+    setJumpHidden(g < 140);
+  }
   scroller.addEventListener("scroll", () => {
     const top = scroller.scrollTop;
     const byUser = touching || performance.now() < gestureUntil;
     if (byUser && top < lastTop - 1) sticky = false;
-    if (gap() <= 48) sticky = true;
-    lastTop = top;
+    if (!scrollRaf) scrollRaf = requestAnimationFrame(syncScrollState);
   }, { passive: true });
 
   // --- building transcript entries ---
@@ -525,7 +554,7 @@ function ChatView(go, sessionId, subInfo) {
     live = null;
   }
 
-  function startLive(attemptId) {
+  function startLive(attemptId, opts) {
     dropLive();
     const body = h("div", { class: "md" });
     const count = h("span", { class: "think-count" });
@@ -535,23 +564,66 @@ function ChatView(go, sessionId, subInfo) {
     const label = h("span", {}, tr("Thinking…"));
     const rbody = h("div", { class: "reasoning-body" });
     const think = h("details", { class: "reasoning live-think-box hidden" }, h("summary", { class: "live-think muted" }, spin, label, count), rbody);
-    think.addEventListener("toggle", () => { if (think.open && live) rbody.textContent = live.rtext; });
+    think.addEventListener("toggle", () => {
+      if (!think.open || !live) return;
+      if (typeof document !== "undefined" && typeof document.createTextNode === "function") {
+        if (!live.rnode) { live.rnode = document.createTextNode(live.rtext); rbody.replaceChildren(live.rnode); }
+        else if (live.rdrawn < live.rtext.length) live.rnode.appendData(live.rtext.slice(live.rdrawn));
+      } else {
+        rbody.textContent = live.rtext;
+      }
+      live.rdrawn = live.rtext.length;
+    });
     // 0.2.0（11/27 本人の頼み ⑩）: 読み込み中・書き込み中も，左上と同じ形（「読み込み中 42% 5,000tok 812tok/s」）でこの欄に出す．
     // 読み込み中は欄の上（まだ思考が無い），書き込み中は思考の下．考え中は思考の見出しが同じ形になる（liveStage）
     const toolText_ = h("span", { class: "live-stage-text" });
     const toolLine = h("div", { class: "live-stage muted hidden" }, h("span", { class: "spinner small" }), toolText_);
     const stageText_ = h("span", { class: "live-stage-text" });
     const stage = h("div", { class: "live-stage muted hidden" }, h("span", { class: "spinner small" }), stageText_);
-    live = { attemptId, text: "", reasoning: 0, rtext: "", el: h("div", { class: "msg assistant live" }, think, stage, toolLine, body), body, think, count,
-      spin, label, rbody, stage, stageText: stageText_, toolLine, toolText: toolText_, calls: new Map(), frame: 0, timer: 0, drawn: 0, md: Md.stream(body) };
-    StageLive.begin(sessionId, attemptId);   // 12/02: this answer's own stream decides the stage once it has begun
+    // 12/15（draft-cvec-cache-1215 の b．エンジン 3）: 控えが使えず会話を最初から読み直す間の 1 行（読み込み中の行の上．返事の本文には入れない）
+    const rrText_ = h("span", { class: "live-stage-text" });
+    const rr = h("div", { class: "live-stage muted hidden" }, h("span", { class: "spinner small" }), rrText_);
+    // 0.2.2 #16 の 3 つ目（12/16 エンジン 3．作者の決め 12/16 10:0x，印はエンジン 1 と合わせた 10:15）: serve が画像を CPU の読み取りで
+    // 読んでいる間の 1 行（読み直しの行の下．返事の本文には入れない）
+    const icText_ = h("span", { class: "live-stage-text" });
+    const ic = h("div", { class: "live-stage muted hidden" }, h("span", { class: "spinner small" }), icText_);
+    live = { attemptId, text: "", reasoning: 0, rtext: "", el: h("div", { class: "msg assistant live" }, think, rr, ic, stage, toolLine, body), body, think, count,
+      spin, label, rbody, rnode: null, rdrawn: 0, stage, stageText: stageText_, toolLine, toolText: toolText_, rr, rrText: rrText_, ic, icText: icText_, calls: new Map(), frame: 0, timer: 0, drawn: 0, md: Md.stream(body) };
+    StageLive.begin(sessionId, attemptId, opts);   // 12/02: this answer's own stream decides the stage once it has begun
     keepBottom(() => asks.before(live.el));
     if (ready) rise(live.el);
     // 12/02（本人の頼み 1）: the numbers move every frame (StageLive: nothing more is asked of the relay or the engine)
     const L = live;
     StageLive.bind(count, () => (live === L ? countText() : ""));
     StageLive.bind(stageText_, () => (live === L ? lineText() : ""));
+    StageLive.bind(rrText_, () => (live === L ? rereadText() : ""));   // 12/15 (b)
+    StageLive.bind(icText_, () => (live === L ? imageCpuText() : ""));   // 0.2.2 #16 の 3 つ目
     liveView();
+  }
+
+  // 12/15（draft-cvec-cache-1215 の b．エンジン 3）: 中継（session-proxy の /proxy/current の reread）が，この会話を最初から読み直していると言う間．
+  // 控えが今と違う設定（無検閲の入・切，モデル）で作った物か，Strata に断られた時．段が無い（画像の読み直し）か読み込み中の間だけ出す
+  function rereadText() {
+    const st = Store.S.strata;
+    const rr = st && st.online && st.chat === sessionId && st.reread && typeof st.reread === "object" ? st.reread : null;
+    const ph = StageLive.stageOf(sessionId);
+    if (!rr || (ph && ph !== "reading")) return "";
+    const tok = fmtN(Math.max(1000, Math.round((Number(rr.tokens) || 0) / 1000) * 1000));
+    const n = Number(rr.images) || 0;
+    return n > 0 ? tr("The cache cannot be used, so the chat is read again from the start (about {0} tokens, {1} images)", [tok, fmtN(n)])
+      : tr("The cache cannot be used, so the chat is read again from the start (about {0} tokens)", [tok]);
+  }
+
+  // 0.2.2 #16 の 3 つ目（12/16 エンジン 3）: serve（/metrics の live.image_read）が，この会話の画像を CPU の読み取りで読んでいる間．
+  // GPU で読めない時だけ立つ（HIP・常駐でない形・貸した後の空き不足・読みの途中の誤りで CPU で読み直す時・CPU の読み取りだけの PC）．
+  // 画像は serve の「読み込み中」より前に読むので，段が無いか読み込み中の間だけ出す．2 枚以上なら何枚目か
+  function imageCpuText() {
+    const st = Store.S.strata;
+    const ir = st && st.online && st.chat === sessionId && st.image_read && typeof st.image_read === "object" ? st.image_read : null;
+    const ph = StageLive.stageOf(sessionId);
+    if (!ir || ir.on !== "cpu" || (ph && ph !== "reading")) return "";
+    return ir.of > 1 && ir.n > 0 ? tr("Reading the image on the CPU, so this takes a while ({0} of {1})", [fmtN(ir.n), fmtN(ir.of)])
+      : tr("Reading the image on the CPU, so this takes a while");
   }
 
   // 0.2.0（11/27 ⑩）: the stage of this chat in the same form as the pill.  12/02（本人の頼み 2）: one stage at a time, in this order -
@@ -570,11 +642,11 @@ function ChatView(go, sessionId, subInfo) {
     const p = StageLive.parts(StageLive.view(sessionId));
     return p ? `${p.label} ${p.nums}`.trim() : ph === "reading" ? tr("Reading") : tr("Writing");
   }
-  function liveView() {
+  function liveView(skipScroll = false) {
     if (!live) return;
     const ph = StageLive.stageOf(sessionId);
     const thinking = thinkingNow(ph);
-    keepBottom(() => {
+    const applyView = () => {
       live.think.classList.toggle("hidden", !(thinking || live.reasoning > 0));
       live.spin.classList.toggle("hidden", !thinking);
       const label = thinking ? (ph ? tr("Thinking") : tr("Thinking…")) : tr("Thinking ({0} chars)", [live.rtext.length]);
@@ -584,10 +656,18 @@ function ChatView(go, sessionId, subInfo) {
       const line = lineText();
       if (live.stageText.textContent !== line) live.stageText.textContent = line;
       live.stage.classList.toggle("hidden", !(ph === "reading" || ph === "writing"));
+      const rrLine = rereadText();   // 12/15 (b)
+      if (live.rrText.textContent !== rrLine) live.rrText.textContent = rrLine;
+      live.rr.classList.toggle("hidden", !rrLine);
+      const icLine = imageCpuText();   // 0.2.2 #16 の 3 つ目
+      if (live.icText.textContent !== icLine) live.icText.textContent = icLine;
+      live.ic.classList.toggle("hidden", !icLine);
       const note = ph === "reading" || thinking ? "" : toolNote(live.calls);
       live.toolLine.classList.toggle("hidden", !note);
       if (note && live.toolText.textContent !== note) live.toolText.textContent = note;
-    });
+    };
+    if (skipScroll) applyView();
+    else keepBottom(applyView);
   }
 
   function liveChunk(c, n = 1) {
@@ -627,7 +707,12 @@ function ChatView(go, sessionId, subInfo) {
   // 11/16 係 G2: 既定は 15 ms．測りのときは fx.js の SyncFps（localStorage syncFps {"text":60|120|240|0} か ?textfps=）で替えられる（0 は毎コマ）．
   const LIVE_MS_PC = typeof SyncFps !== "undefined" ? SyncFps.textMs : 0;   // 11/16 夜: 既定は毎コマ（届いた時だけ描く）
   const livePc = typeof window !== "undefined" && window.matchMedia ? window.matchMedia("(hover: hover) and (pointer: fine)") : null;
-  const liveMs = () => (livePc && livePc.matches ? LIVE_MS_PC : 0);
+  const liveMs = () => {
+    if (livePc && livePc.matches) return LIVE_MS_PC;
+    // 0.3.0 Patch Set 28 (P1-6): cap touch/120Hz ProMotion DOM updates to ~60fps (and ~25fps on >2 KB uncommitted blocks)
+    const tail = live && live.md && live.md.tailLen ? live.md.tailLen() : 0;
+    return tail > 2048 ? 40 : 16;
+  };
   function scheduleLive() {
     const L = live;
     if (!L || L.frame || L.timer) return;
@@ -646,11 +731,18 @@ function ChatView(go, sessionId, subInfo) {
     if (live.timer) { clearTimeout(live.timer); live.timer = 0; }
     live.drawn = performance.now();
     keepBottom(() => {
-      liveView();   // 12/02: which lines show (one stage at a time), the thinking's title; the numbers are StageLive's
-      if (live.think.open) {   // 11/10: 欄の一番下まで送ってあれば，届いた分に付いて下へ送り続ける（上に戻して読んでいる間は動かさない）
+      liveView(true);   // Patch Set 28 (P0-2): single outer keepBottom() — no nested scrollTop=scrollHeight forced layout
+      if (live.think.open && live.rdrawn < live.rtext.length) {   // Patch Set 28 (P1-6): incremental appendData (O(delta) vs O(N) CoreText re-shape)
         const rb = live.rbody;
         const atEnd = rb.scrollTop + rb.clientHeight >= rb.scrollHeight - 16;
-        rb.textContent = live.rtext;
+        const delta = live.rtext.slice(live.rdrawn);
+        if (typeof document !== "undefined" && typeof document.createTextNode === "function") {
+          if (!live.rnode) { live.rnode = document.createTextNode(live.rtext); rb.replaceChildren(live.rnode); }
+          else live.rnode.appendData(delta);
+        } else {
+          rb.textContent = live.rtext;
+        }
+        live.rdrawn = live.rtext.length;
         if (atEnd && !touching) rb.scrollTop = rb.scrollHeight;   // 11/16: 指が触れている間は動かさない（指と取り合わない）
       }
       live.md.update(live.text, full);
@@ -658,7 +750,7 @@ function ChatView(go, sessionId, subInfo) {
   }
 
   function seedLive(attempt) {
-    startLive(attempt.attemptId);
+    startLive(attempt.attemptId, { seeded: true });
     for (const r of attempt.stream || []) {
       const n = Array.isArray(r.texts) ? r.texts.length : 1;   // 12/02: the pieces that came in (the stream's own count)
       if (r.type === "text-chunks") liveChunk({ type: "text-delta", text: r.texts.join("") }, n);
@@ -986,14 +1078,26 @@ function ChatView(go, sessionId, subInfo) {
       if (m) m.classList.toggle("hidden", !run);
     }
   }
+  let lastSubN = -1;
+  let subBarText = null;
   function renderSubBar() {
     const n = Store.runningUnder(sessionId);
+    if (n === lastSubN) return;
+    lastSubN = n;
     subBar.classList.toggle("hidden", !n);
-    if (n) subBar.replaceChildren(h("span", { class: "spinner small" }), h("span", { class: "grow" }, trp("{0} subagent running", "{0} subagents running", n)), icon("chevron", "small turn"));
+    if (!n) return;
+    const label = trp("{0} subagent running", "{0} subagents running", n);
+    if (subBarText && subBarText.parentNode === subBar) {
+      subBarText.textContent = label;
+    } else {
+      const sp = h("span", { class: "spinner small" });
+      if (typeof Fx !== "undefined" && Fx.phase) Fx.phase(sp, 900);
+      subBarText = h("span", { class: "grow" }, label);
+      subBar.replaceChildren(sp, subBarText, icon("chevron", "small turn"));
+    }
   }
 
-  scroller.addEventListener("scroll", () => jump.classList.toggle("hidden", nearBottom()));
-  jump.addEventListener("click", () => { sticky = true; scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" }); });
+  jump.addEventListener("click", () => { sticky = true; setJumpHidden(true); scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" }); });
 
   const off = Store.on((topic, id) => {
     if (topic === "reconnected") follow();
@@ -1028,6 +1132,7 @@ function ChatView(go, sessionId, subInfo) {
   document.addEventListener("keydown", onKey);
   return { el, destroy() {
     off(); offOutbox(); for (const t of sentTimers.values()) clearTimeout(t);
+    if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
     if (stopFollow) stopFollow(); dropLive(); copier.destroy(); document.removeEventListener("keydown", onKey);
     document.removeEventListener("sync-ctxnum", renderHeader);
   } };

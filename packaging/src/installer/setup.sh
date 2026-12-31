@@ -6,6 +6,11 @@
 #   ./setup.sh rollback  直前の update で入れ替えた部品を前の版に戻す
 #   ./setup.sh uninstall アプリとアイコンを消す（モデルと SYNC_HOME は聞いてから．既定は残す）
 #   ./setup.sh status    入っている部品と版
+#   ./setup.sh engines --engines <部品>[,<部品>]   GPU 別のエンジンを，名前を指して入れる（0.3.0: エンジンはモデルを取る時に入れる．
+#                        起動の道具の sync engines が呼ぶ）．置き場の既定は入れた版の一覧の写し（state/manifest.json）．アプリは動いたままでよい
+#                        --remove を付けると，指した GPU 別のエンジンの部品を消す（動いていれば消さない．共通の部分 engine は消さない）
+#   ./setup.sh engines --move-to <フォルダー>      GPU 別のエンジンの部品の置き場をそこに移す（12/19 P3b．記録 state.json の engines_dir．起動の道具の
+#                        sync engines move と，データの置き場の移動が呼ぶ．入れ先の app を指すと入れ先に戻す．エンジンが動いていれば移さない＝7）
 #   オプション: --source <置き場> --app-dir DIR --sync-home DIR --models-dir DIR --shortcut-dir DIR --no-shortcuts
 #              --no-model-search --full --force --yes --remove-data --apply-nice --report FILE --lang ja|en
 #
@@ -19,6 +24,7 @@
 # 要る物: sh・awk・find・sha256sum（どれも標準），展開に unzip か python3（どちらか），落とすときだけ curl か wget．root は要らない．
 # 終了コード: 0＝済んだ（何もすることが無かったも含む），5＝一覧と合わない zip を断った，6＝失敗（前の版のまま），7＝動いているので入れ替えなかった，2＝引数の誤り，
 #   8＝一部だけ入れ替えた（update で GPU を調べられず，GPU 別のエンジンは前の版．ほかの部品は新しい．もう一度 update を流す．12/04）．
+#   9＝ほかの setup が同じ入れ先で流れている（何もしていない．12/19）．
 # 試すときの入口: SYNC_ENV_OVERRIDE（GPU などの調べを差し替える JSON．起動の道具の sync_env.py と同じ形＋Linux の鍵 glibc・kfd・amdgpu・adapters[].device），
 #   SYNC_SETUP_UNZIP（unzip｜py｜bsdtar），SYNC_SETUP_DOWNLOADER（curl｜wget｜python｜none），SYNC_SETUP_AWK，SYNC_SETUP_SUDO・SYNC_SETUP_ETC_ROOT（--apply-nice の試し）．
 # shellcheck disable=SC3043,SC2059
@@ -79,7 +85,45 @@ tx() {
     tag_ng) E='not supported'; J='対応外' ;;
     tag_removed) E='removed'; J='消した' ;;
     tag_kept) E='kept'; J='残した' ;;
+    tag_moved) E='moved'; J='移した' ;;
+    tag_place) E='place'; J='置き場' ;;
+    hdr_engines_mv) E='Sync-Strata engines (move): %s'; J='Sync-Strata の engines（移す）: %s' ;;
+    emv_already) E='the engines are already in %s'; J='エンジンの置き場は、もう %s です' ;;
+    emv_pending) E='the clean-up of an earlier move of the engines is not finished (something in the old place cannot be removed). Close what uses it and run this again.'; J='前のエンジンの置き場の移動の片づけが終わっていません（古い置き場に消せない物が残っています）。その物を閉じてから、もう一度流してください。' ;;
+    emv_bad_path) E='the place of the engines must be the full path of a folder: %s'; J='エンジンの置き場は、フォルダーの完全な道のりで指してください: %s' ;;
+    emv_in_app) E='a folder inside the app folder cannot be used: %s'; J='アプリを入れた先の中は指せません: %s' ;;
+    emv_in_place) E='a folder inside the present place of the engines cannot be used: %s'; J='今のエンジンの置き場の中は指せません: %s' ;;
+    emv_conflict) E='the target already has a folder of that name (remove it, or give another place): %s'; J='移す先に同じ名前のフォルダーがあります（消すか、別の置き場を指してください）: %s' ;;
+    emv_space) E='not enough free space in the target (needed %s MB, free %s MB): %s'; J='移す先の空きが足りません（要る %s MB・今 %s MB）: %s' ;;
+    emv_copy) E='== %s: copying and checking'; J='== %s: 写して確かめます' ;;
+    emv_copy_fail) E='could not copy: %s'; J='写せませんでした: %s' ;;
+    emv_copy_bad) E='the copy does not match the original: %s'; J='写しが元と合いません: %s' ;;
+    emv_copy_exec) E='that place cannot keep the may-be-run mark of the programs (it was lost in the copy): %s'; J='その置き場は、プログラムの実行の印を持てません（写しで印が落ちました）: %s' ;;
+    emv_in_use) E='left in the old place because a program of it is running (the next run removes it): %s'; J='その中のプログラムが動いているので、古い置き場に残しました（次の回が消します）: %s' ;;
+    emv_waits) E='An earlier move of the engines is unfinished (%s) and cannot go on while an engine is running. Stop it, then run this again.'; J='前のエンジンの置き場の移動が途中です（%s）。エンジンが動いている間は続けられません。止めてから、もう一度流してください。' ;;
+    emv_fail) E='the engines could not be moved: %s'; J='エンジンを移せませんでした: %s' ;;
+    emv_done) E='%s engine folders: %s -> %s'; J='エンジン %s 個: %s → %s' ;;
+    emv_left) E='left in the old place (could not be removed; the next run tries again): %s'; J='古い置き場に残りました（消せませんでした。次の回がもう一度消します）: %s' ;;
+    emv_undone) E='an earlier move of the engines had stopped while copying. The partial copies were removed (the engines are still in %s).'; J='前のエンジンの置き場の移動は、写している途中で止まっていました。写しかけを消しました（エンジンは %s のままです）。' ;;
+    emv_back) E='Moving the engines back into the app folder (the release to go back to cannot keep them elsewhere).'; J='エンジンを入れ先に戻します（戻る先の版は、エンジンの置き場を別にできません）。' ;;
+    emv_place) E='engines: %s'; J='エンジン: %s' ;;
+    emv_mark) E='a move of the engines is unfinished (%s). The next engines, update or rollback finishes it.'; J='エンジンの置き場の移動が途中です（%s）。次の engines・update・rollback が終わらせます。' ;;
+    move_unfinished) E='A move of the data location is unfinished (finish it with sync models move --resume, undo it with --abort). This goes on.'; J='データの置き場の移動が済んでいません（終わらせるのは sync models move --resume、取り消しは --abort）。このまま進めます。' ;;
+    un_engines) E='engines %s'; J='エンジン %s' ;;
+    un_not_ours) E='%s (does not look like a part of this tool)'; J='%s（この道具の部品に見えません）' ;;
     tag_rolledback) E='rolled back'; J='戻した' ;;
+    tag_later) E='later'; J='あとで' ;;
+    engine_later) E='engine %s (installed when you download a model)'; J='エンジン %s（モデルをダウンロードする時に入れます）' ;;
+    engine_mismatch) E='engine %s does not fit this release (installed %s, this release has %s). Install it again from the model list in the app, or run: sync engines install %s'; J='エンジン %s は版が合っていません（入っている %s・この版は %s）。アプリのモデルの一覧から入れ直すか、sync engines install %s を流してください。' ;;
+    why_engines_reinstall) E='%s is replaced by %s of the installed release'; J='%s を、入っている版の一覧の %s に入れ直す' ;;
+    hdr_engines) E='Sync-Strata engines: %s'; J='Sync-Strata の engines: %s' ;;
+    err_engines_need) E='engines needs --engines <part>[,<part>].'; J='engines には --engines <部品の名前>（, 区切り）が要ります。' ;;
+    err_engines_release) E='the list is of release %s, the installed release is %s. engines installs only the engines of the installed release.'; J='一覧の版（%s）が、入っている版（%s）と違います。エンジンは入っている版の物だけを入れます。' ;;
+    err_engines_part) E='not a GPU engine part: %s'; J='GPU 別のエンジンの部品ではありません: %s' ;;
+    err_no_saved_list) E='the saved list of the installed release (state/manifest.json) is missing. Give --source <place>.'; J='入れた版の一覧の写し（state/manifest.json）がありません。--source <置き場> で指してください。' ;;
+    hdr_engines_rm) E='Sync-Strata engines (remove): %s'; J='Sync-Strata の engines（消す）: %s' ;;
+    engines_rm_none) E='%s (not installed)'; J='%s（入っていません）' ;;
+    engines_rm_done) E='%s (%s MB)'; J='%s（%s MB）' ;;
     tag_optional) E='optional'; J='任意' ;;
     tag_st_ok) E='ok'; J='そろっている' ;;
     tag_st_broken) E='broken'; J='壊れている' ;;
@@ -142,6 +186,8 @@ tx() {
     models_kept) E='models folder (as set: %s, packs: %s)'; J='モデルの置き場（設定のまま %s。pack: %s）' ;;
     models_given_empty) E='the models folder %s has no models yet (saved, so the app can download them there)'; J='指したモデルの置き場 %s にはまだモデルがありません（書いておくので、アプリの案内で落とせます）' ;;
     models_nosearch) E='searching for models (--no-model-search)'; J='モデルの置き場を探す（--no-model-search）' ;;
+    models_moving) E='searching for models (a move of the data location is not finished; run setup again afterwards)'; J='モデルの置き場を探す（データの置き場の移動が済んでいません。終わってから setup を流し直すと探します）' ;;
+    move_left) E='A move of the data location was not finished. Partial copies are left in the new place (not removed): %s'; J='データの置き場の移動が途中でした。新しい置き場に写しかけが残っています（消していません）: %s' ;;
     models_found) E='models folder %s (packs: %s%s; saved in settings.json, nothing is downloaded again)'; J='モデルの置き場 %s（pack: %s%s。settings.json に書きました。落とし直しません）' ;;
     models_missing_shared) E='; missing shared parts: %s'; J='。足りない共通の部品: %s' ;;
     models_notfound) E='no models found (looked at %s places in %s s). The first screen of the app downloads them.'; J='モデルは見つかりませんでした（%s か所を %s 秒で見ました）。アプリの最初の画面の案内で落とします。' ;;
@@ -195,7 +241,7 @@ tx() {
     st_line) E='%s %s (%s file(s)%s)'; J='%s %s（%s ファイル%s）' ;;
     st_prev) E=', keeping the previous version %s'; J='。前の版 %s を残しています' ;;
     st_none) E='Nothing is installed (%s).'; J='何も入っていません（%s）。' ;;
-    usage) E='Usage: setup.sh [setup|update|rollback|uninstall|status] [options]\n  setup      install only what is missing, old or broken (safe to run again)\n  update     replace only the changed parts (keeps the previous version)\n  rollback   go back to the version before the last update\n  uninstall  remove the app and shortcuts (asks about models and settings)\n  status     show the installed parts\nOptions: --source PLACE  --app-dir DIR  --sync-home DIR  --models-dir DIR  --no-shortcuts\n         --no-model-search  --full  --force  --yes  --remove-data  --apply-nice  --report FILE  --lang ja|en\n'; J='使い方: setup.sh [setup|update|rollback|uninstall|status] [オプション]\n  setup      足りない物・古い物・壊れた物だけ入れます（何度流しても同じ）\n  update     変わった部品だけ入れ替えます（前の版を残します）\n  rollback   直前の update の前の版に戻します\n  uninstall  アプリとアイコンを消します（モデルと設定は聞きます）\n  status     入っている部品を出します\nオプション: --source 置き場  --app-dir DIR  --sync-home DIR  --models-dir DIR  --no-shortcuts\n         --no-model-search  --full  --force  --yes  --remove-data  --apply-nice  --report FILE  --lang ja|en\n' ;;
+    usage) E='Usage: setup.sh [setup|update|rollback|uninstall|status|engines] [options]\n  setup      install only what is missing, old or broken (safe to run again)\n  update     replace only the changed parts (keeps the previous version)\n  rollback   go back to the version before the last update\n  uninstall  remove the app and shortcuts (asks about models and settings)\n  status     show the installed parts\nOptions: --source PLACE  --app-dir DIR  --sync-home DIR  --models-dir DIR  --no-shortcuts\n         --no-model-search  --full  --force  --yes  --remove-data  --apply-nice  --report FILE  --lang ja|en\n'; J='使い方: setup.sh [setup|update|rollback|uninstall|status|engines] [オプション]\n  setup      足りない物・古い物・壊れた物だけ入れます（何度流しても同じ）\n  update     変わった部品だけ入れ替えます（前の版を残します）\n  rollback   直前の update の前の版に戻します\n  uninstall  アプリとアイコンを消します（モデルと設定は聞きます）\n  status     入っている部品を出します\nオプション: --source 置き場  --app-dir DIR  --sync-home DIR  --models-dir DIR  --no-shortcuts\n         --no-model-search  --full  --force  --yes  --remove-data  --apply-nice  --report FILE  --lang ja|en\n' ;;
     *) E=$1; J=$1 ;;
   esac
 }
@@ -360,16 +406,17 @@ json_set_top() { # ファイル 鍵 値（文字列）
 }
 
 # ============================================================================ 引数と置き場
+ENGINE_ONLY='' GUARD_IDS='' IS_UPDATE=0 MODEL_SHAPES='' MANIFEST_PATH=''     # 12/19（0.3.0）: engines・要るエンジンだけ・一覧の写し
 CMD=setup
 case ${1:-} in
-  setup|update|rollback|uninstall|status) CMD=$1; shift ;;
+  setup|update|rollback|uninstall|status|engines) CMD=$1; shift ;;
 esac
-SRC='' O_APP='' O_HOME='' O_MODELS='' O_SCDIR='' O_REPORT='' NO_SC=0 NO_MS=0 FULL=0 FORCE=0 YES=0 RMDATA=0 APPLY_NICE=0 PAUSE=0
+SRC='' O_APP='' O_HOME='' O_MODELS='' O_SCDIR='' O_REPORT='' O_ENGINES='' O_MOVETO='' REMOVE=0 NO_SC=0 NO_MS=0 FULL=0 FORCE=0 YES=0 RMDATA=0 APPLY_NICE=0 PAUSE=0
 while [ $# -gt 0 ]; do
   a=$1; v=
   case $a in --*=*) v=${a#*=}; a=${a%%=*} ;; esac
   case $a in
-    --source|--app-dir|--sync-home|--models-dir|--shortcut-dir|--report|--lang)
+    --source|--app-dir|--sync-home|--models-dir|--shortcut-dir|--report|--lang|--engines|--move-to)
       if [ -z "$v" ]; then
         if [ $# -lt 2 ]; then t err_args "$a"; echo; exit 2; fi
         v=$2; shift
@@ -377,8 +424,11 @@ while [ $# -gt 0 ]; do
       case $a in
         --source) SRC=$v ;; --app-dir) O_APP=$v ;; --sync-home) O_HOME=$v ;; --models-dir) O_MODELS=$v ;;
         --shortcut-dir) O_SCDIR=$v ;; --report) O_REPORT=$v ;; --lang) case $v in ja*) LJ=1 ;; *) LJ=0 ;; esac ;;
+        --engines) O_ENGINES=$v ;;
+        --move-to) O_MOVETO=$v ;;
       esac ;;
     --no-shortcuts) NO_SC=1 ;; --no-model-search) NO_MS=1 ;; --full) FULL=1 ;; --force) FORCE=1 ;;
+    --remove) REMOVE=1 ;;
     --yes|-y) YES=1 ;; --remove-data) RMDATA=1 ;; --apply-nice) APPLY_NICE=1 ;; --pause) PAUSE=1 ;;
     -h|--help|help) t usage; exit 0 ;;
     *) t err_args "$a"; echo; exit 2 ;;
@@ -413,7 +463,11 @@ AWK_STATE_IN='
 BEGIN { US = "\037" }
 { n = split($1, k, "\034"); ty = $2; v = $3 }
 k[1] == "product" { prod = v }
-n == 1 && (k[1] == "release" || k[1] == "feed" || k[1] == "sync_home" || k[1] == "rolled_back") { out = out k[1] US v "\n" }
+n == 1 && (k[1] == "release" || k[1] == "feed" || k[1] == "sync_home" || k[1] == "rolled_back" || k[1] == "engines_dir") { out = out k[1] US v "\n" }
+k[1] == "engines_move" {
+  if (n == 2 && (k[2] == "from" || k[2] == "to" || k[2] == "same" || k[2] == "stage" || k[2] == "at")) emv[k[2]] = v
+  else if (n == 3 && k[2] == "rels") emrel[++ne] = v
+}
 n == 3 && k[1] == "components" { if (!(k[2] in cid)) { cid[k[2]] = 1; cord[++nc] = k[2] } c[k[2], k[3]] = v }
 n == 3 && k[1] == "prev" { if (!(k[2] in pid)) { pid[k[2]] = 1; pord[++np] = k[2] } p[k[2], k[3]] = v }
 n == 2 && k[1] == "skip" { out = out "skip" US k[2] US v "\n" }
@@ -429,6 +483,7 @@ END {
   for (j = 1; j <= nc; j++) { id = cord[j]; print "comp" US id US c[id, "version"] US c[id, "files_sha256"] US c[id, "sha256"] US c[id, "at"] }
   for (j = 1; j <= np; j++) { id = pord[j]; print "prev" US id US p[id, "version"] US p[id, "files_sha256"] }
   if (nl > 0) { print "lu" US lu["at"] US lu["command"] US lu["release"] US lu["incomplete"] US lu["release_from"]; for (j = 1; j <= nl; j++) print "luid" US luids[j] US lu["from", luids[j]] US lu["to", luids[j]] }
+  if (emv["from"] != "" && emv["to"] != "") { print "emv" US emv["from"] US emv["to"] US emv["same"] US emv["stage"] US emv["at"]; for (j = 1; j <= ne; j++) print "emvrel" US emrel[j] }
 }
 '
 AWK_ESC='
@@ -447,6 +502,9 @@ $1 == "release" { rel = $2 }
 $1 == "feed" { feed = $2 }
 $1 == "sync_home" { sh = $2; hassh = 1 }
 $1 == "rolled_back" { rb = $2; hasrb = 1 }
+$1 == "engines_dir" { ed = $2; hased = 1 }
+$1 == "emv" { ef = $2; et = $3; es = $4; eg = $5; ea = $6; hasemv = 1 }
+$1 == "emvrel" { ne++; er[ne] = qq($2) }
 $1 == "comp" { nc++; c[nc] = qq($2) ": {\"version\": " qq($3) ", \"files_sha256\": " qq($4) ", \"sha256\": " qq($5) ", \"at\": " qq($6) "}" }
 $1 == "prev" { np++; p[np] = qq($2) ": {\"version\": " qq($3) ", \"files_sha256\": " qq($4) "}" }
 $1 == "skip" { ns++; sk[ns] = qq($2) ": " qq($3) }
@@ -466,6 +524,8 @@ END {
   print " \"shortcuts\": [" join(h, nh, ", ") "],"
   if (hassh) print " \"sync_home\": " qq(sh) ","
   if (hasrb) print " \"rolled_back\": " qq(rb) ","
+  if (hased) print " \"engines_dir\": " qq(ed) ","
+  if (hasemv) print " \"engines_move\": {\"from\": " qq(ef) ", \"to\": " qq(et) ", \"same\": " (es == "true" ? "true" : "false") ", \"rels\": [" join(er, ne, ", ") "], \"stage\": " qq(eg) ", \"at\": " qq(ea) "},"
   print " \"feed\": " qq(feed)
   print "}"
 }
@@ -520,6 +580,7 @@ open_feed() { # 置き場（フォルダー・manifest.json・URL）→ FEED_URL
     mp=$FEED_BASE/$(basename "$mp")
   fi
   jflat "$mp" > "$FEED_FLAT" 2>/dev/null || { REFUSED=1; die "$(t err_bad_manifest "$src")" 5; }
+  MANIFEST_PATH=$mp      # 12/19: 一覧のファイルそのまま（save_manifest が写す）
   if [ "$(jget "$FEED_FLAT" product)" != sync-strata ] || [ "$(jget "$FEED_FLAT" schema)" != 1 ]; then REFUSED=1; die "$(t err_bad_manifest "$src")" 5; fi
   case $(jget "$FEED_FLAT" platform) in ''|linux-x64) ;; *) die "$(t err_platform "$(jget "$FEED_FLAT" platform)")" 5 ;; esac
   # 部品 python を先に（PC に python3 が無いとき，残りの展開に同梱の Python を使えるように）
@@ -537,6 +598,39 @@ open_feed() { # 置き場（フォルダー・manifest.json・URL）→ FEED_URL
       *) FEED_THIS=$UPDATE_FEED ;;
     esac
   fi
+}
+# 12/19 エンジン 3（0.3.0．installer.ps1 の Save-Manifest・Restore-Manifest・Show-EngineMismatch と同じ）: 入れた版の一覧の写し
+# （state/manifest.json）．後から入れるエンジン（engines）は，この写しの大きさと sha256 で確かめる．入れ替える前の写しは manifest.prev.json に
+# 1 つ残し，rollback が版の名前を前に戻した時に写しも戻す（戻せなければ写しを消す: engines は入っている版の一覧だけを受ける）
+save_manifest() {
+  local cur="$STATE_DIR/manifest.json"
+  { [ -n "${MANIFEST_PATH:-}" ] && [ -f "$MANIFEST_PATH" ]; } || return 0
+  [ "$MANIFEST_PATH" = "$cur" ] && return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  if [ -f "$cur" ]; then
+    [ "$(sha256 "$MANIFEST_PATH")" = "$(sha256 "$cur")" ] && return 0
+    cp -f "$cur" "$STATE_DIR/manifest.prev.json" 2>/dev/null
+  fi
+  cp -f "$MANIFEST_PATH" "$cur.tmp" 2>/dev/null && mv -f "$cur.tmp" "$cur"
+  return 0
+}
+restore_manifest() { # 戻した版の名前
+  local cur="$STATE_DIR/manifest.json" prev="$STATE_DIR/manifest.prev.json" r=
+  [ -f "$prev" ] && jflat "$prev" > "$TMPD/mprev.flat" 2>/dev/null && r=$(jget "$TMPD/mprev.flat" release)
+  if [ -n "$r" ] && [ "$r" = "$1" ]; then mv -f "$prev" "$cur"; else rm -f "$cur"; fi
+  return 0
+}
+engine_mismatch() { # 一覧のファイル: 入っている GPU 別のエンジンのうち，版がこの一覧と違う物を「注意」で 1 行ずつ
+  local idx cid ver fsha arch size sha nfiles ibytes variant cname hv
+  { [ -n "${1:-}" ] && [ -f "$1" ] && jflat "$1" > "$TMPD/mm.flat" 2>/dev/null; } || return 0
+  LC_ALL=C $AWK -F '\t' "$AWK_COMPS" "$TMPD/mm.flat" > "$TMPD/mm.tsv"
+  while IFS=$US read -r idx cid ver fsha arch size sha nfiles ibytes variant cname <&4; do
+    part_dirs "$cid"
+    { [ -n "$variant" ] && [ -d "$P_DIR" ]; } || continue
+    hv=$(st_get comp "$cid")
+    if [ -n "$hv" ] && [ "$hv" != "$ver" ]; then add note "$(t engine_mismatch "$cid" "$hv" "$ver" "$cid")"; fi
+  done 4< "$TMPD/mm.tsv"
+  return 0
 }
 latest_of() { # 版の名前の入った GitHub のリリースの置き場 → 最新の置き場（ほかはそのまま）
   case $1 in
@@ -687,16 +781,48 @@ write_scan() { # フォルダー 控え（files.tsv にある物の「道のり 
     FILENAME == ARGV[1] { a[$1] = $2 "\t" ns($3); next }
     { rel = $1; gsub(/\\/, "/", rel); if (rel in a) print rel "\t" a[rel] }' "$TMPD/ws.tsv" "$1/_pkg/files.tsv" > "$2"
 }
-cmp_version() { # "0.2.0-rc.2" のような版を数の並びで比べる（1・0・-1．installer.ps1 と同じ決まり）
-  LC_ALL=C $AWK -v a="$1" -v b="$2" 'function isn(x) { return x ~ /^[0-9]+$/ }
-    BEGIN { na = split(a, pa, /[.+-]/); nb = split(b, pb, /[.+-]/); m = na > nb ? na : nb
-      for (k = 1; k <= m; k++) { x = (k <= na) ? pa[k] : ""; y = (k <= nb) ? pb[k] : ""
+cmp_version() { # SemVer 2.0.0 準拠（installer.ps1 Compare-Version・update_core.py ver_key と 1:1 一致．1・0・-1）
+  LC_ALL=C $AWK -v a="$1" -v b="$2" '
+    function isn(x) { return x ~ /^[0-9]+$/ }
+    function trim(s) { gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s); return s }
+    function cmp_parts(pa, na, pb, nb,   m, k, x, y, bx, by) {
+      m = na < nb ? na : nb
+      for (k = 1; k <= m; k++) {
+        x = pa[k]; y = pb[k]
         if (x == y) continue
-        if (isn(x) && isn(y)) { print (x + 0 > y + 0) ? 1 : -1; exit }
-        if (x == "") { print 1; exit }
-        if (y == "") { print -1; exit }
-        print (x "" > y "") ? 1 : -1; exit }
-      print 0 }'
+        if (isn(x) && isn(y)) {
+          bx = x; sub(/^0+/, "", bx); if (bx == "") bx = "0"
+          by = y; sub(/^0+/, "", by); if (by == "") by = "0"
+          if (length(bx) != length(by)) return (length(bx) > length(by)) ? 1 : -1
+          if (bx != by) return (bx > by) ? 1 : -1
+          continue
+        }
+        if (isn(x) && !isn(y)) return -1
+        if (!isn(x) && isn(y)) return 1
+        return (x "" > y "") ? 1 : -1
+      }
+      if (na != nb) return (na > nb) ? 1 : -1
+      return 0
+    }
+    BEGIN {
+      sa = trim(a); sub(/\+.*$/, "", sa)
+      sb = trim(b); sub(/\+.*$/, "", sb)
+      da = index(sa, "-"); if (da > 0) { ca = substr(sa, 1, da - 1); ra = substr(sa, da + 1) } else { ca = sa; ra = "" }
+      db = index(sb, "-"); if (db > 0) { cb = substr(sb, 1, db - 1); rb = substr(sb, db + 1) } else { cb = sb; rb = "" }
+      na = (ca == "") ? 0 : split(ca, pca, /\./)
+      nb = (cb == "") ? 0 : split(cb, pcb, /\./)
+      c = cmp_parts(pca, na, pcb, nb); if (c != 0) { print c; exit }
+      ira = (ra == "") ? 1 : 0; irb = (rb == "") ? 1 : 0
+      if (ira != irb) { print (ira > irb) ? 1 : -1; exit }
+      if (ira == 1) { print 0; exit }
+      npa = split(ra, ppa, /[.\-]/); npb = split(rb, ppb, /[.\-]/)
+      print cmp_parts(ppa, npa, ppb, npb)
+    }'
+}
+is_older_version() { # new cur → new < cur なら 0（真）
+  case "$1" in [0-9]*) ;; *) return 1 ;; esac
+  case "$2" in [0-9]*) ;; *) return 1 ;; esac
+  [ "$(cmp_version "$1" "$2")" -lt 0 ]
 }
 plan_for() { # id 版 files_sha256（TC_* を見て PL_ACT PL_WHY）
   local c sk
@@ -708,7 +834,12 @@ plan_for() { # id 版 files_sha256（TC_* を見て PL_ACT PL_WHY）
       return ;;
   esac
   c=$(cmp_version "$TC_VERSION" "$2")
-  if [ "$c" -gt 0 ]; then PL_ACT=skip; PL_WHY=$(t why_newer_installed "$TC_VERSION"); return; fi
+  if [ "$c" -gt 0 ]; then
+    # 12/19（0.3.0）: engines は，入っている版の一覧の物をそのまま入れる（新しくても）．更新の後に engines で足したエンジンは rollback で
+    # 戻らないので，戻した版の serve の隣に新しい版のまま残る（installer.ps1 の P1a-b の B1 と同じ）
+    if [ -n "$ENGINE_ONLY" ]; then PL_ACT=install; PL_WHY=$(t why_engines_reinstall "$TC_VERSION" "$2"); return; fi
+    PL_ACT=skip; PL_WHY=$(t why_newer_installed "$TC_VERSION"); return
+  fi
   if [ "$c" -lt 0 ]; then
     # 12/13 0.2.1 #17（本人の決め 案 A）: rollback で戻した版（state の skip）も入れる．setup・update は利用者が流す物なので，戻した後に
     # 上げ直すと全部が新しい版になる（前は skip と同じ版を飛ばし，版の名前が上がった部品だけが古いまま残った．GitHub #7）．
@@ -778,7 +909,9 @@ mv_dir() { # 元 先
   done
 }
 install_component() { # id 版 files_sha256 zip 前を残す(0|1)
-  local cid="$1" stage="$STAGE/$1" dest="$BIN/$1" bad l
+  local cid="$1" stage dest prev bad l
+  part_dirs "$1"; stage=$P_STAGE/$1; dest=$P_DIR; prev=$P_PREV      # P3b: エンジンの部品は，エンジンの置き場とその下の .stage・.prev
+  mkdir -p "$P_BIN" 2>/dev/null
   rm -rf "$stage"; mkdir -p "$stage" || { FAIL=$(t err_move "$stage"); return 1; }
   bad=$(zip_names "$4" | LC_ALL=C $AWK '/^\// || /(^|\/)\.\.(\/|$)/ { print; exit }')
   if [ -n "$bad" ]; then rm -rf "$stage"; REFUSED=1; FAIL=$(t err_badpath "$cid" "$bad"); return 1; fi
@@ -794,8 +927,8 @@ install_component() { # id 版 files_sha256 zip 前を残す(0|1)
   fi
   if [ -e "$dest" ]; then
     if [ "$5" = 1 ]; then
-      mkdir -p "$PREV"; rm -rf "${PREV:?}/$cid"
-      mv_dir "$dest" "$PREV/$cid" || { rm -rf "$stage"; FAIL=$(t err_move "$dest"); return 1; }
+      mkdir -p "$(dirname "$prev")"; rm -rf "${prev:?}"
+      mv_dir "$dest" "$prev" || { rm -rf "$stage"; FAIL=$(t err_move "$dest"); return 1; }
       [ -f "$STATE_DIR/$cid.scan.tsv" ] && mv -f "$STATE_DIR/$cid.scan.tsv" "$STATE_DIR/prev-$cid.scan.tsv"
     else
       rm -rf "$dest"
@@ -805,11 +938,11 @@ install_component() { # id 版 files_sha256 zip 前を残す(0|1)
   if ! mv_dir "$stage" "$dest"; then
     # 12/01: 新しい物を置けなかったら，.prev に移した前の版を元の場所に戻す（前は戻さず，部品が無くなった）
     FAIL=$(t err_move "$dest")
-    if [ "$5" = 1 ] && [ ! -e "$dest" ] && [ -e "$PREV/$cid" ]; then
-      if mv_dir "$PREV/$cid" "$dest"; then
+    if [ "$5" = 1 ] && [ ! -e "$dest" ] && [ -e "$prev" ]; then
+      if mv_dir "$prev" "$dest"; then
         [ -f "$STATE_DIR/prev-$cid.scan.tsv" ] && mv -f "$STATE_DIR/prev-$cid.scan.tsv" "$STATE_DIR/$cid.scan.tsv"
       else
-        FAIL="$FAIL [$PREV/$cid]"
+        FAIL="$FAIL [$prev]"
       fi
     fi
     rm -rf "$stage"
@@ -820,24 +953,40 @@ install_component() { # id 版 files_sha256 zip 前を残す(0|1)
 
 # 今の版と .prev の前の版を入れ替える（rollback）．途中で動かせなかったら今の版を元に戻して 1 を返す
 swap_component() { # id
-  if [ -e "$BIN/$1" ]; then mv_dir "$BIN/$1" "$STAGE/swap-$1" || return 1; fi
-  if ! mv_dir "$PREV/$1" "$BIN/$1"; then
-    [ -e "$STAGE/swap-$1" ] && [ ! -e "$BIN/$1" ] && mv_dir "$STAGE/swap-$1" "$BIN/$1"
+  part_dirs "$1"      # P3b
+  if [ -e "$P_DIR" ]; then mv_dir "$P_DIR" "$P_STAGE/swap-$1" || return 1; fi
+  if ! mv_dir "$P_PREV" "$P_DIR"; then
+    [ -e "$P_STAGE/swap-$1" ] && [ ! -e "$P_DIR" ] && mv_dir "$P_STAGE/swap-$1" "$P_DIR"
     return 1
   fi
-  [ -e "$STAGE/swap-$1" ] && mv_dir "$STAGE/swap-$1" "$PREV/$1"
+  [ -e "$P_STAGE/swap-$1" ] && mv_dir "$P_STAGE/swap-$1" "$P_PREV"
   return 0
 }
 
 # 入れた先の app/ の下の実行ファイルで動いているプロセス（エンジン・dsh・中継・アプリの枠・同梱の Python）
 app_processes() {
-  local real p e
+  local real p e g
   [ -d "$BIN" ] || return 0
   real=$(cd "$BIN" && pwd -P)
   find /proc -mindepth 2 -maxdepth 2 -name exe -lname "$real/*" 2>/dev/null | while IFS= read -r p; do
     e=$(readlink "$p" 2>/dev/null) || continue
+    # 12/19（0.3.0．engines）: GUARD_IDS（, 区切りの部品の名前）がある時は，その部品のフォルダーの物だけ（エンジンを足す間，アプリは動いたまま）
+    if [ -n "$GUARD_IDS" ]; then g=${e#"$real"/}; case ",$GUARD_IDS," in *",${g%%/*},"*) ;; *) continue ;; esac; fi
     p=${p#/proc/}; printf '%s %s\n' "${p%/exe}" "${e#"$real"/}"
   done
+  # P3b: 入れ先の外のエンジンの置き場（移している最中は，元と先の両方）の，エンジンの部品のフォルダーの物
+  engine_roots > "$TMPD/eroots.txt" 2>/dev/null
+  while IFS= read -r real <&5; do
+    [ -d "$real" ] || continue
+    real=$(cd "$real" && pwd -P)
+    find /proc -mindepth 2 -maxdepth 2 -name exe -lname "$real/engine-*" 2>/dev/null | while IFS= read -r p; do
+      e=$(readlink "$p" 2>/dev/null) || continue
+      g=${e#"$real"/}
+      is_engine_part "${g%%/*}" || continue
+      if [ -n "$GUARD_IDS" ]; then case ",$GUARD_IDS," in *",${g%%/*},"*) ;; *) continue ;; esac; fi
+      p=${p#/proc/}; printf '%s %s\n' "${p%/exe}" "$e"
+    done
+  done 5< "$TMPD/eroots.txt"
 }
 assert_not_running() {
   local ps pid exe
@@ -872,21 +1021,58 @@ engine_variant_pass() {
   fi
   return 0
 }
+# 12/19 エンジン 3（0.3.0．本人 12/19 10:33・10:52．installer.ps1 の Test-EngineWanted・Get-ModelShapes と同じ）: GPU 別のエンジンは，
+# 要る物だけ入れる（最初の zip にエンジンは入らない）．形は部品の名前から読む: engine-<世代> は flash_next（Sync），engine-<世代>-<形> はその形．
+#   setup  : もう入っている物（直す・入れ替える）と，手元にモデルがある形の物．モデルが無ければ入れない（モデルを取る時にアプリが入れる）
+#   update : もう入っている物だけ（新しい形のエンジンは足さない）      engines: --engines で指した物だけ
+engine_shape() { # 部品の名前 variant
+  case $1 in
+    "engine-$2") printf flash_next ;;
+    "engine-$2-"*) printf '%s' "${1#"engine-$2-"}" ;;
+  esac
+}
+engine_wanted() { # 部品の名前 variant
+  part_dirs "$1"
+  if [ -d "$P_DIR" ] || [ -n "$(st_get comp "$1")" ]; then return 0; fi
+  [ "$IS_UPDATE" = 1 ] && return 1
+  case " $MODEL_SHAPES " in *" $(engine_shape "$1" "$2") "*) return 0 ;; esac
+  return 1
+}
+model_shapes() { # → MODEL_SHAPES（空白区切り．手元にそろっているモデルの形）
+  local d='' ld sh
+  MODEL_SHAPES=''
+  [ -s "$TMPD/cat.flat" ] || return 0
+  [ -f "$SETTINGS" ] && jflat "$SETTINGS" > "$TMPD/set.flat" 2>/dev/null && d=$(jget "$TMPD/set.flat" models_dir)
+  if [ -z "$d" ] || [ "$d" = auto ]; then d=$DEFAULT_MODELS; fi      # 起動の道具の既定と同じ
+  [ -d "$d" ] || return 0
+  LC_ALL=C $AWK -F '\t' "$AWK_SHAPES" "$TMPD/cat.flat" > "$TMPD/shapes.tsv"
+  while IFS=$US read -r ld sh <&4; do
+    { [ -n "$ld" ] && pack_ok "$d/$ld"; } || continue
+    case " $MODEL_SHAPES " in *" $sh "*) ;; *) MODEL_SHAPES="${MODEL_SHAPES:+$MODEL_SHAPES }$sh" ;; esac
+  done 4< "$TMPD/shapes.tsv"
+  return 0
+}
 sync_components() { # base|variant
-  local pass="$1" plan="$TMPD/plan.$1" todo=0 t0 chk chk2 keep tag at
+  local pass="$1" plan="$TMPD/plan.$1" todo=0 t0 chk chk2 keep tag at later=''
   local idx cid ver fsha arch size sha nfiles ibytes variant cname act why hst hver hfsha hh
   : > "$plan"
   while IFS=$US read -r idx cid ver fsha arch size sha nfiles ibytes variant cname <&3; do
     [ -n "$cid" ] || continue
-    if [ "$pass" = variant ]; then { [ -n "$variant" ] && [ "$variant" = "$ENGINE" ]; } || continue
+    if [ "$pass" = variant ]; then
+      [ -n "$variant" ] || continue
+      if [ -n "$ENGINE_ONLY" ]; then case ",$ENGINE_ONLY," in *",$cid,"*) ;; *) continue ;; esac      # engines: 指した物だけ
+      elif [ "$variant" != "$ENGINE" ]; then continue
+      elif ! engine_wanted "$cid" "$variant"; then later="${later:+$later$LSEP}$cid"; continue; fi      # 要る物だけ．ほかはモデルを取る時に
     else [ -z "$variant" ] || continue; fi
     t0=$(now)
-    test_component "$BIN/$cid" "$STATE_DIR/$cid.scan.tsv" "$CHECK_MODE"
+    part_dirs "$cid"
+    test_component "$P_DIR" "$STATE_DIR/$cid.scan.tsv" "$CHECK_MODE"
     plan_for "$cid" "$ver" "$fsha"
     chk=$(elapsed "$t0")
     [ "$PL_ACT" = skip ] || todo=1
     printf '%s\n' "$idx$US$cid$US$ver$US$fsha$US$arch$US$size$US$sha$US$nfiles$US$ibytes$US$variant$US$cname$US$PL_ACT$US$PL_WHY$US$TC_STATE$US$TC_VERSION$US$TC_FSHA$US$TC_HASHED$US$chk" >> "$plan"
   done 3< "$COMPS"
+  if [ -n "$later" ]; then add later "$(t engine_later "$later")"; fi
   if [ "$todo" = 1 ] && ! assert_not_running; then
     while IFS=$US read -r idx cid ver fsha arch size sha nfiles ibytes variant cname act why hst hver hfsha hh chk <&3; do
       if [ "$act" = skip ]; then add skipped "$(t line_stopped "$cid" "$ver" "$why")"; else add stopped "$(t line_stopped "$cid" "$ver" "$why")"; fi
@@ -928,6 +1114,7 @@ sync_components() { # base|variant
     fi
   done 3< "$plan"
   rm -rf "$STAGE"
+  [ "$EBIN" = "$BIN" ] || clear_engine_stage "$EBIN"      # P3b: エンジンの置き場の作業場は，この道具の物だけ
 }
 # このコマンドで版を入れ替えた部品を last_update に（1 回目と 2 回目の両方．rollback が戻す物）
 commit_last_update() {
@@ -1233,6 +1420,15 @@ set_dsh_profile() {
 # ============================================================================ モデルの置き場
 # 並びは入れた chat の部品の models/models.dist.json から読む（pack は models の local_dir．pending は除く．MANIFEST.json の大きさまで確かめる．
 # 共通の部品は shared の任意でないファイル）．一覧が無いときは既定の並び．
+# 12/19（0.3.0）: 一覧のモデルの行 → 「local_dir US 形」（形の無い行は flash_next．pending は除く）
+AWK_SHAPES='
+BEGIN { US = "\037" }
+{ n = split($1, k, "\034") }
+k[1] == "models" && n == 3 && k[3] == "local_dir" { md[k[2]] = $3; if (k[2] + 1 > nm) nm = k[2] + 1 }
+k[1] == "models" && n == 3 && k[3] == "pending" { pend[k[2]] = ($3 == "true") }
+k[1] == "models" && n == 3 && k[3] == "engine_shape" { esh[k[2]] = $3 }
+k[1] == "models" && n == 3 && k[3] == "shape" { sh[k[2]] = $3 }
+END { for (j = 0; j < nm; j++) if (!pend[j] && md[j] != "") { s = (esh[j] != "") ? esh[j] : sh[j]; print md[j] US (s == "" ? "flash_next" : s) } }'
 AWK_LAYOUT='
 BEGIN { US = "\037" }
 { n = split($1, k, "\034") }
@@ -1269,13 +1465,20 @@ load_layout() {
   fi
   grep -q "^pack$US" "$LAYOUT" 2>/dev/null || printf '%s\n' "$DEFAULT_LAYOUT" > "$LAYOUT"
 }
-pack_ok() { # pack のフォルダー: MANIFEST.json の files が全部あり，bytes があれば大きさも合う
-  jflat "$1/MANIFEST.json" > "$TMPD/pm.flat" 2>/dev/null || return 1
-  find "$1" -type f -printf '%P\t%s\n' > "$TMPD/pm.act" 2>/dev/null
-  LC_ALL=C $AWK -F '\t' 'FILENAME == ARGV[1] { a[$1] = $2; next }
-    { n = split($1, k, "\034"); if (k[1] != "files" || n < 2) next; need[k[2]] = 1
-      if (n == 3 && k[3] == "bytes" && (!(k[2] in a) || a[k[2]] != $3)) bad = 1 }
-    END { for (x in need) if (!(x in a)) bad = 1; exit bad }' "$TMPD/pm.act" "$TMPD/pm.flat"
+pack_ok() { # pack のフォルダー: MANIFEST.json があれば files 照合，無ければ FITQ v2 印（fitq_pack_meta.json + 非空 experts.v3.bin/.part00）
+  [ -d "$1" ] || return 1
+  if [ -f "$1/MANIFEST.json" ]; then
+    jflat "$1/MANIFEST.json" > "$TMPD/pm.flat" 2>/dev/null || return 1
+    find -H "$1" -type f -printf '%P\t%s\n' > "$TMPD/pm.act" 2>/dev/null
+    LC_ALL=C $AWK -F '\t' 'FILENAME == ARGV[1] { a[$1] = $2; next }
+      { n = split($1, k, "\034"); if (k[1] != "files" || n < 2) next; need[k[2]] = 1
+        if (n == 3 && k[3] == "bytes" && (!(k[2] in a) || a[k[2]] != $3)) bad = 1 }
+      END { for (x in need) if (!(x in a)) bad = 1; exit bad }' "$TMPD/pm.act" "$TMPD/pm.flat"
+    return $?
+  fi
+  [ -f "$1/fitq_pack_meta.json" ] || return 1
+  jflat "$1/fitq_pack_meta.json" > /dev/null 2>&1 || return 1
+  [ -s "$1/experts.v3.bin" ] || [ -s "$1/experts.v3.bin.part00" ]
 }
 test_models_dir() { # フォルダー → TM_PACKS TM_MISSING（読点区切り）
   local kind x y
@@ -1283,16 +1486,16 @@ test_models_dir() { # フォルダー → TM_PACKS TM_MISSING（読点区切り�
   [ -d "$1" ] || return 1
   while IFS=$US read -r kind x y <&4; do
     case $kind in
-      pack) [ -f "$1/$x/MANIFEST.json" ] && pack_ok "$1/$x" && TM_PACKS="${TM_PACKS:+$TM_PACKS$LSEP}$x" ;;
+      pack) pack_ok "$1/$x" && TM_PACKS="${TM_PACKS:+$TM_PACKS$LSEP}$x" ;;
       shared) if [ ! -e "$1/$y" ]; then case "$LSEP$TM_MISSING$LSEP" in *"$LSEP$x$LSEP"*) ;; *) TM_MISSING="${TM_MISSING:+$TM_MISSING$LSEP}$x" ;; esac; fi ;;
     esac
   done 4< "$LAYOUT"
   [ -n "$TM_PACKS" ]
 }
-looks_models() { # 速い下見: どれかの pack の MANIFEST.json がある
+looks_models() { # 速い下見: どれかの pack の MANIFEST.json か fitq_pack_meta.json がある
   local kind x y
   [ -d "$1" ] || return 1
-  while IFS=$US read -r kind x y <&4; do [ "$kind" = pack ] && [ -f "$1/$x/MANIFEST.json" ] && return 0; done 4< "$LAYOUT"
+  while IFS=$US read -r kind x y <&4; do [ "$kind" = pack ] && { [ -f "$1/$x/MANIFEST.json" ] || [ -f "$1/$x/fitq_pack_meta.json" ]; } && return 0; done 4< "$LAYOUT"
   return 1
 }
 real_mounts() { # 実の置き場（ext4・xfs・btrfs・NTFS など）のマウント先．/proc・/sys・/boot などは外す
@@ -1327,8 +1530,31 @@ free_gib() { # 置き場（無ければ在る親）の空き（GiB）
   while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done
   df -Pk "$p" 2>/dev/null | LC_ALL=C $AWK 'NR == 2 { printf "%.0f", $4 / 1048576 }'
 }
+# 12/19 エンジン 3（0.3.0 P3a-i．design-0300/move-lock-table-e3.md の 9a・9c．installer.ps1 の Get-MoveJournal と同じ）: 起動の道具の
+# 「データの置き場の移動」の日誌（$SYNC_HOME/models-state/move.json）が，済んでいない移動を言っているか（確かめ中は 120 秒まで・写して
+# いる・切り替え・古い方を消している）．日誌があるのに読めない時も「済んでいない」（断る側）．MOVE_DEST に新しい置き場を入れる
+move_active() {
+  local p st at
+  MOVE_DEST=
+  p=$SYNC_HOME/models-state/move.json
+  [ -f "$p" ] || return 1
+  jflat "$p" > "$TMPD/mv.flat" 2>/dev/null || return 0
+  [ -s "$TMPD/mv.flat" ] || return 0
+  st=$(jget "$TMPD/mv.flat" state)
+  MOVE_DEST=$(jget "$TMPD/mv.flat" dest)
+  case $st in
+    copying|switching|cleaning) return 0 ;;
+    checking) at=$(jget "$TMPD/mv.flat" started_at)
+              LC_ALL=C $AWK -v at="${at:-0}" -v now="$(date +%s)" 'BEGIN { exit !(now - at <= 120) }' && return 0 ;;
+  esac
+  MOVE_DEST=
+  return 1
+}
 find_models() {
   local cur found='' n=0 t0 d need fr bestm='' bestf=0 m f msg
+  if move_active; then      # P3a-i（表の 9a）: 移動の途中は探さず，models_dir も書かない
+    add skipped "$(t models_moving)"; return
+  fi
   t0=$(now)
   load_layout
   cur=; [ -f "$SETTINGS" ] && jflat "$SETTINGS" > "$TMPD/set.flat" 2>/dev/null && cur=$(jget "$TMPD/set.flat" models_dir)
@@ -1432,15 +1658,128 @@ finish() {
   exit "$EXIT"
 }
 
-lock() {
-  local pid
-  mkdir -p "$STATE_DIR" || die "$(t err_move "$STATE_DIR")"
-  if ! mkdir "$STATE_DIR/setup.lock" 2>/dev/null; then
-    pid=$(cat "$STATE_DIR/setup.lock/pid" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then die "$(t err_locked "$pid")"; fi
-    rm -rf "$STATE_DIR/setup.lock"; mkdir "$STATE_DIR/setup.lock" 2>/dev/null || die "$(t err_locked "?")"
+pid_start() { # 番号 → そのプロセスの生まれた時刻（/proc/<番号>/stat の 22 番目．名前に空白や括弧があっても数えられるよう，最後の「) 」の後ろから）
+  sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | LC_ALL=C $AWK '{ print $20; exit }'
+}
+# 12/19 エンジン 3（0.3.0 P2b．installer.ps1 の engines -Remove と同じ）: 指した GPU 別のエンジンの部品を消す．共通の部分（engine）や，名前が
+# engine-<…> の形でない物は断る．その部品のフォルダーの物が動いていれば消さない（7）．「その形のモデルが手元にあるか」は起動の道具
+# （sync engines rm）が確かめる．一覧は要らない．rollback の記録（luid）からも外す
+engines_remove() {
+  local cid sz
+  for cid in $(printf '%s' "$ENGINE_ONLY" | tr ',' ' '); do
+    case $cid in
+      engine-|engine-*[!A-Za-z0-9._-]*) REFUSED=1; die "$(t err_engines_part "$cid")" 5 ;;
+      engine-*) ;;
+      *) REFUSED=1; die "$(t err_engines_part "$cid")" 5 ;;
+    esac
+  done
+  # P2-b（エンジン 2 の p2b の小 1）: 入れた版の一覧の写しがある時は，その名前が「GPU の種類の無い部品」として載っていれば断る（名前の形
+  # だけでは見分けられない共通の部品）．一覧に無い名前（前の版のエンジンの残り）は消せる．写しが読めない時は名前の形だけ
+  if [ -f "$STATE_DIR/manifest.json" ] && jflat "$STATE_DIR/manifest.json" > "$TMPD/rm.flat" 2>/dev/null; then
+    LC_ALL=C $AWK -F '\t' "$AWK_COMPS" "$TMPD/rm.flat" > "$TMPD/rm.comps"
+    for cid in $(printf '%s' "$ENGINE_ONLY" | tr ',' ' '); do
+      if LC_ALL=C $AWK -F "$US" -v id="$cid" '$2 == id && $10 == "" { f = 1 } END { exit !f }' "$TMPD/rm.comps"; then
+        REFUSED=1; die "$(t err_engines_part "$cid")" 5
+      fi
+    done
   fi
-  echo $$ > "$STATE_DIR/setup.lock/pid"; LOCKED=1
+  say "$(t hdr_engines_rm "$ENGINE_ONLY")"
+  lock
+  GUARD_IDS=$ENGINE_ONLY
+  if assert_not_running; then
+    for cid in $(printf '%s' "$ENGINE_ONLY" | tr ',' ' '); do
+      part_dirs "$cid"      # P3b
+      if [ ! -d "$P_DIR" ] && [ -z "$(st_get comp "$cid")" ]; then add skipped "$(t engines_rm_none "$cid")"; continue; fi
+      sz=$(du -sb "$P_DIR" 2>/dev/null | LC_ALL=C $AWK '{ print $1; exit }')
+      rm -rf "$P_DIR" 2>/dev/null
+      if [ -e "$P_DIR" ]; then
+        add failed "$(t err_move "$cid")"; [ "$EXIT" = 0 ] && EXIT=6
+        continue
+      fi
+      rm -rf "$P_PREV" 2>/dev/null
+      rm -f "$STATE_DIR/$cid.scan.tsv" "$STATE_DIR/prev-$cid.scan.tsv"
+      st_del comp "$cid"; st_del prev "$cid"; st_del skip "$cid"; st_del luid "$cid"
+      add removed "$(t engines_rm_done "$cid" "$(mb "${sz:-0}")")"
+    done
+  fi
+  st_save
+}
+lock() {
+  local pid pst p2 s2 me ino last='' lw=0 lt=0 ln=0 lv=0
+  mkdir -p "$STATE_DIR" || die "$(t err_move "$STATE_DIR")"
+  # 12/19 エンジン 3（0.3.0．installer.ps1 の Enter-InstallLock と同じ）: engines はアプリが動いたまま起動の道具から呼ばれるので，update や
+  # 別の engines と重なりうる．engines は少し待つ（既定 60 秒．SYNC_INSTALL_LOCK_WAIT で秒を替える）．取れなければ何もせずに 9（前は 6）
+  if [ "$CMD" = engines ]; then lw=60; case ${SYNC_INSTALL_LOCK_WAIT:-} in ''|*[!0-9]*) ;; *) lw=$SYNC_INSTALL_LOCK_WAIT ;; esac; fi
+  me="$$ $(pid_start $$)"      # 鍵に書く物: 自分の番号と，生まれた時刻（番号の再利用を見分ける）
+  while :; do
+    if mkdir "$STATE_DIR/setup.lock" 2>/dev/null; then
+      echo "$me" > "$STATE_DIR/setup.lock/pid.new.$$" 2>/dev/null && mv -f "$STATE_DIR/setup.lock/pid.new.$$" "$STATE_DIR/setup.lock/pid" 2>/dev/null
+    else
+      pid=; pst=
+      ino=$(stat -c %i "$STATE_DIR/setup.lock" 2>/dev/null)
+      { read -r pid pst < "$STATE_DIR/setup.lock/pid"; } 2>/dev/null
+      # 鍵のフォルダーを作った直後（番号をまだ書いていない一瞬）の持ち主を，居ない持ち主と見ない（1 秒おいて読み直す）．
+      # P2-b（エンジン 2 の p2b の低 3）: 1 秒の間に鍵が別のフォルダーに替わっていたら（前の持ち主が放し，次の持ち主が作ったばかり），
+      # それは「1 秒たっても番号が無い鍵」ではない．輪の頭から見直す
+      if [ -z "$pid" ]; then
+        sleep 1
+        [ "$(stat -c %i "$STATE_DIR/setup.lock" 2>/dev/null)" = "$ino" ] || continue
+        { read -r pid pst < "$STATE_DIR/setup.lock/pid"; } 2>/dev/null
+      fi
+      # P2-c（エンジン 2 の p2-b の小 1）: 鍵の番号が自分の「番号 時刻」なら，それは自分の鍵（番号を書いた後の読み直しが，鍵のフォルダーを
+      # 一瞬動かされて外れ，輪に戻って来た時）．前は自分を「生きている持ち主」と見て待ち，9 で終わった
+      if [ "$pid $pst" = "$me" ]; then break; fi
+      # P2b（エンジン 2 の p1a-l の小 1）: 番号が同じでも，生まれた時刻が違えば別のプロセス（番号の再利用）．時刻の無い鍵（前の版の setup）は番号だけで見る
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && { [ -z "$pst" ] || [ "$(pid_start "$pid")" = "$pst" ]; }; then
+        if [ "$lt" -ge "$lw" ]; then die "$(t err_locked "$pid")" 9; fi
+        sleep 1; lt=$((lt + 1)); continue
+      fi
+      # 居ない持ち主の鍵の取り直し．同じ鍵（同じ番号と時刻）に 20 回当たっても取れない時は，動かせない置き場と見て諦める（回り続けない）
+      if [ "$pid $pst" = "$last" ]; then ln=$((ln + 1)); else ln=1; last="$pid $pst"; fi
+      if [ "$ln" -gt 20 ]; then die "$(t err_locked "?")" 9; fi
+      if [ -n "$pid" ]; then
+        # P2b（エンジン 2 の p1a-l の低 1）: 前は「フォルダーを消して作り直す」で，同時に来た 2 つのうち後の方が，先の方の作り直した鍵を消して，
+        # 2 つとも取れた．今は鍵のフォルダーは消さず，中の番号のファイルを自分だけの名前に mv する（通るのは 1 つ）．動かした物が「さっき読んだ
+        # 居ない持ち主の番号」なら，用意しておいた自分の番号を置く．違えば（読んだ後に誰かが取り直した＝生きている持ち主の番号）戻して待つ．
+        # 番号のファイルが無い一瞬，ほかの者は上の「1 秒おいて読み直す」で待つ
+        echo "$me" > "$STATE_DIR/setup.lock/pid.new.$$" 2>/dev/null || continue
+        if ! mv "$STATE_DIR/setup.lock/pid" "$STATE_DIR/setup.lock/pid.$$" 2>/dev/null; then rm -f "$STATE_DIR/setup.lock/pid.new.$$"; continue; fi
+        p2=; s2=
+        { read -r p2 s2 < "$STATE_DIR/setup.lock/pid.$$"; } 2>/dev/null
+        if [ "$p2 $s2" != "$pid $pst" ]; then
+          mv "$STATE_DIR/setup.lock/pid.$$" "$STATE_DIR/setup.lock/pid" 2>/dev/null; rm -f "$STATE_DIR/setup.lock/pid.new.$$"; continue
+        fi
+        mv -f "$STATE_DIR/setup.lock/pid.new.$$" "$STATE_DIR/setup.lock/pid" 2>/dev/null; rm -f "$STATE_DIR/setup.lock/pid.$$"
+      else
+        # 1 秒たっても番号が無い，同じフォルダーの鍵（番号を書く前に死んだ持ち主）: フォルダーを自分だけの名前に mv する．動かした後に中を
+        # 見て，その一瞬に生きている持ち主が番号を書いていたら戻す（P2-b）．そうでなければ消して，輪の頭の mkdir からやり直す
+        if mv "$STATE_DIR/setup.lock" "$STATE_DIR/setup.lock.dead.$$" 2>/dev/null; then
+          p2=; s2=
+          { read -r p2 s2 < "$STATE_DIR/setup.lock.dead.$$/pid"; } 2>/dev/null
+          if [ -n "$p2" ] && kill -0 "$p2" 2>/dev/null && { [ -z "$s2" ] || [ "$(pid_start "$p2")" = "$s2" ]; } \
+             && [ ! -e "$STATE_DIR/setup.lock" ] && mv "$STATE_DIR/setup.lock.dead.$$" "$STATE_DIR/setup.lock" 2>/dev/null; then :
+          else rm -rf "$STATE_DIR/setup.lock.dead.$$"; fi
+        fi
+        continue
+      fi
+    fi
+    # P2-b（エンジン 2 の p2b の低 3）: 取れたかは，鍵の番号を読み直して決める．自分の番号と時刻でなければ取れていない（番号を書く前に
+    # 鍵のフォルダーを持って行かれた・書けなかった）．輪の頭からやり直す．20 回続けば諦める
+    p2=; s2=
+    { read -r p2 s2 < "$STATE_DIR/setup.lock/pid"; } 2>/dev/null
+    if [ "$p2 $s2" = "$me" ]; then break; fi
+    lv=$((lv + 1))
+    if [ "$lv" -gt 20 ]; then die "$(t err_locked "?")" 9; fi
+  done
+  LOCKED=1
+  st_load        # 記録（state.json）は鍵を取った後に読み直す（待つ間に前の持ち主が書いた記録を，終わりの書き込みで消さない）
+  read_engines_dir
+  # P3b: 前の回が「エンジンを移している最中」で落ちていたら，まず終わらせる（uninstall は，終わらなくても消しに進む）
+  complete_engines_move
+  case $? in
+    1) [ "$CMD" = uninstall ] || die "$(t emv_fail "$FAIL")" 6 ;;
+    2) [ "$CMD" = uninstall ] || { add note "$(t emv_waits "$(emv_get 5)")"; finish; } ;;      # p3b-il-b（小 2）: 7 の訳を 1 行
+  esac
 }
 need_tools() {
   local c
@@ -1448,8 +1787,217 @@ need_tools() {
   find /dev/null -maxdepth 0 -printf '' >/dev/null 2>&1 || die "$(t err_tool "GNU find")"
 }
 
+# ============================================================================ エンジンの置き場（12/19 エンジン 3．0.3.0 P3b．installer.ps1 と同じ）
+# GPU 別のエンジンの部品（engine-<…>．一覧で variant のある物）は，入れ先の app の外にも置ける．置き場は記録 state.json の engines_dir
+# （無い＝入れ先の app．0.2.x から上げた PC は何も動かない）．書くのはこの道具だけ・鍵の中だけ．前の版の控え（.prev）と作業場（.stage）も，
+# エンジンの分はその置き場の下に置く（名前の付け替えが同じファイルシステムの中で済む）．engines_move は「移している最中」の印で，段を持つ:
+#   copying（別のファイルシステムへ写している）→ moving（付け替え）→ cleaning（記録は新しい方．古い方を消している）→ 印なし
+# 決めた紙: design-0300\move-engines-lock-order-e3.md（v2）の 3 節・7 節
+EBIN=$BIN; COMMON_IDS=$US
+read_engines_dir() { # 記録の engines_dir → EBIN．入れた版の一覧の写しで「GPU の種類の無い部品」の名前 → COMMON_IDS（US で挟んだ並び）
+  local d
+  d=$(st_get1 engines_dir)
+  case $d in /*) EBIN=${d%/} ;; *) EBIN=$BIN ;; esac
+  COMMON_IDS=$US
+  if [ -f "$STATE_DIR/manifest.json" ] && jflat "$STATE_DIR/manifest.json" > "$TMPD/ci.flat" 2>/dev/null; then
+    COMMON_IDS=$US$(LC_ALL=C $AWK -F '\t' "$AWK_COMPS" "$TMPD/ci.flat" | LC_ALL=C $AWK -F "$US" -v ORS="$US" '$10 == "" && $2 != "" { print $2 }')
+  fi
+}
+is_engine_part() { # 名前: GPU 別のエンジンの部品か（engine-<…> の形で，入れた版の一覧に GPU の種類の無い部品として載っていない）
+  case $1 in engine-|engine-*[!A-Za-z0-9._-]*) return 1 ;; engine-*) ;; *) return 1 ;; esac
+  case $COMMON_IDS in *"$US$1$US"*) return 1 ;; esac
+  return 0
+}
+part_dirs() { # 名前 → P_BIN（その部品の置き場）P_DIR P_PREV P_STAGE
+  if is_engine_part "$1"; then P_BIN=$EBIN; else P_BIN=$BIN; fi
+  P_DIR=$P_BIN/$1; P_PREV=$P_BIN/.prev/$1; P_STAGE=$P_BIN/.stage
+}
+engine_rels() { # 置き場 → そこにあるエンジンの部品の道のり（今の版と，.prev/ の前の版）を 1 行ずつ
+  local d n
+  for d in "$1"/engine-*/ "$1"/.prev/engine-*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    is_engine_part "$n" || continue
+    case $d in "$1"/.prev/*) printf '.prev/%s\n' "$n" ;; *) printf '%s\n' "$n" ;; esac
+  done
+}
+existing_dir() { local p=$1; while [ ! -e "$p" ] && [ "$p" != / ] && [ -n "$p" ]; do p=$(dirname "$p"); done; printf '%s' "$p"; }
+same_fs() { [ "$(stat -c %d "$(existing_dir "$1")" 2>/dev/null)" = "$(stat -c %d "$(existing_dir "$2")" 2>/dev/null)" ]; }
+tree_bytes() { find "$1" -type f -printf '%s\n' 2>/dev/null | LC_ALL=C $AWK '{ s += $1 } END { printf "%.0f", s + 0 }'; }
+tree_files() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
+move_stage() { printf '%s/.stage/move-%s' "$1" "$(printf '%s' "$2" | tr '/' '+')"; }      # 置き場 道のり → 写しの作業場
+emv_get() { LC_ALL=C $AWK -F "$US" -v n="$1" '$1 == "emv" { print $n; exit }' "$ST"; }     # 印の 2 from・3 to・4 same・5 stage
+emv_put() { st_del emv; printf '%s\n' "emv$US$1$US$2$US$3$US$4$US$(date +%Y-%m-%dT%H:%M:%S)" >> "$ST"; }      # from to same stage
+emv_stage() { emv_put "$(emv_get 2)" "$(emv_get 3)" "$(emv_get 4)" "$1"; }
+engine_roots() { # エンジンのある（移している最中は，ありうる）置き場のうち，入れ先の app でない物を 1 行ずつ
+  { [ "$EBIN" != "$BIN" ] && printf '%s\n' "$EBIN"; emv_get 2; echo; emv_get 3; echo; } | LC_ALL=C $AWK -v b="$BIN" 'length($0) && $0 != b && !seen[$0]++'
+}
+# 別のファイルシステムへ 1 つ写して確かめる．元が「そろっている」部品は，写しも全ファイルの sha256 を部品の一覧と照らす．元が壊れている部品
+# （直すのは engines の入れ直し）は壊れたまま移す: ファイルの数と大きさの合計だけ照らす．cp -a なので実行の印も持って行く
+copy_engine_part() { # 元 写しの先 → 0｜1（FAIL に訳）
+  local a_state a_fsha
+  rm -rf "$2"; mkdir -p "$(dirname "$2")" 2>/dev/null || { FAIL=$(t err_move "$2"); return 1; }
+  cp -a "$1" "$2" 2>/dev/null || { rm -rf "$2"; FAIL=$(t emv_copy_fail "$1"); return 1; }
+  test_component "$1" "" full; a_state=$TC_STATE; a_fsha=$TC_FSHA
+  if [ "$a_state" = ok ]; then
+    test_component "$2" "" full
+    if [ "$TC_STATE" != ok ] || [ "$TC_FSHA" != "$a_fsha" ]; then rm -rf "$2"; FAIL=$(t emv_copy_bad "$1"); return 1; fi
+  elif [ "$(tree_files "$1")" != "$(tree_files "$2")" ] || [ "$(tree_bytes "$1")" != "$(tree_bytes "$2")" ]; then
+    rm -rf "$2"; FAIL=$(t emv_copy_bad "$1"); return 1
+  fi
+  # p3b-il-b（エンジン 2 の 15:25 の低 1）: 実行の印．元で実行できるファイルは，写しでも実行できる事（中身の確かめは通っても，印を持てない
+  # 置き場では起動が落ちる）．「同じ一覧」でなく「落ちた物が無い」で見る（WSL から見た Windows のドライブは全部が実行できる形に見える）
+  if [ -n "$(lost_exec "$1" "$2")" ]; then rm -rf "$2"; FAIL=$(t emv_copy_exec "$2"); return 1; fi
+  return 0
+}
+lost_exec() { # 元 写し → 元で実行できて，写しで実行できないファイルの 1 つ目（無ければ空）
+  ( cd "$1" 2>/dev/null && find . -type f -perm -u+x -print 2>/dev/null ) | while IFS= read -r f; do
+    [ -x "$2/$f" ] || { printf '%s\n' "$f"; break; }
+  done
+}
+dir_in_use() { # フォルダー → その中のプログラムが動いているか
+  local real
+  [ -d "$1" ] || return 1
+  real=$(cd "$1" && pwd -P)
+  [ -n "$(find /proc -mindepth 2 -maxdepth 2 -name exe -lname "$real/*" 2>/dev/null | head -n 1)" ]
+}
+# エンジンの置き場の作業場（.stage）の，この道具が作った物だけを消す（部品の名前・swap-<部品>・move-<…>）．利用者が選んだフォルダーなので，
+# ほかの物には触らない
+clear_engine_stage() { # 置き場
+  local d n
+  for d in "$1"/.stage/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    case $n in
+      move-*) rm -rf "$d" ;;
+      swap-*) is_engine_part "${n#swap-}" && rm -rf "$d" ;;
+      *) is_engine_part "$n" && rm -rf "$d" ;;
+    esac
+  done
+  rmdir "$1/.stage" 2>/dev/null
+  return 0
+}
+# 印（engines_move）がある時に，残りを終わらせる（段で続きが決まる．installer.ps1 の Complete-EnginesMove と同じ）．
+# 戻り: 0 済んだ・印が無い／1 失敗（FAIL に訳）／2 エンジンが動いているので付け替えない（EXIT は 7．エンジン 2 の 15:05 の小 1）
+complete_engines_move() {
+  local F T same stage rel dst src st left='' id n=0 keep ids='' inuse=0
+  grep -q "^emv$US" "$ST" || return 0
+  F=$(emv_get 2); T=$(emv_get 3); same=$(emv_get 4); stage=$(emv_get 5); [ -n "$stage" ] || stage=moving
+  LC_ALL=C $AWK -F "$US" '$1 == "emvrel" { print $2 }' "$ST" > "$TMPD/emv.rels"
+  if [ "$stage" = copying ]; then      # 写している間に落ちた: 記録は古い方のまま．写しかけを消して印を外す
+    while IFS= read -r rel <&4; do rm -rf "$(move_stage "$T" "$rel")"; done 4< "$TMPD/emv.rels"
+    rmdir "$T/.stage" "$T" 2>/dev/null
+    st_del emv; st_del emvrel; st_save
+    add note "$(t emv_undone "$F")"
+    return 0
+  fi
+  if [ "$stage" != cleaning ]; then
+    while IFS= read -r rel <&4; do case $rel in .prev/*) ;; *) ids="${ids:+$ids,}$rel" ;; esac; done 4< "$TMPD/emv.rels"
+    keep=$GUARD_IDS; GUARD_IDS=$ids
+    if [ -n "$ids" ] && ! assert_not_running; then GUARD_IDS=$keep; return 2; fi
+    GUARD_IDS=$keep
+    while IFS= read -r rel <&4; do
+      dst=$T/$rel; src=$F/$rel; n=$((n + 1))
+      [ -e "$dst" ] && continue
+      mkdir -p "$(dirname "$dst")" 2>/dev/null || { FAIL=$(t err_move "$dst"); return 1; }
+      if [ "$same" = true ]; then
+        if [ -e "$src" ]; then mv_dir "$src" "$dst" || { FAIL=$(t err_move "$src"); return 1; }; fi
+      else
+        st=$(move_stage "$T" "$rel")
+        if [ ! -e "$st" ]; then
+          [ -e "$src" ] || continue
+          copy_engine_part "$src" "$st" || return 1
+        fi
+        mv_dir "$st" "$dst" || { FAIL=$(t err_move "$dst"); return 1; }
+      fi
+    done 4< "$TMPD/emv.rels"
+    if [ "$T" = "$BIN" ]; then st_del engines_dir; else st_set1 engines_dir "$T"; fi
+    if [ "$same" = true ]; then st_del emv; st_del emvrel; else emv_stage cleaning; fi
+    st_save          # ここから，エンジンは新しい置き場の物（別のファイルシステム: 印は「古い方を消している」の段で残る）
+    EBIN=$T
+    while IFS= read -r rel <&4; do      # 速い調べの控え（大きさと時刻）を新しい置き場の物で書き直す
+      id=$(basename "$rel"); [ -f "$T/$rel/_pkg/files.tsv" ] || continue
+      case $rel in .prev/*) write_scan "$T/$rel" "$STATE_DIR/prev-$id.scan.tsv" ;; *) write_scan "$T/$rel" "$STATE_DIR/$id.scan.tsv" ;; esac
+    done 4< "$TMPD/emv.rels"
+    add moved "$(t emv_done "$n" "$F" "$T")"
+  fi
+  if [ "$same" != true ]; then
+    while IFS= read -r rel <&4; do
+      if dir_in_use "$F/$rel"; then      # p3b-il-b（小 1）: 動いているプログラムのフォルダーは消さない（印は残り，次の回が消す）
+        add note "$(t emv_in_use "$F/$rel")"; inuse=1; continue
+      fi
+      rm -rf "${F:?}/$rel" 2>/dev/null
+      [ -e "$F/$rel" ] && left="$left$F/$rel
+"
+    done 4< "$TMPD/emv.rels"
+  fi
+  rmdir "$T/.stage" "$F/.prev" "$F/.stage" 2>/dev/null
+  [ "$F" = "$BIN" ] || rmdir "$F" 2>/dev/null
+  if [ -z "$left" ] && [ "$inuse" = 0 ] && grep -q "^emv$US" "$ST"; then st_del emv; st_del emvrel; st_save; fi      # 古い方を消し終えた: 印を外す
+  if [ -n "$left" ]; then printf '%s' "$left" | while IFS= read -r rel; do [ -n "$rel" ] && add note "$(t emv_left "$rel")"; done; fi
+  return 0
+}
+# エンジンの置き場を移す（入れ先の app を指すと「入れ先に戻す」）．もうそこなら何もしない．戻り: 0 済んだ／1 エンジンが動いている（EXIT は 7）．
+# 断る形（道のりの形・入れ先の中・移す先に同じ名前がある・空きが足りない・前の移動の片づけが残っている）は 5 で終わる
+move_engines() { # 移す先
+  local T=$1 F=$EBIN rel same need free keep ids=''
+  case $T in /*) ;; *) REFUSED=1; die "$(t emv_bad_path "$T")" 5 ;; esac
+  T=${T%/}
+  case $T in ''|/|"$HOME"|"$XDG_DATA"|"$XDG_CONF"|/mnt|/media|/home|/data|/srv|/opt|/tmp) REFUSED=1; die "$(t emv_bad_path "$1")" 5 ;; esac
+  if [ "$T" = "$F" ]; then add skipped "$(t emv_already "$T")"; return 0; fi
+  if grep -q "^emv$US" "$ST"; then REFUSED=1; die "$(t emv_pending)" 5; fi
+  if [ "$T" != "$BIN" ]; then case $T/ in "$APP"/*) REFUSED=1; die "$(t emv_in_app "$T")" 5 ;; esac; fi
+  if [ "$F" != "$BIN" ]; then case $T/ in "$F"/*) REFUSED=1; die "$(t emv_in_place "$T")" 5 ;; esac; fi
+  engine_rels "$F" > "$TMPD/mv.rels"
+  while IFS= read -r rel <&4; do
+    if [ -e "$T/$rel" ]; then REFUSED=1; die "$(t emv_conflict "$T/$rel")" 5; fi
+    case $rel in .prev/*) ;; *) ids="${ids:+$ids,}$rel" ;; esac
+  done 4< "$TMPD/mv.rels"
+  keep=$GUARD_IDS; GUARD_IDS=$ids
+  if [ -n "$ids" ] && ! assert_not_running; then GUARD_IDS=$keep; return 1; fi
+  GUARD_IDS=$keep
+  if same_fs "$F" "$T"; then same=true; else same=false; fi
+  if [ "$same" = false ] && [ -s "$TMPD/mv.rels" ]; then
+    need=0
+    while IFS= read -r rel <&4; do need=$((need + $(tree_bytes "$F/$rel"))); done 4< "$TMPD/mv.rels"
+    need=$((need + 67108864))
+    free=$(df -PB1 "$(existing_dir "$T")" 2>/dev/null | LC_ALL=C $AWK 'NR == 2 { print $4 }')
+    if [ -n "$free" ] && [ "$free" -lt "$need" ]; then REFUSED=1; die "$(t emv_space "$(mb "$need")" "$(mb "$free")" "$T")" 5; fi
+  fi
+  # 印: ここからは，落ちても鍵を取る次の命令が続きをやる．別のファイルシステムは「写している」の段から（写しかけの在りかが残る）
+  if [ "$same" = true ]; then emv_put "$F" "$T" true moving; else emv_put "$F" "$T" false copying; fi
+  st_del emvrel
+  while IFS= read -r rel <&4; do printf '%s\n' "emvrel$US$rel" >> "$ST"; done 4< "$TMPD/mv.rels"
+  st_save
+  mkdir -p "$T" 2>/dev/null || { st_del emv; st_del emvrel; st_save; die "$(t err_move "$T")" 6; }
+  if [ "$same" = false ]; then
+    while IFS= read -r rel <&4; do
+      say "$(t emv_copy "$rel")"
+      if ! copy_engine_part "$F/$rel" "$(move_stage "$T" "$rel")"; then      # 写せなかった・合わなかった: 写しかけを消して印を外す（記録は古い方のまま）
+        while IFS= read -r rel <&5; do rm -rf "$(move_stage "$T" "$rel")"; done 5< "$TMPD/mv.rels"
+        rmdir "$T/.stage" "$T" 2>/dev/null
+        st_del emv; st_del emvrel; st_save
+        die "$(t emv_fail "$FAIL")" 6
+      fi
+    done 4< "$TMPD/mv.rels"
+    emv_stage moving; st_save          # 写しは全部確かめた: ここからは前へ進める
+  fi
+  complete_engines_move
+  case $? in 1) die "$(t emv_fail "$FAIL")" 6 ;; 2) return 1 ;; esac
+  return 0
+}
+# rollback が戻る先の版は，エンジンの置き場（engines_dir）を知っているか: 前の版の一覧の写し（state/manifest.prev.json）がその版の物で，
+# "knows" に engines_dir がある時だけ知っている（0.3.0 からの一覧に入る．build_pack.py）
+prev_knows() { # 戻る先の版の名前
+  local p="$STATE_DIR/manifest.prev.json"
+  { [ -n "$1" ] && [ -f "$p" ] && jflat "$p" > "$TMPD/pk.flat" 2>/dev/null; } || return 1
+  [ "$(jget "$TMPD/pk.flat" release)" = "$1" ] || return 1
+  LC_ALL=C $AWK -F '\t' '{ n = split($1, k, "\034") } n == 2 && k[1] == "knows" && $3 == "engines_dir" { f = 1 } END { exit !f }' "$TMPD/pk.flat"
+}
+
 # ============================================================================ 命令
 st_load
+read_engines_dir
 H=${O_HOME:-${SYNC_HOME:-}}                       # --sync-home → 環境変数 SYNC_HOME → 入れたときの記録 → 既定
 [ -n "$H" ] || H=$(st_get1 sync_home)
 [ -n "$H" ] || H=$XDG_CONF/SyncStrata
@@ -1475,6 +2023,10 @@ case $CMD in
     sync_components base
     if [ "$EXIT" != 7 ]; then
       launcher_check
+      # 12/19（0.3.0）: モデルの置き場を先に探す（入れるエンジンは，手元にあるモデルの形で決まる．前は部品を全部入れた後だった）
+      mkdir -p "$SYNC_HOME"
+      find_models
+      model_shapes
       if [ -n "$ENGINE" ]; then sync_components variant; else add skipped "$(t engine_none)"; fi
     fi
     commit_last_update
@@ -1484,11 +2036,10 @@ case $CMD in
       [ "$NO_SC" = 1 ] || set_shortcuts
       mkdir -p "$SYNC_HOME"
       set_dsh_profile
-      find_models
       env_report
       nice_hint
     fi
-    [ "$EXIT" = 0 ] && [ -n "$REL" ] && { st_set1 release "$REL"; st_del rolled_back; }     # 12/01: 途中で失敗した回は，版の名前を新しくしない．12/13 #17: 「戻した版」の印も消す
+    [ "$EXIT" = 0 ] && [ -n "$REL" ] && { st_set1 release "$REL"; st_del rolled_back; save_manifest; }     # 12/01: 途中で失敗した回は，版の名前を新しくしない．12/13 #17: 「戻した版」の印も消す
     st_set1 sync_home "$SYNC_HOME"
     st_save
     ;;
@@ -1507,16 +2058,58 @@ case $CMD in
     pick_downloader
     say "$(t hdr_update "$SRC")"
     lock
+    if move_active; then add note "$(t move_unfinished)"; fi      # P3b（表の 4）
     open_feed "$SRC"; use_bundled_python
+    cur_rel=$(st_get1 release)
+    if is_older_version "$REL" "$cur_rel"; then
+      say "   source release $REL is older than installed $cur_rel; skipping downgrade (use rollback.sh to roll back)."
+      add skipped "older release $REL < $cur_rel"
+      st_save
+      finish
+    fi
     detect_env
     sync_components base
     if [ "$EXIT" != 7 ]; then
       launcher_check
+      IS_UPDATE=1               # 12/19（0.3.0）: update は入っているエンジンだけ
       engine_variant_pass       # 12/04: 前は [ -n "$ENGINE" ] && sync_components variant（入れない時は何も言わなかった）
       set_stubs
+      engine_mismatch "$MANIFEST_PATH"     # 12/19: 版が合わないエンジン（この PC の GPU と違う世代の物）を知らせる
     fi
     commit_last_update
-    [ "$EXIT" = 0 ] && [ -n "$REL" ] && { st_set1 release "$REL"; st_del rolled_back; }     # 12/01: 途中で失敗した回は，版の名前を新しくしない．12/13 #17: 「戻した版」の印も消す
+    [ "$EXIT" = 0 ] && [ -n "$REL" ] && { st_set1 release "$REL"; st_del rolled_back; save_manifest; }     # 12/01: 途中で失敗した回は，版の名前を新しくしない．12/13 #17: 「戻した版」の印も消す
+    st_save
+    ;;
+  engines)
+    # 12/19 エンジン 3（0.3.0．本人 12/19 10:33・10:52．installer.ps1 の engines と同じ）: GPU 別のエンジンの部品を，指した物だけ入れる（モデルを
+    # 取る時に起動の道具が呼ぶ）．アプリは動いたままでよい（指した部品のフォルダーの物が動いている時だけ断る）．入っている版の一覧だけを受ける
+    # （別の版のエンジンを混ぜない）．zip の大きさと sha256 は一覧と照らす（get_archive）．rollback の記録（last_update）には触らない
+    need_tools
+    [ -f "$STATE_PATH" ] || die "$(t up_not_installed "$APP")"
+    if [ -n "$O_MOVETO" ]; then      # 12/19 エンジン 3（0.3.0 P3b）: GPU 別のエンジンの部品の置き場を移す（記録 state.json の engines_dir）．--engines は要らない
+      say "$(t hdr_engines_mv "$O_MOVETO")"
+      lock
+      move_engines "$O_MOVETO"
+      finish
+    fi
+    ENGINE_ONLY=$(printf '%s' "$O_ENGINES" | tr -d ' ')
+    [ -n "$ENGINE_ONLY" ] || die "$(t err_engines_need)"
+    if [ "$REMOVE" = 1 ]; then engines_remove; finish; fi      # 12/19（P2b）: 消す時は一覧も展開の道具も要らない
+    if [ -z "$SRC" ]; then SRC=$STATE_DIR/manifest.json; [ -f "$SRC" ] || die "$(t err_no_saved_list)" 5; fi
+    is_url "$SRC" || SRC=$(abspath "$SRC")
+    pick_unzip || die "$(t err_no_unzip)"
+    pick_downloader
+    say "$(t hdr_engines "$ENGINE_ONLY")"
+    lock
+    open_feed "$SRC"; use_bundled_python
+    rel_have=$(st_get1 release)
+    if [ -z "$rel_have" ] || [ "$REL" != "$rel_have" ]; then REFUSED=1; die "$(t err_engines_release "$REL" "$rel_have")" 5; fi
+    for cid in $(printf '%s' "$ENGINE_ONLY" | tr ',' ' '); do
+      LC_ALL=C $AWK -F "$US" -v id="$cid" '$2 == id && $10 != "" { f = 1 } END { exit !f }' "$COMPS" || { REFUSED=1; die "$(t err_engines_part "$cid")" 5; }
+    done
+    GUARD_IDS=$ENGINE_ONLY
+    IS_UPDATE=1
+    sync_components variant
     st_save
     ;;
   rollback)
@@ -1524,17 +2117,27 @@ case $CMD in
     lock
     if ! grep -q "^luid$US" "$ST"; then say "$(t rb_nothing)"
     elif assert_not_running; then
+      if move_active; then add note "$(t move_unfinished)"; fi      # P3b（表の 4）
+      # P3b（表 7-2）: 戻る先の版がエンジンの置き場（engines_dir）を知らない時は，先にエンジンを入れ先の app に戻す（戻った起動の道具は入れ先の
+      # app の下しか探さない）．戻せなければ（空き・同じ名前），move_engines が 5 で終わり，何も入れ替えない
+      rb_ok=1
+      if [ "$EBIN" != "$BIN" ] && ! prev_knows "$(LC_ALL=C $AWK -F "$US" '$1 == "lu" { print $6; exit }' "$ST")"; then
+        say "$(t emv_back)"
+        move_engines "$BIN" || rb_ok=0
+      fi
+      if [ "$rb_ok" = 1 ]; then
       LC_ALL=C $AWK -F "$US" '$1 == "luid" { print $2 }' "$ST" > "$TMPD/rb.txt"; : > "$TMPD/rb.left"
       while IFS= read -r cid <&4; do
         t0=$(now)
-        test_component "$PREV/$cid" "" full
+        part_dirs "$cid"      # P3b
+        test_component "$P_PREV" "" full
         if [ "$TC_STATE" != ok ]; then add failed "$(t rb_fail "$cid" "$TC_STATE")"; EXIT=6; continue; fi
         p_ver=$TC_VERSION; p_fsha=$TC_FSHA
-        test_component "$BIN/$cid" "$STATE_DIR/$cid.scan.tsv" scan
+        test_component "$P_DIR" "$STATE_DIR/$cid.scan.tsv" scan
         n_ver=$TC_VERSION; n_fsha=$TC_FSHA
-        mkdir -p "$STAGE"; rm -rf "$STAGE/swap-$cid"
+        mkdir -p "$P_STAGE"; rm -rf "$P_STAGE/swap-$cid"
         if swap_component "$cid"; then
-          write_scan "$BIN/$cid" "$STATE_DIR/$cid.scan.tsv"; [ -d "$PREV/$cid" ] && write_scan "$PREV/$cid" "$STATE_DIR/prev-$cid.scan.tsv"
+          write_scan "$P_DIR" "$STATE_DIR/$cid.scan.tsv"; [ -d "$P_PREV" ] && write_scan "$P_PREV" "$STATE_DIR/prev-$cid.scan.tsv"
           st_put skip "$cid" "$n_ver"
           st_put prev "$cid" "$n_ver$US$n_fsha"
           st_put comp "$cid" "$p_ver$US$p_fsha$US$US$(date +%Y-%m-%dT%H:%M:%S)"
@@ -1553,15 +2156,25 @@ case $CMD in
         # 戻した版の名前は rolled_back に残し，更新の知らせ（update_core の --check）はその版を出さない．前の名前が記録に無ければ変えない
         rbfrom=$(LC_ALL=C $AWK -F "$US" '$1 == "lu" { print $6; exit }' "$ST")
         st_del lu; st_del luid
-        if [ -n "$rbfrom" ]; then rbcur=$(st_get1 release); [ -n "$rbcur" ] && st_set1 rolled_back "$rbcur"; st_set1 release "$rbfrom"; fi
+        if [ -n "$rbfrom" ]; then
+          rbcur=$(st_get1 release); [ -n "$rbcur" ] && st_set1 rolled_back "$rbcur"; st_set1 release "$rbfrom"
+          # 12/19（0.3.0）: 一覧の写しも前の版に．更新の後に engines で足したエンジンは戻らないので，版が合わない物を知らせる
+          restore_manifest "$rbfrom"
+          engine_mismatch "$STATE_DIR/manifest.json"
+        fi
+        set_stubs
+        rm -f "$SYNC_HOME/run/effort-map.json" "$SYNC_HOME/run/head-model-name.txt" 2>/dev/null || true
       fi
       rm -rf "$STAGE"
+      [ "$EBIN" = "$BIN" ] || clear_engine_stage "$EBIN"
       st_save
+      fi
     fi
     ;;
   uninstall)
     if [ ! -f "$STATE_PATH" ] || [ "$(jflat "$STATE_PATH" 2>/dev/null | LC_ALL=C $AWK -F '\t' '$1 == "product" { print $3 }')" != sync-strata ]; then die "$(t un_no_state "$APP")"; fi
     case $APP in /|"$HOME"|"$XDG_DATA"|"$XDG_CONF") die "$(t un_unsafe "$APP")" ;; esac
+    lock      # P3b-il（エンジン 2 の 14:17 の 5）: uninstall もほかの命令と同じ鍵を取る（前は取っていなかった．engines の入れと重なりうる）
     if assert_not_running; then
       # モデルの置き場: 設定の models_dir と既定の置き場（~/.local/share/SyncStrata/models）の在る物
       md=; [ -f "$SETTINGS" ] && jflat "$SETTINGS" > "$TMPD/set.flat" 2>/dev/null && md=$(jget "$TMPD/set.flat" models_dir)
@@ -1569,11 +2182,12 @@ case $CMD in
       [ -n "$md" ] && [ ! -d "$md" ] && md=
       md2=; [ -d "$DEFAULT_MODELS" ] && [ "$DEFAULT_MODELS" != "$md" ] && md2=$DEFAULT_MODELS
       drop_m=$RMDATA; drop_h=$RMDATA
+      if move_active && [ -n "$MOVE_DEST" ]; then add note "$(t move_left "$MOVE_DEST")"; fi      # P3a-i（表の 9c）: 追いかけて消さない
       if [ "$RMDATA" != 1 ] && [ "$YES" != 1 ] && [ -t 0 ]; then
         if [ -n "$md$md2" ]; then t un_ask_models "$md${md:+${md2:+$LSEP}}$md2"; read -r ans; case $ans in y*|Y*) drop_m=1 ;; esac; fi
         if [ -d "$SYNC_HOME" ]; then t un_ask_home "$SYNC_HOME"; read -r ans; case $ans in y*|Y*) drop_h=1 ;; esac; fi
       fi
-      unsafe() { case ${1%/} in ''|/|"$HOME"|"$XDG_DATA"|"$XDG_CONF"|/mnt|/media|/home|/data|/srv|/opt) return 0 ;; esac; return 1; }
+      unsafe() { case ${1%/} in ''|/|auto|"$HOME"|"$HOME/Desktop"|"$HOME/Documents"|"$HOME/Downloads"|"$XDG_DATA"|"$XDG_CONF"|/mnt|/media|/home|/data|/srv|/opt|/usr|/etc|/var|/tmp|/root) return 0 ;; esac; return 1; }
       n=0
       LC_ALL=C $AWK -F "$US" '$1 == "short" { print $2 }' "$ST" > "$TMPD/short.txt"
       while IFS= read -r f <&4; do
@@ -1581,6 +2195,18 @@ case $CMD in
       done 4< "$TMPD/short.txt"
       add removed "$(t un_shortcuts "$n")"
       # 消すのはこの setup が作った物だけ（既定のモデルの置き場 ~/.local/share/SyncStrata/models は同じフォルダーの中にあるので残す）
+      # P3b: 入れ先の外のエンジンの置き場の，この道具の部品（名前が engine-<…> で，中に _pkg がある物）と，作業場のこの道具の物を消す．ほかの物は消さない
+      engine_roots > "$TMPD/un.roots" 2>/dev/null
+      while IFS= read -r ep <&4; do
+        [ -d "$ep" ] || continue
+        engine_rels "$ep" > "$TMPD/un.rels"
+        while IFS= read -r rel <&5; do
+          if [ -d "$ep/$rel/_pkg" ]; then rm -rf "${ep:?}/$rel"; else add kept "$(t un_not_ours "$ep/$rel")"; fi
+        done 5< "$TMPD/un.rels"
+        clear_engine_stage "$ep"
+        rmdir "$ep/.prev" "$ep" 2>/dev/null
+        add removed "$(t un_engines "$ep")"
+      done 4< "$TMPD/un.roots"
       rm -rf "$BIN" "$STATE_DIR" "$APP/update.sh" "$APP/rollback.sh" "$APP/uninstall.sh"
       rmdir "$APP" 2>/dev/null
       add removed "$(t un_app "$APP")"
@@ -1605,6 +2231,18 @@ case $CMD in
       add "st_$TC_STATE" "$(t st_line "$cid" "$TC_VERSION" "$TC_FILES" "$x")"
       n=$((n + 1))
     done
+    if [ "$EBIN" != "$BIN" ]; then      # P3b: 入れ先の外のエンジン
+      add place "$(t emv_place "$EBIN")"
+      for d in "$EBIN"/engine-*/; do
+        [ -d "$d" ] || continue
+        cid=$(basename "$d"); is_engine_part "$cid" || continue
+        test_component "$EBIN/$cid" "$STATE_DIR/$cid.scan.tsv" "$CHECK_MODE"
+        pv=$(st_get prev "$cid"); x=; [ -n "$pv" ] && x=$(t st_prev "$pv")
+        add "st_$TC_STATE" "$(t st_line "$cid" "$TC_VERSION" "$TC_FILES" "$x")"
+        n=$((n + 1))
+      done
+    fi
+    if grep -q "^emv$US" "$ST"; then add note "$(t emv_mark "$(emv_get 5)")"; fi
     [ "$n" = 0 ] && say "$(t st_none "$APP")"
     ;;
 esac

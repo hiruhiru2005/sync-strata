@@ -87,18 +87,28 @@ def say(ja, en=None):
 
 
 def ver_key(v):
-    """'0.1.0-1115' のような版を比べる鍵（数は数で，ほかは文字で．'-' の後が無い方が新しい扱いはしない）"""
-    out = []
-    for p in re.split(r'[.\-+]', v or ''):
-        out.append((0, int(p), '') if p.isdigit() else (1, 0, p))
-    return out
+    """SemVer-aware version comparison key (aligned 1:1 with installer.ps1 Compare-Version):
+    - Strips optional '+build' metadata (SemVer 2.0.0: build metadata does not affect precedence).
+    - Splits into '.'-separated core before first '-' and optional prerelease after first '-'.
+    - Prerelease ALWAYS sorts older than its corresponding release: (core, 0, pre) < (core, 1, ()).
+      e.g. 0.3.0-beta < 0.3.0-beta.2 < 0.3.0-beta.5.5 < 0.3.0-beta.10 < 0.3.0-fitq < 0.3.0-rc.1 < 0.3.0 < 0.3.0.1.
+    - Numeric identifiers are compared numerically ((0, int(p), '')), non-numeric lexically ((1, 0, p))."""
+    s = (v or '').strip().split('+', 1)[0]
+    if not s:
+        return ((), 1, ())
+    core_s, pre_s = (s.split('-', 1) + [''])[:2]
+    core = tuple((0, int(p), '') if p.isdigit() else (1, 0, p) for p in core_s.split('.') if p != '')
+    if not pre_s:
+        return (core, 1, ())
+    pre = tuple((0, int(p), '') if p.isdigit() else (1, 0, p) for p in re.split(r'[.\-]', pre_s) if p != '')
+    return (core, 0, pre)
 
 
 def is_older(new, cur):
     """12/09 エンジン 3（直し 1．0.2.0 の日常で「設定 → 更新」が 0.1.4 の dsh を出した件）: 置き場の版 new が入っている版 cur より古いか．
     古い置き場からは部品を 1 つも入れない（同じ版の部品の作り直し＝rebuild に見えても，古い版の物に戻すだけ）．
-    どちらかの版が分からない（'?' など数で始まらない）時は古いとしない（前と同じく部品を比べる）．比べ方は ver_key のまま"""
-    known = lambda v: bool(v) and v[0].isdigit()
+    どちらかの版が分からない（'?' など数で始まらない）時は古いとしない（前と同じく部品を比べる）．比べ方は SemVer 準拠の ver_key"""
+    known = lambda v: bool((v or '').strip()) and (v or '').strip()[0].isdigit()
     return known(new) and known(cur) and ver_key(new) < ver_key(cur)
 
 
@@ -241,7 +251,7 @@ def zip_release(fn):
     m = re.match(r'^SyncStrata-(.+?)(-linux)?\.zip$', fn)
     if not m or bool(m.group(2)) == WIN:
         return None
-    if not re.fullmatch(r'\d+(\.\d+)+(-[0-9A-Za-z]+)*', m.group(1)):
+    if not re.fullmatch(r'\d+(\.\d+)+(-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)*', m.group(1)):
         return None
     return m.group(1)
 
@@ -367,14 +377,15 @@ def plan_components(m, state, force=False):
     # variant」で入れる．(a) GPU を替えた PC（cuda12 → cuda13）は，窓が cuda12 の q4_lite を数え，道具は cuda13 の物を入れる（元のエンジンも
     # 同じずれ）．(b) 2 つの variant の部品が state に残る PC は，両方の q4_lite を数え，道具は 1 つだけ入れる（約 0.7 GB 多く出る）．
     # 直すなら kinds を state の記録の GPU の variant に絞る（今の state には無い）．0.2.0 の後で
-    kinds = {c.get('variant') for c in m.get('components') or [] if c.get('variant') and c.get('id') in have_all}
+    # 12/19 エンジン 3（0.3.0．本人 12/19 10:33・10:52）: エンジンはモデルを取る時に入れる．配布の道具の update は，入っている GPU 別の
+    # エンジンだけを新しくする（新しい形のエンジンは足さない）ので，入っていない GPU 別の部品は数えない（上の 12/04 の決め方をやめる）
     out = []
     for c in m.get('components') or []:
         cid = c.get('id')
         if not cid:
             continue
         have = have_all.get(cid)
-        if c.get('variant') and not have and c.get('variant') not in kinds:   # 入れていない世代のエンジンは数えない（入れるのは PC に合う 1 つだけ）
+        if c.get('variant') and not have:   # 12/19: 入っていない GPU 別のエンジンは数えない（update は足さない．モデルを取る時に入れる）
             continue
         action, why = None, ''
         if not have:

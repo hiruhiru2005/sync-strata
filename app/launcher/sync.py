@@ -22,6 +22,17 @@
   sync models check|verify|prepare|apply|update|later|rollback [--json]
                     共通の部品の更新（変わった所だけ落として同じ位置に上書き．11/26）．prepare は落とすだけ（エンジンが動いたままでよい），
                     apply・update・rollback はエンジンを止めてから．check・verify・apply・later・rollback はネットを使わない
+  sync models where [--json]             モデルの置き場と会話のキャッシュの置き場（移動の途中ならその様子）
+  sync models move <データの置き場> [--yes] [--no-sessions] [--json]      sync models move --resume | --abort | --stop
+                    モデルを <データの置き場> の下の models に，会話のキャッシュを sessions に移す．--yes が無ければ計画だけ．
+                    別のドライブへは写して sha256 を確かめてから切り替える．途中で止まったら  sync models move --resume（続き）か --abort（元に戻す）
+  sync models list [--json]              モデルと共有の部品（手元の大きさ・どのモデルが使うか・消せるか）
+  sync models rm <id> [<id>…] [--keep-unused] [--yes] [--dry-run] [--json]
+                    消す．--yes が無ければ計画だけ（消すファイル・大きさ・一緒に消える使われなくなった共有の部品・消せない訳）．ごみ箱は通さない
+  sync engines list [--json]             GPU 別のエンジンの一覧（入っているか・どのモデルが使うか・大きさ．エンジンはモデルを取る時に入れる）
+  sync engines install <部品の名前> | --model <モデルの id> [--json] [--from <zip>]
+  sync uninstall [--keep-data | --all] [--dry-run] [--yes] [--json]   Sync-Strata 本体のアンインストール（既定はモデル・会話を残す）
+                    1 つ入れる（落として，大きさと sha256 をこの版の一覧と照らしてから．アプリは動いたままでよい）
   sync chat [--system 文] [--preset speed|quality]
                     端末でそのまま会話する（API に直接．終わるのは空行か Ctrl-C）
 
@@ -187,6 +198,12 @@ def cmd_doctor(argv):
         if ev["gpu"].get("vendor") == "amd" and (x.startswith("Sync-M は") or x.startswith("ただし，")):
             continue    # 11/26（レビュー #15）: VRAM の席を 0 とみた pack の見立ては出さない（勧める pack は起動と同じ決め方で上に出した）
         print(" ・" + x)
+    try:     # 0.2.2 段 2 の安全版（12/18 総点検の F4）: 前の起動で段 2 を途中で止めた印があれば，その事と戻し方を出す
+        _off = L.ramsqueeze.stage2_off_path(L.ROOT) if hasattr(L.ramsqueeze, "stage2_off_path") else None
+        if _off and os.path.isfile(_off):
+            print(f" ・前の起動で，メモリを強く空ける処理（段 2）を途中で止めたので，今は流していません．もう一度試すには，{_off} を消してから起動し直してください")
+    except Exception:     # noqa: BLE001  doctor は止めない
+        pass
     w = wintune.watch(3)
     for x in w.get("say") or []:
         print(" ・" + x)
@@ -253,6 +270,20 @@ def cmd_chat(argv):
 
 def _settings():
     return H.effective()
+
+
+def _move_lock(what, js=False):
+    """12/19 エンジン 3（0.3.0 P3a）: データの置き場の移動が済んでいない間（"start"・"purge" は，移動の後で古い中継が生きている間も）は断る．
+    断ったら True（訳を出す）．決めるのは sync_move.why_not の 1 か所（design-0300\\move-lock-table-e3.md の表 2）"""
+    import sync_move
+    why = sync_move.why_not(what, os.path.dirname(H.path("models-state", "x")), os.path.dirname(H.path("run", "x")), H._proc_created)
+    if not why:
+        return False
+    if js:
+        print_json({"ok": False, "kind": why, "error": sync_move.WHY_TEXT[why]})
+    else:
+        print(sync_move.WHY_TEXT[why] + "．", file=sys.stderr)
+    return True
 
 
 def cmd_down(argv):
@@ -436,6 +467,10 @@ sync down [--engine|--dsh|--all]    stop        sync status [--json]    running?
 sync settings get|set <name> <value|auto>       sync gui-url    sync api    how to connect other tools    sync doctor    PC check and advice
 sync update check [--json] [--local]     look for a new version (downloads nothing)     sync update apply    close, update, start again
 sync models check|verify|prepare|apply|update|later|rollback [--json]     shared-part updates (only the changed parts; prepare only downloads)
+sync models where [--json]     where the models and the session cache are     sync models move <data location> [--yes] | --resume | --abort     move them (a plan without --yes)
+sync models list [--json]     models and shared parts on this PC     sync models rm <id> [--keep-unused] [--yes]     remove (a plan without --yes; no recycle bin)
+sync engines list [--json]     the GPU engines of this release     sync engines install <part> | --model <id>     install one (downloaded and checked)
+sync uninstall [--keep-data | --all] [--dry-run] [--yes] [--json]     uninstall Sync-Strata (keeps models and chats by default)
 sync chat [--system TEXT] [--preset speed|quality]     talk in the terminal (empty line or Ctrl-C ends)
 sync key status|new|set|show|clear     the API key (kept out of the settings list; needed to open the API to the LAN)
 Add --lang en|ja to choose the language (default: English on a text-only console, TERM=linux; or set SYNC_LANG).
@@ -465,8 +500,25 @@ def run(argv):
         _usage()
         return 0
     cmd, rest = argv[0], argv[1:]
+    # 12/19 エンジン 3（0.3.0 P3a-b．エンジン 2 の低 4）: 済んだ移動の「切り替え」が，settings.json を読んで書き戻すほかの命令と重なって
+    # 消えていたら（設定が，空になった古い置き場を指している），ここで直して知らせる．条件は sync_move.heal_settings
+    try:
+        import sync_move as _mv
+        _fixed = _mv.heal_settings(os.path.dirname(H.path("models-state", "x")), os.path.join(H.home(), "settings.json"))
+        for _k, _v in _fixed.items():
+            print(f"設定 {_k} が移動の前の置き場のままだったので，移した先に直しました: {_v}", file=sys.stderr)
+    except Exception:          # noqa: BLE001
+        pass
     if cmd == "up":
-        return L.main(rest)
+        # 12/19 エンジン 3（0.3.0 P3a．表の 4）: 起動の印 run\starting.json．メモリを空ける・PC の調べの段（エンジンのプロセスがまだ無い間）も，
+        # 削除と移動が「起動の途中」と見て断れるように，頭で書いて終わりに消す（エンジンが起きた後は run\procs.json の engine が印になる）
+        import sync_move
+        _mark = H.path("run", "starting.json")
+        sync_move.write_mark(_mark, H._proc_created)
+        try:
+            return L.main(rest)
+        finally:
+            sync_move.clear_mark(_mark)
     if cmd == "down":
         return cmd_down(rest)
     if cmd == "ctx":   # 11/15 係 C: コンテキストの設定（画面の「コンテキスト設定」が読む）
@@ -493,9 +545,29 @@ def run(argv):
         print(json.dumps({"ok": True, "amd": None if not g else {"name": g.get("name"), "vram_gib": g.get("vram_gib")}}))
         return 0
     if cmd == "update":   # 11/18 係 W9: 更新を画面から（確かめる・閉じて更新する）
+        if rest and rest[0] == "apply" and _move_lock("write", "--json" in rest):      # P3a 表 2 の 8
+            return 5
         import sync_update
         return sync_update.main(rest)
+    if cmd == "engines":  # 12/19 エンジン 3（0.3.0）: GPU 別のエンジンを後から入れる（launcher\sync_engines.py）
+        if rest and rest[0] in ("install", "rm", "move") and _move_lock("write", "--json" in rest):      # P3a 表 2 の 3（P3b: move も）
+            return 5
+        import sync_engines
+        return sync_engines.main(rest)
+    if cmd == "uninstall":
+        if "--yes" in rest and "--dry-run" not in rest and _move_lock("write", "--json" in rest):
+            return 5
+        import sync_uninstall
+        return sync_uninstall.main(rest)
     if cmd == "models":   # 11/26 エンジン 3（0.2.0）: 部品の更新（変わったテンソルだけを落として同じ位置に上書き）．launcher\models_patch.py
+        if rest and rest[0] in ("list", "rm"):     # 12/19 エンジン 3（0.3.0 P2a）: モデルと共有の部品の一覧と削除（launcher\sync_store.py）
+            import sync_store
+            return sync_store.main(rest)
+        if rest and rest[0] in ("where", "move"):     # 12/19 エンジン 3（0.3.0 P3a）: データの置き場と，その移動（launcher\sync_move.py）
+            import sync_move
+            return sync_move.main(rest)
+        if rest and rest[0] not in ("check", "later") and _move_lock("write", "--json" in rest):      # P3a 表 2 の 5（check・later は読むだけ・印だけ）
+            return 5
         import models_patch
         state = os.path.dirname(H.path("models-state", "x"))
         eff = H.effective()

@@ -98,38 +98,36 @@ const SyncFps = (() => {
     if (shown()) raf = requestAnimationFrame(frame);
   }
 
-  // 12/02: the phone's CSS spinners start at the page's time origin (one angle for all, the same as the PC's clock)
-  const SYNC = new Set(["spin", "pulse"]);
-  const align = (a) => {
-    try { if (a && SYNC.has(a.animationName) && a.startTime !== 0) a.startTime = 0; } catch { /* an older browser */ }
-  };
-
-  // 12/02: a decoration that comes in (a new row) or shows again (a line un-hidden) is put in step at once - before the frame it first
-  // shows in is painted (the browser runs this right after the change).  Before, it showed one frame at its own angle: 0, or the angle
-  // it had when it was hidden (PC), or its own start (phone, until animationstart a frame later).  The letters of a reply and the numbers
-  // are text: they are not looked into.
-  const holds = (n) => n && n.nodeType === 1 && (n.matches(SEL) || !!n.querySelector(SEL));
-  const marks = (n) => (n.matches(SEL) ? [n] : []).concat([...n.querySelectorAll(SEL)]);
+  // 0.3.0 Patch Set 28 (P0-3): eliminate whole-document MutationObserver and synchronous getAnimations()/animationstart
+  // style flushes on touch devices (iPad/iOS WebKit). Phase alignment on touch uses zero-flush CSSOM animationDelay
+  // (Fx.phase); on PC (mq.matches), the MutationObserver skips streaming Markdown (.md) and only flags dirty for the next rAF.
+  const inMd = (n) => !!(n && n.nodeType === 1 && n.closest && n.closest(".md"));
+  const holds = (n) => n && n.nodeType === 1 && !inMd(n) && (n.matches(SEL) || !!n.querySelector(SEL));
   const mo = typeof MutationObserver !== "undefined" ? new MutationObserver((recs) => {
-    const hit = [];
+    if (!mq.matches || document.hidden || dirty) return;
     for (const r of recs) {
-      if (r.type === "attributes") { if (holds(r.target)) hit.push(r.target); }
-      else for (const n of r.addedNodes) if (holds(n)) hit.push(n);
+      if (r.type === "attributes") {
+        if (holds(r.target)) { dirty = true; break; }
+      } else {
+        for (const n of r.addedNodes) if (holds(n)) { dirty = true; break; }
+        if (dirty) break;
+      }
     }
-    if (!hit.length || document.hidden) return;
-    if (mq.matches) {   // PC: the clock's angle now (the time of the frame being made), and the clock runs on
-      dirty = true;
-      if (shown()) paint(document.timeline && document.timeline.currentTime != null ? document.timeline.currentTime : performance.now());
-      if (!raf) tick();
-    } else {            // phone: the CSS animations of the new ones start on the page's time origin now
-      for (const n of hit) for (const e of marks(n)) if (e.getAnimations) for (const a of e.getAnimations()) align(a);
-    }
+    if (dirty && !raf) tick();
   }) : null;
-  document.addEventListener("animationstart", (e) => {
-    if (!SYNC.has(e.animationName) || !e.target || !e.target.getAnimations) return;
-    for (const a of e.target.getAnimations()) if (a.animationName === e.animationName) align(a);
-  }, true);
-  const alignAll = () => { if (document.getAnimations) for (const a of document.getAnimations()) align(a); };
+
+  function phase(el, periodMs = 900) {
+    if (!el || !el.style || mq.matches || periodMs <= 0) return el;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    el.style.animationDelay = `-${(now % periodMs).toFixed(1)}ms`;
+    return el;
+  }
+  function notify() {
+    if (!mq.matches || document.hidden) return;
+    dirty = true;
+    if (!raf) tick();
+  }
+  if (typeof window !== "undefined") window.Fx = { phase, notify };
 
   function apply() {
     const low = mq.matches;
@@ -138,14 +136,12 @@ const SyncFps = (() => {
     watch = low ? setInterval(tick, WATCH_MS) : 0;
     if (mo) {
       mo.disconnect();
-      mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
+      if (low) mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
     }
-    if (!low) requestAnimationFrame(alignAll);
   }
 
   const hidden = () => {
     root.classList.toggle("fx-hidden", document.hidden);
-    if (!document.hidden && !mq.matches) requestAnimationFrame(alignAll);   // 12/02: back in front: all in step again
   };
   document.addEventListener("visibilitychange", hidden);
   if (mq.addEventListener) mq.addEventListener("change", apply);

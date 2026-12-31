@@ -93,8 +93,28 @@ def room_gib(vram):
     return None if not vram else round(float(vram) - ROOM_MINUS_GIB, 2)
 
 
+# 12/27 エンジン 3（0.3.0）: 小さい VRAM の型（wintune.is_low_vram）の組．上の room は Sync の幹の量から出しているので，ここでは使わない．
+# 会話の記憶は始めに全部取る（--kv-grow を外す）ので短く保つ．4 GB のカードは 32K だけ，6 GB は 64K まで．
+# 32K の int8 は k8v4 より約 75 MiB 多い．余りの無い 4 GB では「注意」にし，自動では選ばない
+LOW_FIT_4GB = {(32768, "k8v4"): "ok", (32768, "q4_0"): "ok", (32768, "int8"): "warn"}
+LOW_FIT_6GB = {(32768, "k8v4"): "ok", (32768, "q4_0"): "ok", (32768, "int8"): "ok",
+               (65536, "k8v4"): "ok", (65536, "q4_0"): "ok", (65536, "int8"): "warn"}
+LOW_KV_PREF = ("int8", "k8v4", "q4_0")
+
+
+def low_table(vram):
+    """小さい VRAM の型の PC なら，その組の表．ほかは None"""
+    import wintune
+    if not wintune.is_low_vram(vram):
+        return None
+    return LOW_FIT_4GB if float(vram) < wintune.NOSEAT_VRAM_GIB else LOW_FIT_6GB
+
+
 def fit(ctx, kv, vram):
     """ok｜warn｜block（VRAM が分からなければ ok）"""
+    low = low_table(vram)
+    if low is not None:
+        return low.get((int(ctx), kv), "block")
     room = room_gib(vram)
     if room is None:
         return "ok"
@@ -131,6 +151,11 @@ def _resolve_base(ctx_set, kv_set, vram):
     片方だけ auto: 決まった方に合わせて，もう片方を（コンテキストは ok のいちばん長い物→注意のいちばん短い物，量子化は KV_PREF の順で ok→注意）"""
     if not vram:
         return (FALLBACK[0] if ctx_set == "auto" else int(ctx_set), FALLBACK[1] if kv_set == "auto" else kv_set)
+    if low_table(vram) is not None:      # 12/27: 小さい VRAM の型．長さの自動は 32K，量子化の自動は int8 → k8v4 → k4 の順で ok の物
+        c = CTX_CHOICES[0] if ctx_set == "auto" else int(ctx_set)
+        if kv_set != "auto":
+            return c, kv_set
+        return c, next((k for st in ("ok", "warn") for k in LOW_KV_PREF if fit(c, k, vram) == st), "q4_0")
     rank = lambda st: [(c, k) for c in CTX_CHOICES for k in KV_CHOICES if fit(c, k, vram) == st]
     ok, warn = rank("ok"), rank("warn")
     if ctx_set == "auto" and kv_set == "auto":
@@ -166,6 +191,10 @@ def refuse_reason(ctx, kv, vram):
     """選ばせない組なら断る理由（CLI に出す）．選べるなら None"""
     if fit(ctx, kv, vram) != "block":
         return None
+    low = low_table(vram)
+    if low is not None:
+        return (f"{ctx // 1024}K・{KV_LABEL[kv]} はこの PC の VRAM（{vram:g} GiB）に入りません．"
+                + "か ".join(f"{c // 1024}K" for c in sorted({c for c, _ in low})) + " を選んでください")
     return (f"{ctx // 1024}K・{KV_LABEL[kv]} はこの PC の VRAM（{vram:g} GiB）に入りません"
             f"（K/V 約 {kv_gib(ctx, kv):.2f} GiB，回せる目安 約 {max(0.0, room_gib(vram)):.1f} GiB）．" + ("短いコンテキストを選んでください" if kv == "q4_0" else "短いコンテキストか k4 を選んでください"))
 
@@ -176,6 +205,8 @@ def auto_choice(vram_gib):
     ctx, kv = resolve("auto", "auto", v)
     rule = f"VRAM {v:g} GiB（K/V に回せる目安 約 {room_gib(v):.1f} GiB）→ {ctx // 1024}K・{KV_LABEL[kv]}" if v else \
         f"VRAM が分からない → {ctx // 1024}K・{KV_LABEL[kv]}"
+    if low_table(v) is not None:
+        rule = f"VRAM {v:g} GiB（小さい VRAM の設定）→ {ctx // 1024}K・{KV_LABEL[kv]}"
     return {"context": ctx, "kv_format": kv, "rule": rule}
 
 

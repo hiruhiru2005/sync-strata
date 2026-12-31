@@ -1,676 +1,3762 @@
 {
- "version": 1,
- "note": "会話の画面の Strata の欄に出すモデルの一覧（11/15 作成）．中継（server.mjs）と，ダウンロードの道具（model_dl.py），起動の試作（tools/night/launcher/sync_launch.py）が読む．ページには道のり（パス）は送らない．files は Hugging Face の置き場の中身（.gitattributes を除く）と大きさ．revision は置き場の版（決まった版を落とす）．fits_ram_gib は「専門家が全部 RAM に載る」PC の RAM（GB の表示の数）．default_r は起動の設定の tail skip（STRATA_ROUTE_TAIL_SKIP）．",
- "use_xet": false,
- "models": [
-  {
-   "id": "sync-xs",
-   "name": "Sync-XS",
-   "preset": "syncxs",
-   "match": "sync-xs",
-   "description": {
-    "ja": "超軽量。RAM 24GB 以下向け",
-    "en": "Ultra-light. For 24 GB of RAM or less",
-    "zh": "超轻量。适合 24GB 及以下内存"
-   },
-   "hf": {
-    "repo": "hiru2005/Sync-XS",
-    "revision": "7caf39170ffd473ec37ffc15e853ba9b79f55648",
-    "repo_type": "model"
-   },
-   "files": [
+  "version": 3,
+  "schema": "sync-strata-catalog/3",
+  "note": "会話の画面の Strata の欄に出すモデルの一覧（11/15 作成）．中継（server.mjs）と，ダウンロードの道具（model_dl.py），起動の試作（tools/night/launcher/sync_launch.py）が読む．ページには道のり（パス）は送らない．files は Hugging Face の置き場の中身（.gitattributes を除く）と大きさ．revision は置き場の版（決まった版を落とす）．fits_ram_gib は「専門家が全部 RAM に載る」PC の RAM（GB の表示の数）．default_r は起動の設定の tail skip（STRATA_ROUTE_TAIL_SKIP）．",
+  "use_xet": false,
+  "families": [
     {
-     "path": "MANIFEST.json",
-     "bytes": 1834
+      "id": "balt-v2",
+      "name": "Balt v2",
+      "base_model": "Mistral-5-Nano",
+      "shared_dir": "balt-v2-shared-out6",
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shared_trunk_version": "v2",
+      "vram_fixed_gib": 6.0,
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "tiers": [
+        "S",
+        "M",
+        "L",
+        "XL"
+      ]
     },
     {
-     "path": "compat-bf16.json",
-     "bytes": 40854
+      "id": "melc-v2",
+      "name": "Melc v2",
+      "base_model": "Qwen4-35B-A3B",
+      "shared_dir": "melc-v2-shared",
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shared_trunk_version": "v2",
+      "vram_fixed_gib": 4.0,
+      "license": "LICENSE-Apache-2.0.txt",
+      "attribution": "Qwen Team, Alibaba Cloud (Apache-2.0)",
+      "tiers": [
+        "S",
+        "M",
+        "L",
+        "XL"
+      ]
     },
     {
-     "path": "conversions.json",
-     "bytes": 151849
-    },
-    {
-     "path": "dense_nq.txt",
-     "bytes": 2013
-    },
-    {
-     "path": "experts_k.txt",
-     "bytes": 358331
-    },
-    {
-     "path": "hadamard.txt",
-     "bytes": 8938
-    },
-    {
-     "path": "index.txt",
-     "bytes": 93669
-    },
-    {
-     "path": "native_experts.txt",
-     "bytes": 3539
-    },
-    {
-     "path": "r1q2.txt",
-     "bytes": 3823
-    },
-    {
-     "path": "dense_nq.bin",
-     "bytes": 600883200
-    },
-    {
-     "path": "dense.bin",
-     "bytes": 1538035200
-    },
-    {
-     "path": "experts.v2.bin",
-     "bytes": 21976774656
+      "id": "sync-v2",
+      "name": "Sync v2",
+      "base_model": "Qwen3.8-Flash-Next",
+      "shared_dir": "sync-v2-shared",
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shared_trunk_version": "v2",
+      "vram_fixed_gib": 5.5,
+      "license": "LICENSE-Qwen-Community-1.0.txt",
+      "attribution": "Copyright (c) 2026 Qwen (Qwen Community License 1.0)",
+      "tiers": [
+        "S",
+        "M",
+        "L",
+        "XL"
+      ]
     }
-   ],
-   "local_dir": "sync-xs-sb",
-   "experts_gib": 20.47,
-   "fits_ram_gib": 24,
-   "default_r": 7,
-   "needs": [
-    "native-gguf",
-    "mtp-rt",
-    "tokenizer",
-    "mmproj"
-   ],
-   "note": "11/15 本人: Sync-XS も一覧に．RAM 32 GB 未満の PC に勧める（fits_ram_gib 24 と「入るいちばん大きい物，無ければいちばん小さい物」の決まりでそうなる）．11/16 8:0x: pack（packs\\sync-xs-sb．SBXS＝表引きなし bih3＋密な部分 A）を組み，本物のエンジンで起動と会話を確かめたので pending を外した．"
-  },
-  {
-   "id": "sync-s",
-   "name": "Sync-S",
-   "preset": "syncs",
-   "match": "sync-s",
-   "description": {
-    "ja": "軽量。RAM 32GB 向け",
-    "en": "Light. For 32 GB of RAM",
-    "zh": "轻量。适合 32GB 内存"
-   },
-   "hf": {
-    "repo": "hiru2005/Sync-S",
-    "revision": "f0674698fbb224ec581227228befb59335043aec",
-    "repo_type": "model"
-   },
-   "files": [
+  ],
+  "models": [
     {
-     "path": "MANIFEST.json",
-     "bytes": 1835
+      "id": "balt-v2-m",
+      "name": "Balt v2 M (FITQ v2.0.0)",
+      "family": "balt-v2",
+      "base_model": "Mistral-5-Nano",
+      "tier": "M",
+      "legacy": false,
+      "shape": "m5n",
+      "engine_shape": "m5n",
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shared_trunk_version": "v2",
+      "m5n_level": "dflash2",
+      "r_rule": "sync",
+      "preset": "baltv2m",
+      "match": "^balt-v2-m$",
+      "base_name": "Mistral-5-Nano",
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（2.25 bpw・共通トランク m5n-trunk-v2・FP32 s_row）",
+        "en": "0.3.0 FITQ v2.0.0 (2.25 bpw, shared m5n-trunk-v2, FP32 s_row)",
+        "zh": "0.3.0 FITQ v2.0.0（2.25 bpw・共享主干 m5n-trunk-v2・FP32 s_row）"
+      },
+      "hf": {
+        "repo": "sync-strata/Balt-v2-M",
+        "revision": "9d0b231120faa0e01b6bcabeecc3da747f56098e",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "experts.v3.bin",
+          "bytes": 25366953984,
+          "sha256": "605281de5f58d8feecd843bf74285274af861960f97a852bb80fe18c40c22cf7"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1056,
+          "sha256": "bcf19f72a0f40c35eae68d9a32abdb4a8fb62e3ae7e8ac8de49a864105743c5b"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 223325,
+          "sha256": "356d70f7c164e9219eead9920ff476bebeef530804ff66b63aac898ed02e2d13"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 6614,
+          "sha256": "0c485eae2698192cf44b67a228b85ffe67a0673b52bfca5e6cf8714619404dbe"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15173,
+          "sha256": "1a60005b3150e75fb6d4103247d509e349a1383e4b82fb814722fe0a19eb5b81"
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 373740,
+          "sha256": "53facb64a5f60eacebe9d462cd17b7014431b3cfb00b4bdc6d56baf714db336e"
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 92573,
+          "sha256": "ccb32cd8058d19cb7023d881a966c1bfe7177d1e05343fa36308ce28f21d6528"
+        },
+        {
+          "path": "w8mtp.txt",
+          "bytes": 3474,
+          "sha256": "bb271d84825b8d0965140968004c21da154d9006ef665a17de6a4028d8d93681"
+        },
+        {
+          "path": "w8pin.txt",
+          "bytes": 56457,
+          "sha256": "6a0aa5bc1bf20dc839a9967949a6b9fd2d6126ada75af00e3abcc99f9cb91f3a"
+        },
+        {
+          "path": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+          "bytes": 3010,
+          "sha256": "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
+        }
+      ],
+      "local_dir": "balt-v2-m",
+      "experts_gib": 23.62,
+      "fits_ram_gib": 32,
+      "fits_vram_gib": 10,
+      "default_r": 10,
+      "needs": [
+        "balt-v2-trunk",
+        "balt-v2-mtp",
+        "balt-v2-dmtp5",
+        "balt-v2-tokenizer",
+        "balt-v2-vision",
+        "balt-v2-vision-stub",
+        "balt-v2-draft-vocab"
+      ],
+      "self_contained": false,
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "effort_labels": {
+        "low": {
+          "ja": "低",
+          "en": "Low",
+          "zh": "低"
+        },
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "最大",
+          "en": "Max",
+          "zh": "最大"
+        }
+      },
+      "effort_map": {
+        "none": "low",
+        "medium": "high",
+        "high": "max"
+      },
+      "effort_fallback": "low",
+      "launch_args": [
+        "--spec",
+        "auto",
+        "--spec-k",
+        "5",
+        "--kv",
+        "fp8",
+        "--ctx",
+        "262144",
+        "--vram-reserve-mib",
+        "768",
+        "--pcie-frac",
+        "0.55",
+        "--pcie-mode",
+        "dma",
+        "--tail-scope",
+        "token",
+        "--adapt-async",
+        "1",
+        "--adapt-every",
+        "4",
+        "--adapt-swaps",
+        "16",
+        "--adapt-min-gain",
+        "1.5",
+        "--prefill-fast",
+        "experts,trunk,ring",
+        "--prefill-chunk",
+        "1024",
+        "--mtp-vram-cap-gib",
+        "0.59173583984375",
+        "--graphs",
+        "1",
+        "--kv-grow",
+        "--kv-resident",
+        "65536",
+        "--mtp-draft-vocab",
+        "draft_vocab_m5n_65024_ja3x.bin"
+      ],
+      "launch_env": {
+        "STRATA_PARTIAL_PIN": "1",
+        "STRATA_PARTIAL_PIN_GIB": "12",
+        "STRATA_QL_PCIE_MIXED": "1",
+        "STRATA_QL_SWAP_MIXED": "1",
+        "STRATA_QL_RAM_ROTATE": "1",
+        "STRATA_QL_PIN_BISECT": "1",
+        "STRATA_COLD_OVERLAP": "1",
+        "STRATA_QL_PRIO_CPU": "above",
+        "STRATA_QL_REFILL_PAR": "8",
+        "STRATA_M5N_POOL_FAST": "1",
+        "STRATA_M5N_PCIE_BACKFILL": "1",
+        "STRATA_M5N_PCIE_PACK_META": "1",
+        "STRATA_M5N_FIXED_FAST": "1",
+        "STRATA_M5N_ADAPT_BATCH_BACK": "1",
+        "STRATA_M5N_DMA_ADMIT": "1",
+        "STRATA_M5N_TILE_MID": "1",
+        "STRATA_M5N_POOL_EPOCH": "1",
+        "STRATA_M5N_DSA_HEADS": "1",
+        "STRATA_M5N_IDX_WARP": "1",
+        "STRATA_M5N_PF_CAUSAL": "1",
+        "STRATA_M5N_CHAIN_GRAPH": "1",
+        "STRATA_M5N_TQ_SINGLE": "1",
+        "STRATA_M5N_PCIE_GRAPH": "1",
+        "STRATA_M5N_PCIE_PUSH_PLAN": "1",
+        "STRATA_M5N_RADIX": "1",
+        "STRATA_M5N_GEMV_WARPS": "8",
+        "STRATA_M5N_POS_GRAPH": "1",
+        "STRATA_M5N_POOL_SHORT": "1",
+        "STRATA_M5N_POOL_SHARE": "1",
+        "STRATA_M5N_PICK10": "1",
+        "STRATA_M5N_MERGE_VEC": "1",
+        "STRATA_M5N_PIN_STRICT12": "1",
+        "STRATA_M5N_LOAN_HOST": "1",
+        "STRATA_M5N_VERIFY_POS_GRAPH": "1",
+        "STRATA_M5N_VERIFY_PCIE_GRAPH": "1",
+        "STRATA_M5N_VERIFY_PROJECT": "1",
+        "STRATA_M5N_SHAPE_WARPS": "1",
+        "STRATA_M5N_GDP_O_HALF": "1",
+        "STRATA_M5N_VERIFY_W2": "1",
+        "STRATA_M5N_POOL_SHARE_MULTI": "1",
+        "STRATA_M5N_BIH3_SMALL": "1",
+        "STRATA_M5N_CPU_LEAN": "1",
+        "STRATA_M5N_CPU_SMALL": "1",
+        "STRATA_M5N_HOT_LOOKUP": "1",
+        "STRATA_M5N_PICK_MULTI": "1",
+        "STRATA_M5N_SAMPLE_PAIR": "1",
+        "STRATA_QL_CPU_NTFOLD": "1",
+        "STRATA_M5N_MERGE_ONCE": "1",
+        "STRATA_M5N_COMMIT_BATCH": "1",
+        "STRATA_M5N_MTP_KV_ONLY": "1",
+        "STRATA_M5N_COMMIT_GRAPH": "1",
+        "STRATA_M5N_MTP_GRAPH": "1",
+        "STRATA_M5N_SPEC_TIMING": "0",
+        "STRATA_M5N_MTP_DMA": "1",
+        "STRATA_M5N_MTP_PROFILE": "w8mtp.txt",
+        "STRATA_M5N_PIN_PROFILE": "w8pin.txt",
+        "STRATA_M5N_VERIFY_KEPT": "1",
+        "STRATA_M5N_SPEC_EXACT": "1",
+        "STRATA_M5N_DECODE_TIMING": "0",
+        "STRATA_M5N_BIH3_PIPE": "1",
+        "STRATA_M5N_W2_READY": "1",
+        "STRATA_M5N_CPU_EARLY": "1",
+        "STRATA_M5N_VERIFY_HITS": "1",
+        "STRATA_M5N_SPLIT_VERIFY": "1",
+        "STRATA_M5N_DECODE_CAUSAL": "1",
+        "STRATA_M5N_SHARED_ACT": "0",
+        "STRATA_M5N_BIH3_PAIR": "0",
+        "STRATA_M5N_COPY_GRAPH_VERIFY": "0",
+        "STRATA_M5N_COPY_GRAPH": "0",
+        "E1_IN": "8",
+        "E1_OUT": "0",
+        "E1_REC14": "1",
+        "E1_FOLD14": "1",
+        "E1_MIX128": "0",
+        "E1_NOHIST": "1",
+        "E1_W15_DMA": "1",
+        "E1_W15_ROUTER": "1",
+        "E1_W15_ONE": "1",
+        "E1_W15_INPUT": "1",
+        "E1_W15_OUTPUT": "1",
+        "E1_W15_HEAD": "1",
+        "E1_W15_DSA": "1",
+        "E1_W15_GATHER": "1",
+        "E1_W15_MTP": "1",
+        "E1_TEACHER": "0",
+        "E1_W15_AUDIT": "0",
+        "E1_W16_EXPERT": "1",
+        "E1_W16_PLANES": "1",
+        "E1_W16_FUSE": "1",
+        "E1_W16_INT_HEAD": "1",
+        "E1_W16_SCORE_DECODE": "0",
+        "E1_W16_AUDIT": "0",
+        "E1_W17_EXPERT": "1",
+        "E1_W17_CPU": "1",
+        "E1_W17_PLAN": "1",
+        "E1_W17_GDP": "1",
+        "E1_W17_WIDE": "1",
+        "STRATA_KEEP_LEFTOVERS": "1",
+        "E1_W19_HEAD": "0",
+        "E1_W19_JOIN": "1",
+        "E1_W19_IDX_TILE": "1",
+        "E1_W19_IDX_PAIR": "0",
+        "E1_W19_RING_READY": "1",
+        "E1_W20_COEFF": "1",
+        "E1_W20_MERGE": "1",
+        "E1_W20_MTP_EARLY": "1",
+        "E1_W20_GROUP": "4",
+        "E1_W20_BACKUP_MIB": "1536",
+        "STRATA_M5N_PREFETCH": "2",
+        "STRATA_M5N_HOST_CORE": "2",
+        "STRATA_M5N_POOL_RESERVE": "1",
+        "E1_W23_SUPER": "0",
+        "E1_W23_VRAM_SUPER": "24",
+        "E1_W23_RING_SLICES": "8",
+        "E1_W23_DSA_TC": "1",
+        "E1_W23_IDX_TC": "1",
+        "E1_W23_PF_BF16": "1",
+        "E1_W23_PF_I8": "1",
+        "E1_W23_PF_KQ_I8": "1",
+        "E1_W23_PREFETCH": "1",
+        "E1_W23_GDP_WY": "tf32",
+        "E1_W22_SUPER": "8",
+        "E1_W21_JOIN_GROUPS": "1",
+        "E1_W22_BIGTILE": "1",
+        "E1_W22_JOIN_HITS": "1",
+        "E1_W23_DMTP": "1",
+        "E1_W23_DMTP_K": "5",
+        "E1_W23_DMTP_FULL512": "1",
+        "E1_W23_DMTP_WARM_S2": "64",
+        "E1_W23_DMTP_DP4A": "1",
+        "E1_W23_DMTP_DCUT": "1.00",
+        "E1_W23_DMTP_DCUT_Q": "0",
+        "E1_W23_DMTP_ADAPTER": "0",
+        "E1_W23_DMTP_CONF_CUT": "0",
+        "E1_W23_PROXY_BASE": "65024",
+        "E1_W23_PROXY_STRIDE": "1",
+        "E1_W23_ADAPT_FETCH": "1",
+        "E1_W23_ADAPT_MARGIN_MIB": "512",
+        "E1_W22_GRAPH": "1",
+        "E1_W22_RAISE": "host",
+        "E1_W22_TMAX": "8",
+        "STRATA_VRAM_FREE": "device",
+        "E1_W22_VRAM_RESERVE_MIB": "768",
+        "E1_W22_WAIT_MS": "15000",
+        "E1_W22_SHARED_STREAM": "1",
+        "E1_W22_L2PF": "1",
+        "E1_W22_COPY": "1",
+        "E1_W22_COST": "0.88,1.00,1.13,1.26,1.39,1.51,1.63,1.75",
+        "E1_W22_BALANCE": "1",
+        "E1_W23_BALANCE_AUTO": "1",
+        "E1_W22_PCIE_GBS": "22",
+        "E1_W22_PCIE_LAT_US": "60",
+        "E1_W22_KERN_US": "8",
+        "E1_W22_TRUNK_US": "200",
+        "E1_W23_ADAPT_NONEX": "1",
+        "STRATA_M5N_HITRATE_V1": "1",
+        "STRATA_M5N_TIER_A_LOAN": "1",
+        "E1_W22_BAL_MIN1": "dma",
+        "STRATA_M5N_PREFETCH_VM": "0",
+        "E1_B3_KV_RESERVE_MIB": "960",
+        "E1_B3_DMTP_COLD_OPT": "1",
+        "E1_B3_DMTP_PIN_LRU": "1",
+        "E1_B3_HITRATE_V2": "1",
+        "E1_B3_ADAPTIVE_K": "0",
+        "E1_B3_W22_COND": "0",
+        "E1_B3_GRAPH_COND": "0",
+        "E1_B3_GDP_WIDE": "1",
+        "E1_B3_HOST_MMAP": "1",
+        "E1_B3_MMAP_PREFETCH": "1",
+        "E1_B3_MMAP_WARM": "1",
+        "E1_B3_ELASTIC_KV12": "1",
+        "E1_B3_TOPK_WIDE": "1",
+        "E1_B3_IDX_DEC_OPT": "1",
+        "E1_B3_IDX_DEC_TC": "1",
+        "E1_W25_DSA_BATCH": "1",
+        "STRATA_M5N_DSA_PAIR": "1",
+        "E1_B3_PAIRED19_COPY": "1",
+        "E1_B3_DMTP_MQA64": "1",
+        "E1_B3_DMTP_SINKS": "64",
+        "E1_B4_IDLE_KEEPWARM": "1",
+        "E1_B4_SHORT_NO_LOAN": "32",
+        "E1_B4_DMTP_CTX_SLOTS": "1280",
+        "E1_W23_DMTP_WINDOW": "16384",
+        "E1_B4_IDX_HIER": "0",
+        "E1_B4_KV_SPILL_GATHER": "1",
+        "E1_B4_KV_TIER2": "0",
+        "E1_B4_KV_SHRINK": "1"
+      },
+      "wp12_ctx_262144_ready": true,
+      "dflash2_ready": true
     },
     {
-     "path": "compat-bf16.json",
-     "bytes": 36116
+      "id": "sync-xs",
+      "name": "Sync-XS",
+      "preset": "syncxs",
+      "match": "sync-xs",
+      "effort_labels": {
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "high": "xhigh"
+      },
+      "description": {
+        "ja": "超軽量。RAM 24GB 以下向け",
+        "en": "Ultra-light. For 24 GB of RAM or less",
+        "zh": "超轻量。适合 24GB 及以下内存"
+      },
+      "hf": {
+        "repo": "hiru2005/Sync-XS",
+        "revision": "7caf39170ffd473ec37ffc15e853ba9b79f55648",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1834
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 40854
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 151849
+        },
+        {
+          "path": "dense_nq.txt",
+          "bytes": 2013
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 358331
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 8938
+        },
+        {
+          "path": "index.txt",
+          "bytes": 93669
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 3539
+        },
+        {
+          "path": "r1q2.txt",
+          "bytes": 3823
+        },
+        {
+          "path": "dense_nq.bin",
+          "bytes": 600883200
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 1538035200
+        },
+        {
+          "path": "experts.v2.bin",
+          "bytes": 21976774656
+        }
+      ],
+      "local_dir": "sync-xs-sb",
+      "experts_gib": 20.47,
+      "fits_ram_gib": 24,
+      "default_r": 7,
+      "needs": [
+        "native-gguf",
+        "mtp-rt",
+        "tokenizer",
+        "mmproj"
+      ],
+      "note": "11/15 本人: Sync-XS も一覧に．RAM 32 GB 未満の PC に勧める（fits_ram_gib 24 と「入るいちばん大きい物，無ければいちばん小さい物」の決まりでそうなる）．11/16 8:0x: pack（packs\\sync-xs-sb．SBXS＝表引きなし bih3＋密な部分 A）を組み，本物のエンジンで起動と会話を確かめたので pending を外した．",
+      "family": "sync",
+      "base_model": "Qwen3.8-Flash-Next",
+      "tier": "XS",
+      "legacy": true,
+      "engine_shape": "flash_next"
     },
     {
-     "path": "conversions.json",
-     "bytes": 151849
+      "id": "sync-s",
+      "name": "Sync-S",
+      "preset": "syncs",
+      "match": "sync-s",
+      "effort_labels": {
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "high": "xhigh"
+      },
+      "description": {
+        "ja": "軽量。RAM 32GB 向け",
+        "en": "Light. For 32 GB of RAM",
+        "zh": "轻量。适合 32GB 内存"
+      },
+      "hf": {
+        "repo": "hiru2005/Sync-S",
+        "revision": "f0674698fbb224ec581227228befb59335043aec",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1835
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 36116
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 151849
+        },
+        {
+          "path": "dense_nq.txt",
+          "bytes": 2013
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 358331
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 8938
+        },
+        {
+          "path": "index.txt",
+          "bytes": 93669
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 3543
+        },
+        {
+          "path": "r1q2.txt",
+          "bytes": 3818
+        },
+        {
+          "path": "dense_nq.bin",
+          "bytes": 755548160
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 1538035200
+        },
+        {
+          "path": "experts.v2.bin",
+          "bytes": 25846112256
+        }
+      ],
+      "local_dir": "sync-s-sb",
+      "experts_gib": 24.07,
+      "fits_ram_gib": 32,
+      "default_r": 7,
+      "needs": [
+        "native-gguf",
+        "mtp-rt",
+        "tokenizer",
+        "mmproj"
+      ],
+      "fits_vram_gib": 12,
+      "vram_waived_ram_gib": 48,
+      "note": "11/15 本人: RAM 32 GB でも VRAM が 12 GB 未満の PC には Sync-XS を勧める → fits_vram_gib 12（RAM が 48 GB 以上なら VRAM は問わない＝vram_waived_ram_gib）",
+      "family": "sync",
+      "base_model": "Qwen3.8-Flash-Next",
+      "tier": "S",
+      "legacy": true,
+      "engine_shape": "flash_next"
     },
     {
-     "path": "dense_nq.txt",
-     "bytes": 2013
+      "id": "sync-m",
+      "name": "Sync-M",
+      "preset": "syncm",
+      "match": "sync-m",
+      "effort_labels": {
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "high": "xhigh"
+      },
+      "description": {
+        "ja": "高品質。RAM 48GB 以上向け",
+        "en": "High quality. For 48 GB of RAM or more",
+        "zh": "高质量。适合 48GB 及以上内存"
+      },
+      "hf": {
+        "repo": "sync-strata/Sync-M",
+        "revision": "435b4178227d9fb13b7e63f8645b7213819419a2",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1920
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 36116
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 151849
+        },
+        {
+          "path": "dense_nq.txt",
+          "bytes": 2013
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 358331
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 8938
+        },
+        {
+          "path": "index.txt",
+          "bytes": 93669
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 3547
+        },
+        {
+          "path": "r1q2.txt",
+          "bytes": 3823
+        },
+        {
+          "path": "dense_nq.bin",
+          "bytes": 755548160
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 1538035200
+        },
+        {
+          "path": "experts.v2.bin",
+          "bytes": 32294701056
+        }
+      ],
+      "local_dir": "sync-r1q2-sb",
+      "experts_gib": 30.08,
+      "fits_ram_gib": 48,
+      "default_r": 7,
+      "needs": [
+        "native-gguf",
+        "mtp-rt",
+        "tokenizer",
+        "mmproj"
+      ],
+      "family": "sync",
+      "base_model": "Qwen3.8-Flash-Next",
+      "tier": "M",
+      "legacy": true,
+      "engine_shape": "flash_next"
     },
     {
-     "path": "experts_k.txt",
-     "bytes": 358331
+      "id": "sync-l",
+      "name": "Sync-L",
+      "preset": "syncl",
+      "match": "sync-l",
+      "effort_labels": {
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "high": "xhigh"
+      },
+      "description": {
+        "ja": "最高品質。RAM 64GB 以上向け",
+        "en": "Highest quality. For 64 GB of RAM or more",
+        "zh": "最高质量。适合 64GB 及以上内存"
+      },
+      "hf": {
+        "repo": "sync-strata/Sync-L",
+        "revision": "ad600c825244612cebd9461992085d24f8f4dae9",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 3599
+        },
+        {
+          "path": "r1q2_pack.json",
+          "bytes": 257
+        },
+        {
+          "path": "dense_nq.txt",
+          "bytes": 2013
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 3552
+        },
+        {
+          "path": "r1q2.txt",
+          "bytes": 3829
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 8938
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 36116
+        },
+        {
+          "path": "index.txt",
+          "bytes": 93669
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 151849
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 358331
+        },
+        {
+          "path": "dense_nq.bin",
+          "bytes": 755548160
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 1538035200
+        },
+        {
+          "path": "experts.v2.bin",
+          "bytes": 45297862656
+        }
+      ],
+      "local_dir": "sync-l-sb",
+      "experts_gib": 42.19,
+      "fits_ram_gib": 64,
+      "default_r": 7,
+      "needs": [
+        "native-gguf",
+        "mtp-rt",
+        "tokenizer",
+        "mmproj"
+      ],
+      "note": "11/30 本人: Sync-L も一覧に（RAM 64 GB 以上向け．fits_ram_gib 64）．11/30 本物のエンジンで起動と会話を確かめた．12/01 本人: pending を外した（Hugging Face に上げる時に，上げた commit に tag v1 を付ける．落とすのは v1）．",
+      "pending": false,
+      "family": "sync",
+      "base_model": "Qwen3.8-Flash-Next",
+      "tier": "L",
+      "legacy": true,
+      "engine_shape": "flash_next"
     },
     {
-     "path": "hadamard.txt",
-     "bytes": 8938
+      "id": "melc-l",
+      "name": "Melc-L",
+      "preset": "melcl",
+      "match": "melc-l",
+      "shape": "q4_lite",
+      "base_name": "Qwen4-35B-A3B",
+      "effort_labels": {
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "medium": "high",
+        "high": "xhigh"
+      },
+      "description": {
+        "ja": "Qwen4 を元にした新しいモデル。RAM 32GB 向け",
+        "en": "A new model based on Qwen4. For 32 GB of RAM",
+        "zh": "基于 Qwen4 的新模型。适合 32GB 内存"
+      },
+      "hf": {
+        "repo": "sync-strata/Melc-L",
+        "revision": "65fb70169ffd86042db1c57ee135f94460e6c072",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1896
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 85
+        },
+        {
+          "path": "r1q2_pack.json",
+          "bytes": 215
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1427
+        },
+        {
+          "path": "r1q2.txt",
+          "bytes": 3182
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 7254
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 13856
+        },
+        {
+          "path": "index.txt",
+          "bytes": 77158
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 81944
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 146731
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 809652736
+        },
+        {
+          "path": "experts.v2.bin",
+          "bytes": 12080381952
+        }
+      ],
+      "local_dir": "melc-l-sb",
+      "experts_gib": 11.25,
+      "fits_ram_gib": 32,
+      "needs": [
+        "melc-native-gguf",
+        "melc-ple",
+        "melc-mtp-rt",
+        "melc-tokenizer",
+        "melc-mmproj"
+      ],
+      "pending": false,
+      "note": "12/04 本人の決め（0.2.0 に Melc を入れる）．Qwen4-35B-A3B を Sync-L と同じ 3.0 ビット（SL3）で丸めた 1 つ．形は q4_lite で，エンジンは engine-<種類>-q4_lite（起動器が shape で選ぶ）．pack ができるまで pending（ファイル・大きさ・revision はその時に書く）．上げるのは本人の確かめの後．experts_gib は計画の見込み（12.08 GB）．自動の選び（管理の決め 17:27 の A．案 (b)）：手元が Melc だけの時と名指しの時に起こす．おすすめ・軽いモデルの勧めには入れない．名乗りと画面の題は base_name ＋ name（Qwen4-35B-A3B Melc-L）．12/04 23:5x files を本番の pack の MANIFEST から埋めた（12 ファイル，experts.v2.bin a996a87c…，experts_gib 11.25 は実物と同じ）．revision（タグ v1）は上げた後に確かめる．pending は上げてから外す",
+      "family": "melc",
+      "base_model": "Qwen4-35B-A3B",
+      "tier": "L",
+      "legacy": true,
+      "engine_shape": "q4_lite",
+      "default_min_p": 0.1
     },
     {
-     "path": "index.txt",
-     "bytes": 93669
+      "id": "sync-v2-s",
+      "name": "Sync v2 S (FITQ v2.0.0)",
+      "family": "sync-v2",
+      "tier": "S",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "engine_shape": "flash_next",
+      "base_model": "Qwen3.8-Flash-Next",
+      "fits_vram_gib": 12,
+      "vram_waived_ram_gib": 48,
+      "default_r": 7,
+      "needs": [
+        "sync-v2-trunk",
+        "sync-v2-ple",
+        "sync-v2-mtp-rt",
+        "sync-v2-tokenizer",
+        "sync-v2-mmproj"
+      ],
+      "effort_labels": {
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "high": "xhigh"
+      },
+      "base_name": "Qwen3.8-Flash-Next",
+      "preset": "syncv2s",
+      "match": "^qwen3.8-flash-next-sync-v2-s$",
+      "experts_gib": 24.61,
+      "fits_ram_gib": 32,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（1.75 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (1.75 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（1.75 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Sync-v2-S",
+        "revision": "979d9d9deef1b8da939e665c69dfaa2257cec6ed",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1616,
+          "sha256": "5573e5d2d7fee9757106b57ee6ab91d04b3c657d7c79142e89a60594e67e73c8"
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 36116,
+          "sha256": "02efffb529190f127881e165703b4780a5311bd39f8d7c4f18dd152f5c6a47f1"
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 1538035200,
+          "sha256": "23f06527ca2ebd2dc44d25b61f48d7c259e891719e28b9f59a60a4098d65b5c5"
+        },
+        {
+          "path": "dense_nq.bin",
+          "bytes": 755548160,
+          "sha256": "26c68e7391f15fae9241f0b7afb5dcbe6d73eedc9906e30d4b57c766bf7cca4c"
+        },
+        {
+          "path": "dense_nq.txt",
+          "bytes": 2013,
+          "sha256": "486b6ad57421e2d3f5fd3adee5ae5591287208b31f0f813a6a3284ad4428d35c"
+        },
+        {
+          "path": "experts.v3.bin",
+          "bytes": 26424080384,
+          "sha256": "81eaca20efebf403c3387a8d2e9bc632363a36b199ed4b8b75516ecd0d0ed2ad"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 358335,
+          "sha256": "a64141cbe7ad8c0e762b46d44b681229e0323125aecf2f653fba46f503db67cf"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15746,
+          "sha256": "35e49f5060828036d689d08b8c430a8ee0798df6949df942a032fb3441f27e2b"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 32657,
+          "sha256": "ccbaca0a5a88a7248894ec32066527ee5f2015d4d30d415fa1f0e686f981ad96"
+        },
+        {
+          "path": "index.txt",
+          "bytes": 93669,
+          "sha256": "a2150ca2d15ba59f8d9b299d122e3ad0474517ed4a0c97ec63c828201f9704f6"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1590,
+          "sha256": "1d307cfe4e15e1e7ee045caa5b18fbc4fcde93dd22b6e5e6dfd17f5cddc83620"
+        }
+      ],
+      "local_dir": "sync-v2-s",
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ]
     },
     {
-     "path": "native_experts.txt",
-     "bytes": 3543
+      "id": "sync-v2-m",
+      "name": "Sync v2 M (FITQ v2.0.0)",
+      "family": "sync-v2",
+      "tier": "M",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "engine_shape": "flash_next",
+      "base_model": "Qwen3.8-Flash-Next",
+      "fits_vram_gib": 12,
+      "vram_waived_ram_gib": 48,
+      "default_r": 7,
+      "needs": [
+        "sync-v2-trunk",
+        "sync-v2-ple",
+        "sync-v2-mtp-rt",
+        "sync-v2-tokenizer",
+        "sync-v2-mmproj"
+      ],
+      "effort_labels": {
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "high": "xhigh"
+      },
+      "base_name": "Qwen3.8-Flash-Next",
+      "preset": "syncv2m",
+      "match": "^qwen3.8-flash-next-sync-v2-m$",
+      "experts_gib": 31.64,
+      "fits_ram_gib": 48,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（2.25 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (2.25 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（2.25 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Sync-v2-M",
+        "revision": "e3fb36853c6d56224f56b0e7a223283c0557ac7e",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1616,
+          "sha256": "a02d2eca4c0a381a4caed15ab2cd4ea2953fdf03dcaf3feeb90648966796ce8a"
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 36116,
+          "sha256": "02efffb529190f127881e165703b4780a5311bd39f8d7c4f18dd152f5c6a47f1"
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 1538035200,
+          "sha256": "23f06527ca2ebd2dc44d25b61f48d7c259e891719e28b9f59a60a4098d65b5c5"
+        },
+        {
+          "path": "dense_nq.bin",
+          "bytes": 755548160,
+          "sha256": "26c68e7391f15fae9241f0b7afb5dcbe6d73eedc9906e30d4b57c766bf7cca4c"
+        },
+        {
+          "path": "dense_nq.txt",
+          "bytes": 2013,
+          "sha256": "486b6ad57421e2d3f5fd3adee5ae5591287208b31f0f813a6a3284ad4428d35c"
+        },
+        {
+          "path": "experts.v3.bin",
+          "bytes": 33973827584,
+          "sha256": "1957674b716fcbde53b6a3f0f2f77e9fdacf8e108ab956404c247586b1719fc2"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 358335,
+          "sha256": "d037a313ab884f4902a9cb3429f93605e7500cd45d8cbf9075cb6fde137fcf1b"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15753,
+          "sha256": "d7ea9667a9dd98811f9698311b317f71c682d85042f9b31db9a997f3b78d22f2"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 32657,
+          "sha256": "ccbaca0a5a88a7248894ec32066527ee5f2015d4d30d415fa1f0e686f981ad96"
+        },
+        {
+          "path": "index.txt",
+          "bytes": 93669,
+          "sha256": "a2150ca2d15ba59f8d9b299d122e3ad0474517ed4a0c97ec63c828201f9704f6"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1593,
+          "sha256": "2f9441b2c8561032875e90fab68eb80209056f703b078693036bd76df2b918a9"
+        }
+      ],
+      "local_dir": "sync-v2-m",
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ]
     },
     {
-     "path": "r1q2.txt",
-     "bytes": 3818
+      "id": "sync-v2-l",
+      "name": "Sync v2 L (FITQ v2.0.0)",
+      "family": "sync-v2",
+      "tier": "L",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "engine_shape": "flash_next",
+      "base_model": "Qwen3.8-Flash-Next",
+      "fits_vram_gib": 12,
+      "vram_waived_ram_gib": 48,
+      "default_r": 7,
+      "needs": [
+        "sync-v2-trunk",
+        "sync-v2-ple",
+        "sync-v2-mtp-rt",
+        "sync-v2-tokenizer",
+        "sync-v2-mmproj"
+      ],
+      "effort_labels": {
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "high": "xhigh"
+      },
+      "base_name": "Qwen3.8-Flash-Next",
+      "preset": "syncv2l",
+      "match": "^qwen3.8-flash-next-sync-v2-l$",
+      "experts_gib": 42.19,
+      "fits_ram_gib": 64,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（3.00 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (3.00 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（3.00 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Sync-v2-L",
+        "revision": "e54c29de4e9b3c1c3e05de68321323313a5e31da",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1510,
+          "sha256": "1f18bf9c63ef69f32ea67515a971a7d091d01e358e28006bdc242508e19e17e2"
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 36116,
+          "sha256": "02efffb529190f127881e165703b4780a5311bd39f8d7c4f18dd152f5c6a47f1"
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 1538035200,
+          "sha256": "23f06527ca2ebd2dc44d25b61f48d7c259e891719e28b9f59a60a4098d65b5c5"
+        },
+        {
+          "path": "dense_nq.bin",
+          "bytes": 755548160,
+          "sha256": "26c68e7391f15fae9241f0b7afb5dcbe6d73eedc9906e30d4b57c766bf7cca4c"
+        },
+        {
+          "path": "dense_nq.txt",
+          "bytes": 2013,
+          "sha256": "486b6ad57421e2d3f5fd3adee5ae5591287208b31f0f813a6a3284ad4428d35c"
+        },
+        {
+          "path": "experts.v3.bin",
+          "bytes": 45298243584,
+          "sha256": "859d07bcfeb44cbbc740d88878f12975d0045d880baea73f0706e47a09c3200f"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 382912,
+          "sha256": "6c77df15dd4b9a225f05e1b9873873e17c0dd06e7220c9df2d3ef364c87cf23a"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 18011,
+          "sha256": "3cf856385eb7b27324586981ba92c7ac0e4574e345351cafd5aa0db0954c66f3"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 32756,
+          "sha256": "407511a0cff8ef8d188645096eb1985842b3f9a5a701ef3430319776bf54de96"
+        },
+        {
+          "path": "index.txt",
+          "bytes": 93669,
+          "sha256": "a2150ca2d15ba59f8d9b299d122e3ad0474517ed4a0c97ec63c828201f9704f6"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1646,
+          "sha256": "ed1849b9c1fe67e0e4e0fdedb596c5c52dba46b569fad532ff8e8b8db5991df2"
+        }
+      ],
+      "local_dir": "sync-v2-l",
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ]
     },
     {
-     "path": "dense_nq.bin",
-     "bytes": 755548160
+      "id": "sync-v2-xl",
+      "name": "Sync v2 XL (FITQ v2.0.0)",
+      "family": "sync-v2",
+      "tier": "XL",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "engine_shape": "flash_next",
+      "base_model": "Qwen3.8-Flash-Next",
+      "fits_vram_gib": 12,
+      "vram_waived_ram_gib": 48,
+      "default_r": 7,
+      "needs": [
+        "sync-v2-trunk",
+        "sync-v2-ple",
+        "sync-v2-mtp-rt",
+        "sync-v2-tokenizer",
+        "sync-v2-mmproj"
+      ],
+      "effort_labels": {
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "high": "xhigh"
+      },
+      "base_name": "Qwen3.8-Flash-Next",
+      "preset": "syncv2xl",
+      "match": "^qwen3.8-flash-next-sync-v2-xl$",
+      "experts_gib": 56.25,
+      "fits_ram_gib": 96,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（4.00 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (4.00 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（4.00 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Sync-v2-XL",
+        "revision": "f0eb6d940e78e92e3bf62fbd77bd73b64c0d2b98",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1471,
+          "sha256": "89136a2d4090f5066bbd32709e81c7b2671cd89a919e4554824617e0c60a07f8"
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 36116,
+          "sha256": "02efffb529190f127881e165703b4780a5311bd39f8d7c4f18dd152f5c6a47f1"
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 1538035200,
+          "sha256": "23f06527ca2ebd2dc44d25b61f48d7c259e891719e28b9f59a60a4098d65b5c5"
+        },
+        {
+          "path": "dense_nq.bin",
+          "bytes": 755548160,
+          "sha256": "26c68e7391f15fae9241f0b7afb5dcbe6d73eedc9906e30d4b57c766bf7cca4c"
+        },
+        {
+          "path": "dense_nq.txt",
+          "bytes": 2013,
+          "sha256": "486b6ad57421e2d3f5fd3adee5ae5591287208b31f0f813a6a3284ad4428d35c"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 382912,
+          "sha256": "18b0b1d2f0af28c5869b925afbd25727b580118436f16e6eac0447cf5888fd31"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 18089,
+          "sha256": "e66ec6ffdcda608c0137091a7121630ba3164f263bb95b52d5d2e39d77237053"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 32756,
+          "sha256": "407511a0cff8ef8d188645096eb1985842b3f9a5a701ef3430319776bf54de96"
+        },
+        {
+          "path": "index.txt",
+          "bytes": 93669,
+          "sha256": "a2150ca2d15ba59f8d9b299d122e3ad0474517ed4a0c97ec63c828201f9704f6"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1650,
+          "sha256": "6e39fecc4a308e854d2d7f312c3bc96ead11cec82319b86cb081a754087cdf41"
+        },
+        {
+          "path": "experts.v3.bin",
+          "bytes": 60397891584,
+          "parts": [
+            {
+              "path": "experts.v3.bin.part00",
+              "bytes": 30000000000,
+              "sha256": "7d245b9e3417f37d3e2112356efa8f74a65c968faa5d1822af804d0a6c6ed355"
+            },
+            {
+              "path": "experts.v3.bin.part01",
+              "bytes": 30397891584,
+              "sha256": "be7a39ec3770d1641e974f18c974c4ee1e90f1f0a31b4678815dccd96408a86d"
+            }
+          ],
+          "sha256": "39f6e24112af33ca307cacefd971e232ac7bd3bd3b2b908150aaf701648a052a",
+          "parts_manifest": "experts.v3.bin.parts.json",
+          "parts_manifest_sha256": "73f2fca5aa4b27486da24a21de7e3117823205a6af13fc57dd25678e23d4363b",
+          "parts_manifest_bytes": 661
+        }
+      ],
+      "local_dir": "sync-v2-xl",
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ]
     },
     {
-     "path": "dense.bin",
-     "bytes": 1538035200
+      "id": "melc-v2-s",
+      "name": "Melc v2 S (FITQ v2.0.0)",
+      "family": "melc-v2",
+      "tier": "S",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shape": "q4_lite",
+      "engine_shape": "q4_lite",
+      "base_name": "Qwen4-35B-A3B",
+      "base_model": "Qwen4-35B-A3B",
+      "needs": [
+        "melc-v2-trunk",
+        "melc-v2-ple",
+        "melc-v2-mtp-rt",
+        "melc-v2-tokenizer",
+        "melc-v2-mmproj"
+      ],
+      "effort_labels": {
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "medium": "high",
+        "high": "xhigh"
+      },
+      "preset": "melcv2s",
+      "match": "^melc-v2-s$",
+      "experts_gib": 6.56,
+      "fits_ram_gib": 16,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（1.75 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (1.75 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（1.75 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Melc-v2-S",
+        "revision": "78374c22c74d3b8f2c830030ba8d99dffa53c624",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1351,
+          "sha256": "4c8c0f13f0ca76854bfb099714d378908fc948cca26e6a609965931427a9dc31"
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 85,
+          "sha256": "6d137d881d2bcab7e599b631564a02deebabc7ac8f6f72a97d1d464f5b2ca48d"
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 809652736,
+          "sha256": "5d0f8b0c67c8d7cbc472869d2fe308897c23ecf53d87f5483c8cea897b497483"
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 81944,
+          "sha256": "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"
+        },
+        {
+          "path": "experts.v3.bin",
+          "bytes": 7046430720,
+          "sha256": "714af0e464e1c2399b5947e0eb55e8a9ff6436ab7414b5cdba3c94566f218a15"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 156976,
+          "sha256": "df3d7ab580fb44d16693a5ab5ef92342a66cd21e6b4cf7bf8bcdf97622cfb401"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15070,
+          "sha256": "3585adc6a4d44eb7575ae635e70c82f6b4b5cbe4c2d47f661ae99c5ad8acbeb4"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 22204,
+          "sha256": "43cd0be2cbe7cc023a787061e037bf6b60872cb002f4f5f008ecad43953f0c6a"
+        },
+        {
+          "path": "index.txt",
+          "bytes": 77158,
+          "sha256": "ed90412185e49a81800a387b4cd81a91d51b9a8e1f10952ae56b5852a851351f"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1343,
+          "sha256": "9f038422605f5744f9fdcd28768de222adb1a19cafc6ab0549ee8f62a06c29da"
+        }
+      ],
+      "local_dir": "melc-v2-s",
+      "vram_min_gib": 3.8,
+      "vram_base_gib": 2.95,
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ]
     },
     {
-     "path": "experts.v2.bin",
-     "bytes": 25846112256
+      "id": "melc-v2-m",
+      "name": "Melc v2 M (FITQ v2.0.0)",
+      "family": "melc-v2",
+      "tier": "M",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shape": "q4_lite",
+      "engine_shape": "q4_lite",
+      "base_name": "Qwen4-35B-A3B",
+      "base_model": "Qwen4-35B-A3B",
+      "needs": [
+        "melc-v2-trunk",
+        "melc-v2-ple",
+        "melc-v2-mtp-rt",
+        "melc-v2-tokenizer",
+        "melc-v2-mmproj"
+      ],
+      "effort_labels": {
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "medium": "high",
+        "high": "xhigh"
+      },
+      "preset": "melcv2m",
+      "match": "^melc-v2-m$",
+      "experts_gib": 8.44,
+      "fits_ram_gib": 24,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（2.25 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (2.25 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（2.25 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Melc-v2-M",
+        "revision": "3ad8cbf007e010ed8b1d50fb2f4b6d453be615d5",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1351,
+          "sha256": "1937526494baeebe5e6adbc22f2c249771b92c5312264cd437433a261d1a0ed5"
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 85,
+          "sha256": "6d137d881d2bcab7e599b631564a02deebabc7ac8f6f72a97d1d464f5b2ca48d"
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 809652736,
+          "sha256": "5d0f8b0c67c8d7cbc472869d2fe308897c23ecf53d87f5483c8cea897b497483"
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 81944,
+          "sha256": "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"
+        },
+        {
+          "path": "experts.v3.bin",
+          "bytes": 9059696640,
+          "sha256": "15ebd292653f76a6b9d233e9c939dd0b6559584ff32b6e256c626afc0ca62b66"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 156976,
+          "sha256": "bc8e5135a429f0a4a8a6ff4a2f1d38c9c8e0d2ee10db0c1e7020d2321ba312f5"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15108,
+          "sha256": "990ae672b04a919edb8c985e51afa3a8bd060192a07f97e9236f71d566e045ba"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 22204,
+          "sha256": "43cd0be2cbe7cc023a787061e037bf6b60872cb002f4f5f008ecad43953f0c6a"
+        },
+        {
+          "path": "index.txt",
+          "bytes": 77158,
+          "sha256": "ed90412185e49a81800a387b4cd81a91d51b9a8e1f10952ae56b5852a851351f"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1358,
+          "sha256": "609b6017550798dcf7d5a767a3ced096a5f32a6d9522e182398834b4406bc451"
+        }
+      ],
+      "local_dir": "melc-v2-m",
+      "vram_min_gib": 3.8,
+      "vram_base_gib": 2.95,
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ]
+    },
+    {
+      "id": "melc-v2-l",
+      "name": "Melc v2 L (FITQ v2.0.0)",
+      "family": "melc-v2",
+      "tier": "L",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shape": "q4_lite",
+      "engine_shape": "q4_lite",
+      "base_name": "Qwen4-35B-A3B",
+      "base_model": "Qwen4-35B-A3B",
+      "needs": [
+        "melc-v2-trunk",
+        "melc-v2-ple",
+        "melc-v2-mtp-rt",
+        "melc-v2-tokenizer",
+        "melc-v2-mmproj"
+      ],
+      "effort_labels": {
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "medium": "high",
+        "high": "xhigh"
+      },
+      "preset": "melcv2l",
+      "match": "^melc-v2-l$",
+      "experts_gib": 11.25,
+      "fits_ram_gib": 32,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（3.00 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (3.00 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（3.00 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Melc-v2-L",
+        "revision": "0b42fbea2afbd43b10ffef3bdc5ebd70ac087606",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1351,
+          "sha256": "6e3d651a2b96235f2b7d22c4671fcb376664e234ed8978cab8901dd2ce8aef4f"
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 85,
+          "sha256": "6d137d881d2bcab7e599b631564a02deebabc7ac8f6f72a97d1d464f5b2ca48d"
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 809652736,
+          "sha256": "5d0f8b0c67c8d7cbc472869d2fe308897c23ecf53d87f5483c8cea897b497483"
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 81944,
+          "sha256": "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"
+        },
+        {
+          "path": "experts.v3.bin",
+          "bytes": 12079595520,
+          "sha256": "97b9dff28affe729d69f7ce47db56cf488d1029bc3c4ce2e9fae7205bd1fb183"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 156976,
+          "sha256": "7fba4cf938c8e34c7673d7f8e0ca7ec5c139d535c0b175a71af358ecacb5f87e"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15083,
+          "sha256": "90afb75255b8ee1be1c20ec19103fb9de487aa2fb406a2f3ac3bb0ee90b32f22"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 22204,
+          "sha256": "43cd0be2cbe7cc023a787061e037bf6b60872cb002f4f5f008ecad43953f0c6a"
+        },
+        {
+          "path": "index.txt",
+          "bytes": 77158,
+          "sha256": "ed90412185e49a81800a387b4cd81a91d51b9a8e1f10952ae56b5852a851351f"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1367,
+          "sha256": "fa2f3dbd792b6204d9c7a256afe1498058f22e929010cb058fd62585c785fa87"
+        }
+      ],
+      "local_dir": "melc-v2-l",
+      "vram_min_gib": 3.8,
+      "vram_base_gib": 2.95,
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ]
+    },
+    {
+      "id": "melc-v2-xl",
+      "name": "Melc v2 XL (FITQ v2.0.0)",
+      "family": "melc-v2",
+      "tier": "XL",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shape": "q4_lite",
+      "engine_shape": "q4_lite",
+      "base_name": "Qwen4-35B-A3B",
+      "base_model": "Qwen4-35B-A3B",
+      "needs": [
+        "melc-v2-trunk",
+        "melc-v2-ple",
+        "melc-v2-mtp-rt",
+        "melc-v2-tokenizer",
+        "melc-v2-mmproj"
+      ],
+      "effort_labels": {
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "超高",
+          "en": "Extra high",
+          "zh": "超高"
+        }
+      },
+      "effort_map": {
+        "medium": "high",
+        "high": "xhigh"
+      },
+      "preset": "melcv2xl",
+      "match": "^melc-v2-xl$",
+      "experts_gib": 15.0,
+      "fits_ram_gib": 32,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（4.00 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (4.00 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（4.00 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Melc-v2-XL",
+        "revision": "0ef78e201753282ab33a7ddfca5445c7e0e372bf",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "MANIFEST.json",
+          "bytes": 1352,
+          "sha256": "5a89735491cd9fc129d0dffdaa85d7bc5d74d89c3f566fa1c3f8e397f9132ed1"
+        },
+        {
+          "path": "compat-bf16.json",
+          "bytes": 85,
+          "sha256": "6d137d881d2bcab7e599b631564a02deebabc7ac8f6f72a97d1d464f5b2ca48d"
+        },
+        {
+          "path": "dense.bin",
+          "bytes": 809652736,
+          "sha256": "5d0f8b0c67c8d7cbc472869d2fe308897c23ecf53d87f5483c8cea897b497483"
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 81944,
+          "sha256": "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"
+        },
+        {
+          "path": "experts.v3.bin",
+          "bytes": 16106127360,
+          "sha256": "b26e7744e3a0f84139849a6beb44e068a3fa618f95b34f217726bd5ba8febd4f"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 156976,
+          "sha256": "9cc87dc5e18378a6d34c53d199ed6c21b79424399ff56aa8b72bbc63997932e1"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15137,
+          "sha256": "cc69893b8a1d15930c604191875252b509d14b354202c278aed8b5eab6c93fe7"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 22204,
+          "sha256": "43cd0be2cbe7cc023a787061e037bf6b60872cb002f4f5f008ecad43953f0c6a"
+        },
+        {
+          "path": "index.txt",
+          "bytes": 77158,
+          "sha256": "ed90412185e49a81800a387b4cd81a91d51b9a8e1f10952ae56b5852a851351f"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1376,
+          "sha256": "a4f7ee72679785a54a1f86af275160e90f9f1d69308e4a0ece62b4e8f4f617a6"
+        }
+      ],
+      "local_dir": "melc-v2-xl",
+      "vram_min_gib": 3.8,
+      "vram_base_gib": 2.95,
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ]
+    },
+    {
+      "id": "balt-v2-s",
+      "name": "Balt v2 S (FITQ v2.0.0)",
+      "family": "balt-v2",
+      "tier": "S",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shape": "m5n",
+      "engine_shape": "m5n",
+      "m5n_level": "dflash2",
+      "r_rule": "sync",
+      "base_name": "Mistral-5-Nano",
+      "base_model": "Mistral-5-Nano",
+      "fits_vram_gib": 10,
+      "default_r": 10,
+      "needs": [
+        "balt-v2-trunk",
+        "balt-v2-mtp",
+        "balt-v2-dmtp5",
+        "balt-v2-tokenizer",
+        "balt-v2-vision",
+        "balt-v2-vision-stub",
+        "balt-v2-draft-vocab"
+      ],
+      "self_contained": false,
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "effort_labels": {
+        "low": {
+          "ja": "低",
+          "en": "Low",
+          "zh": "低"
+        },
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "最大",
+          "en": "Max",
+          "zh": "最大"
+        }
+      },
+      "effort_map": {
+        "none": "low",
+        "medium": "high",
+        "high": "max"
+      },
+      "effort_fallback": "low",
+      "launch_args": [
+        "--spec",
+        "auto",
+        "--spec-k",
+        "5",
+        "--kv",
+        "fp8",
+        "--ctx",
+        "262144",
+        "--vram-reserve-mib",
+        "768",
+        "--pcie-frac",
+        "0.55",
+        "--pcie-mode",
+        "dma",
+        "--tail-scope",
+        "token",
+        "--adapt-async",
+        "1",
+        "--adapt-every",
+        "4",
+        "--adapt-swaps",
+        "16",
+        "--adapt-min-gain",
+        "1.5",
+        "--prefill-fast",
+        "experts,trunk,ring",
+        "--prefill-chunk",
+        "1024",
+        "--mtp-vram-cap-gib",
+        "0.59173583984375",
+        "--graphs",
+        "1",
+        "--kv-grow",
+        "--kv-resident",
+        "65536",
+        "--mtp-draft-vocab",
+        "draft_vocab_m5n_65024_ja3x.bin"
+      ],
+      "launch_env": {
+        "STRATA_PARTIAL_PIN": "1",
+        "STRATA_PARTIAL_PIN_GIB": "12",
+        "STRATA_QL_PCIE_MIXED": "1",
+        "STRATA_QL_SWAP_MIXED": "1",
+        "STRATA_QL_RAM_ROTATE": "1",
+        "STRATA_QL_PIN_BISECT": "1",
+        "STRATA_COLD_OVERLAP": "1",
+        "STRATA_QL_PRIO_CPU": "above",
+        "STRATA_QL_REFILL_PAR": "8",
+        "STRATA_M5N_POOL_FAST": "1",
+        "STRATA_M5N_PCIE_BACKFILL": "1",
+        "STRATA_M5N_PCIE_PACK_META": "1",
+        "STRATA_M5N_FIXED_FAST": "1",
+        "STRATA_M5N_ADAPT_BATCH_BACK": "1",
+        "STRATA_M5N_DMA_ADMIT": "1",
+        "STRATA_M5N_TILE_MID": "1",
+        "STRATA_M5N_POOL_EPOCH": "1",
+        "STRATA_M5N_DSA_HEADS": "1",
+        "STRATA_M5N_IDX_WARP": "1",
+        "STRATA_M5N_PF_CAUSAL": "1",
+        "STRATA_M5N_CHAIN_GRAPH": "1",
+        "STRATA_M5N_TQ_SINGLE": "1",
+        "STRATA_M5N_PCIE_GRAPH": "1",
+        "STRATA_M5N_PCIE_PUSH_PLAN": "1",
+        "STRATA_M5N_RADIX": "1",
+        "STRATA_M5N_GEMV_WARPS": "8",
+        "STRATA_M5N_POS_GRAPH": "1",
+        "STRATA_M5N_POOL_SHORT": "1",
+        "STRATA_M5N_POOL_SHARE": "1",
+        "STRATA_M5N_PICK10": "1",
+        "STRATA_M5N_MERGE_VEC": "1",
+        "STRATA_M5N_PIN_STRICT12": "1",
+        "STRATA_M5N_LOAN_HOST": "1",
+        "STRATA_M5N_VERIFY_POS_GRAPH": "1",
+        "STRATA_M5N_VERIFY_PCIE_GRAPH": "1",
+        "STRATA_M5N_VERIFY_PROJECT": "1",
+        "STRATA_M5N_SHAPE_WARPS": "1",
+        "STRATA_M5N_GDP_O_HALF": "1",
+        "STRATA_M5N_VERIFY_W2": "1",
+        "STRATA_M5N_POOL_SHARE_MULTI": "1",
+        "STRATA_M5N_BIH3_SMALL": "1",
+        "STRATA_M5N_CPU_LEAN": "1",
+        "STRATA_M5N_CPU_SMALL": "1",
+        "STRATA_M5N_HOT_LOOKUP": "1",
+        "STRATA_M5N_PICK_MULTI": "1",
+        "STRATA_M5N_SAMPLE_PAIR": "1",
+        "STRATA_QL_CPU_NTFOLD": "1",
+        "STRATA_M5N_MERGE_ONCE": "1",
+        "STRATA_M5N_COMMIT_BATCH": "1",
+        "STRATA_M5N_MTP_KV_ONLY": "1",
+        "STRATA_M5N_COMMIT_GRAPH": "1",
+        "STRATA_M5N_MTP_GRAPH": "1",
+        "STRATA_M5N_SPEC_TIMING": "0",
+        "STRATA_M5N_MTP_DMA": "1",
+        "STRATA_M5N_MTP_PROFILE": "w8mtp.txt",
+        "STRATA_M5N_PIN_PROFILE": "w8pin.txt",
+        "STRATA_M5N_VERIFY_KEPT": "1",
+        "STRATA_M5N_SPEC_EXACT": "1",
+        "STRATA_M5N_DECODE_TIMING": "0",
+        "STRATA_M5N_BIH3_PIPE": "1",
+        "STRATA_M5N_W2_READY": "1",
+        "STRATA_M5N_CPU_EARLY": "1",
+        "STRATA_M5N_VERIFY_HITS": "1",
+        "STRATA_M5N_SPLIT_VERIFY": "1",
+        "STRATA_M5N_DECODE_CAUSAL": "1",
+        "STRATA_M5N_SHARED_ACT": "0",
+        "STRATA_M5N_BIH3_PAIR": "0",
+        "STRATA_M5N_COPY_GRAPH_VERIFY": "0",
+        "STRATA_M5N_COPY_GRAPH": "0",
+        "E1_IN": "8",
+        "E1_OUT": "0",
+        "E1_REC14": "1",
+        "E1_FOLD14": "1",
+        "E1_MIX128": "0",
+        "E1_NOHIST": "1",
+        "E1_W15_DMA": "1",
+        "E1_W15_ROUTER": "1",
+        "E1_W15_ONE": "1",
+        "E1_W15_INPUT": "1",
+        "E1_W15_OUTPUT": "1",
+        "E1_W15_HEAD": "1",
+        "E1_W15_DSA": "1",
+        "E1_W15_GATHER": "1",
+        "E1_W15_MTP": "1",
+        "E1_TEACHER": "0",
+        "E1_W15_AUDIT": "0",
+        "E1_W16_EXPERT": "1",
+        "E1_W16_PLANES": "1",
+        "E1_W16_FUSE": "1",
+        "E1_W16_INT_HEAD": "1",
+        "E1_W16_SCORE_DECODE": "0",
+        "E1_W16_AUDIT": "0",
+        "E1_W17_EXPERT": "1",
+        "E1_W17_CPU": "1",
+        "E1_W17_PLAN": "1",
+        "E1_W17_GDP": "1",
+        "E1_W17_WIDE": "1",
+        "STRATA_KEEP_LEFTOVERS": "1",
+        "E1_W19_HEAD": "0",
+        "E1_W19_JOIN": "1",
+        "E1_W19_IDX_TILE": "1",
+        "E1_W19_IDX_PAIR": "0",
+        "E1_W19_RING_READY": "1",
+        "E1_W20_COEFF": "1",
+        "E1_W20_MERGE": "1",
+        "E1_W20_MTP_EARLY": "1",
+        "E1_W20_GROUP": "4",
+        "E1_W20_BACKUP_MIB": "1536",
+        "STRATA_M5N_PREFETCH": "2",
+        "STRATA_M5N_HOST_CORE": "2",
+        "STRATA_M5N_POOL_RESERVE": "1",
+        "E1_W23_SUPER": "0",
+        "E1_W23_VRAM_SUPER": "24",
+        "E1_W23_RING_SLICES": "8",
+        "E1_W23_DSA_TC": "1",
+        "E1_W23_IDX_TC": "1",
+        "E1_W23_PF_BF16": "1",
+        "E1_W23_PF_I8": "1",
+        "E1_W23_PF_KQ_I8": "1",
+        "E1_W23_PREFETCH": "1",
+        "E1_W23_GDP_WY": "tf32",
+        "E1_W22_SUPER": "8",
+        "E1_W21_JOIN_GROUPS": "1",
+        "E1_W22_BIGTILE": "1",
+        "E1_W22_JOIN_HITS": "1",
+        "E1_W23_DMTP": "1",
+        "E1_W23_DMTP_K": "5",
+        "E1_W23_DMTP_FULL512": "1",
+        "E1_W23_DMTP_WARM_S2": "64",
+        "E1_W23_DMTP_DP4A": "1",
+        "E1_W23_DMTP_DCUT": "1.00",
+        "E1_W23_DMTP_DCUT_Q": "0",
+        "E1_W23_DMTP_ADAPTER": "0",
+        "E1_W23_DMTP_CONF_CUT": "0",
+        "E1_W23_PROXY_BASE": "65024",
+        "E1_W23_PROXY_STRIDE": "1",
+        "E1_W23_ADAPT_FETCH": "1",
+        "E1_W23_ADAPT_MARGIN_MIB": "512",
+        "E1_W22_GRAPH": "1",
+        "E1_W22_RAISE": "host",
+        "E1_W22_TMAX": "8",
+        "STRATA_VRAM_FREE": "device",
+        "E1_W22_VRAM_RESERVE_MIB": "768",
+        "E1_W22_WAIT_MS": "15000",
+        "E1_W22_SHARED_STREAM": "1",
+        "E1_W22_L2PF": "1",
+        "E1_W22_COPY": "1",
+        "E1_W22_COST": "0.88,1.00,1.13,1.26,1.39,1.51,1.63,1.75",
+        "E1_W22_BALANCE": "1",
+        "E1_W23_BALANCE_AUTO": "1",
+        "E1_W22_PCIE_GBS": "22",
+        "E1_W22_PCIE_LAT_US": "60",
+        "E1_W22_KERN_US": "8",
+        "E1_W22_TRUNK_US": "200",
+        "E1_W23_ADAPT_NONEX": "1",
+        "STRATA_M5N_HITRATE_V1": "1",
+        "STRATA_M5N_TIER_A_LOAN": "1",
+        "E1_W22_BAL_MIN1": "dma",
+        "STRATA_M5N_PREFETCH_VM": "0",
+        "E1_B3_KV_RESERVE_MIB": "960",
+        "E1_B3_DMTP_COLD_OPT": "1",
+        "E1_B3_DMTP_PIN_LRU": "1",
+        "E1_B3_HITRATE_V2": "1",
+        "E1_B3_ADAPTIVE_K": "0",
+        "E1_B3_W22_COND": "0",
+        "E1_B3_GRAPH_COND": "0",
+        "E1_B3_GDP_WIDE": "1",
+        "E1_B3_HOST_MMAP": "1",
+        "E1_B3_MMAP_PREFETCH": "1",
+        "E1_B3_MMAP_WARM": "1",
+        "E1_B3_ELASTIC_KV12": "1",
+        "E1_B3_TOPK_WIDE": "1",
+        "E1_B3_IDX_DEC_OPT": "1",
+        "E1_B3_IDX_DEC_TC": "1",
+        "E1_W25_DSA_BATCH": "1",
+        "STRATA_M5N_DSA_PAIR": "1",
+        "E1_B3_PAIRED19_COPY": "1",
+        "E1_B3_DMTP_MQA64": "1",
+        "E1_B3_DMTP_SINKS": "64",
+        "E1_B4_IDLE_KEEPWARM": "1",
+        "E1_B4_SHORT_NO_LOAN": "32",
+        "E1_B4_DMTP_CTX_SLOTS": "1280",
+        "E1_W23_DMTP_WINDOW": "16384",
+        "E1_B4_IDX_HIER": "0",
+        "E1_B4_KV_SPILL_GATHER": "1",
+        "E1_B4_KV_TIER2": "0",
+        "E1_B4_KV_SHRINK": "1"
+      },
+      "wp12_ctx_262144_ready": true,
+      "dflash2_ready": true,
+      "preset": "baltv2s",
+      "match": "^balt-v2-s$",
+      "experts_gib": 18.38,
+      "fits_ram_gib": 24,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（1.75 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (1.75 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（1.75 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Balt-v2-S",
+        "revision": "c77e37608fc8c5a5adf1b30a7d3b88d34c518fdf",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "experts.v3.bin",
+          "bytes": 19730006016,
+          "sha256": "35886a975dd6a467dcf4768eef2d684f819a55abbb122a039ae941886582808e"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1052,
+          "sha256": "7b9513bc213f8c1dc0e7228021c0b44203dc03c69e2df47019f2f0ee972b01cb"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 223325,
+          "sha256": "442247c3ed3554021573257988c97d35df273f5c18f38654824b630fa474d5ec"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 6614,
+          "sha256": "0c485eae2698192cf44b67a228b85ffe67a0673b52bfca5e6cf8714619404dbe"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15121,
+          "sha256": "db21230fc05d0edfa07964a196d5b66e9eae9e7feea86d6e92af124ec8ea24e8"
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 373740,
+          "sha256": "53facb64a5f60eacebe9d462cd17b7014431b3cfb00b4bdc6d56baf714db336e"
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 92573,
+          "sha256": "ccb32cd8058d19cb7023d881a966c1bfe7177d1e05343fa36308ce28f21d6528"
+        },
+        {
+          "path": "w8mtp.txt",
+          "bytes": 3474,
+          "sha256": "bb271d84825b8d0965140968004c21da154d9006ef665a17de6a4028d8d93681"
+        },
+        {
+          "path": "w8pin.txt",
+          "bytes": 56457,
+          "sha256": "6a0aa5bc1bf20dc839a9967949a6b9fd2d6126ada75af00e3abcc99f9cb91f3a"
+        },
+        {
+          "path": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+          "bytes": 3010,
+          "sha256": "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
+        }
+      ],
+      "local_dir": "balt-v2-s",
+      "shared_trunk_version": "v2"
+    },
+    {
+      "id": "balt-v2-l",
+      "name": "Balt v2 L (FITQ v2.0.0)",
+      "family": "balt-v2",
+      "tier": "L",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shape": "m5n",
+      "engine_shape": "m5n",
+      "m5n_level": "dflash2",
+      "r_rule": "sync",
+      "base_name": "Mistral-5-Nano",
+      "base_model": "Mistral-5-Nano",
+      "fits_vram_gib": 10,
+      "default_r": 10,
+      "needs": [
+        "balt-v2-trunk",
+        "balt-v2-mtp",
+        "balt-v2-dmtp5",
+        "balt-v2-tokenizer",
+        "balt-v2-vision",
+        "balt-v2-vision-stub",
+        "balt-v2-draft-vocab"
+      ],
+      "self_contained": false,
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "effort_labels": {
+        "low": {
+          "ja": "低",
+          "en": "Low",
+          "zh": "低"
+        },
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "最大",
+          "en": "Max",
+          "zh": "最大"
+        }
+      },
+      "effort_map": {
+        "none": "low",
+        "medium": "high",
+        "high": "max"
+      },
+      "effort_fallback": "low",
+      "launch_args": [
+        "--spec",
+        "auto",
+        "--spec-k",
+        "5",
+        "--kv",
+        "fp8",
+        "--ctx",
+        "262144",
+        "--vram-reserve-mib",
+        "768",
+        "--pcie-frac",
+        "0.55",
+        "--pcie-mode",
+        "dma",
+        "--tail-scope",
+        "token",
+        "--adapt-async",
+        "1",
+        "--adapt-every",
+        "4",
+        "--adapt-swaps",
+        "16",
+        "--adapt-min-gain",
+        "1.5",
+        "--prefill-fast",
+        "experts,trunk,ring",
+        "--prefill-chunk",
+        "1024",
+        "--mtp-vram-cap-gib",
+        "0.59173583984375",
+        "--graphs",
+        "1",
+        "--kv-grow",
+        "--kv-resident",
+        "65536",
+        "--mtp-draft-vocab",
+        "draft_vocab_m5n_65024_ja3x.bin"
+      ],
+      "launch_env": {
+        "STRATA_PARTIAL_PIN": "1",
+        "STRATA_PARTIAL_PIN_GIB": "12",
+        "STRATA_QL_PCIE_MIXED": "1",
+        "STRATA_QL_SWAP_MIXED": "1",
+        "STRATA_QL_RAM_ROTATE": "1",
+        "STRATA_QL_PIN_BISECT": "1",
+        "STRATA_COLD_OVERLAP": "1",
+        "STRATA_QL_PRIO_CPU": "above",
+        "STRATA_QL_REFILL_PAR": "8",
+        "STRATA_M5N_POOL_FAST": "1",
+        "STRATA_M5N_PCIE_BACKFILL": "1",
+        "STRATA_M5N_PCIE_PACK_META": "1",
+        "STRATA_M5N_FIXED_FAST": "1",
+        "STRATA_M5N_ADAPT_BATCH_BACK": "1",
+        "STRATA_M5N_DMA_ADMIT": "1",
+        "STRATA_M5N_TILE_MID": "1",
+        "STRATA_M5N_POOL_EPOCH": "1",
+        "STRATA_M5N_DSA_HEADS": "1",
+        "STRATA_M5N_IDX_WARP": "1",
+        "STRATA_M5N_PF_CAUSAL": "1",
+        "STRATA_M5N_CHAIN_GRAPH": "1",
+        "STRATA_M5N_TQ_SINGLE": "1",
+        "STRATA_M5N_PCIE_GRAPH": "1",
+        "STRATA_M5N_PCIE_PUSH_PLAN": "1",
+        "STRATA_M5N_RADIX": "1",
+        "STRATA_M5N_GEMV_WARPS": "8",
+        "STRATA_M5N_POS_GRAPH": "1",
+        "STRATA_M5N_POOL_SHORT": "1",
+        "STRATA_M5N_POOL_SHARE": "1",
+        "STRATA_M5N_PICK10": "1",
+        "STRATA_M5N_MERGE_VEC": "1",
+        "STRATA_M5N_PIN_STRICT12": "1",
+        "STRATA_M5N_LOAN_HOST": "1",
+        "STRATA_M5N_VERIFY_POS_GRAPH": "1",
+        "STRATA_M5N_VERIFY_PCIE_GRAPH": "1",
+        "STRATA_M5N_VERIFY_PROJECT": "1",
+        "STRATA_M5N_SHAPE_WARPS": "1",
+        "STRATA_M5N_GDP_O_HALF": "1",
+        "STRATA_M5N_VERIFY_W2": "1",
+        "STRATA_M5N_POOL_SHARE_MULTI": "1",
+        "STRATA_M5N_BIH3_SMALL": "1",
+        "STRATA_M5N_CPU_LEAN": "1",
+        "STRATA_M5N_CPU_SMALL": "1",
+        "STRATA_M5N_HOT_LOOKUP": "1",
+        "STRATA_M5N_PICK_MULTI": "1",
+        "STRATA_M5N_SAMPLE_PAIR": "1",
+        "STRATA_QL_CPU_NTFOLD": "1",
+        "STRATA_M5N_MERGE_ONCE": "1",
+        "STRATA_M5N_COMMIT_BATCH": "1",
+        "STRATA_M5N_MTP_KV_ONLY": "1",
+        "STRATA_M5N_COMMIT_GRAPH": "1",
+        "STRATA_M5N_MTP_GRAPH": "1",
+        "STRATA_M5N_SPEC_TIMING": "0",
+        "STRATA_M5N_MTP_DMA": "1",
+        "STRATA_M5N_MTP_PROFILE": "w8mtp.txt",
+        "STRATA_M5N_PIN_PROFILE": "w8pin.txt",
+        "STRATA_M5N_VERIFY_KEPT": "1",
+        "STRATA_M5N_SPEC_EXACT": "1",
+        "STRATA_M5N_DECODE_TIMING": "0",
+        "STRATA_M5N_BIH3_PIPE": "1",
+        "STRATA_M5N_W2_READY": "1",
+        "STRATA_M5N_CPU_EARLY": "1",
+        "STRATA_M5N_VERIFY_HITS": "1",
+        "STRATA_M5N_SPLIT_VERIFY": "1",
+        "STRATA_M5N_DECODE_CAUSAL": "1",
+        "STRATA_M5N_SHARED_ACT": "0",
+        "STRATA_M5N_BIH3_PAIR": "0",
+        "STRATA_M5N_COPY_GRAPH_VERIFY": "0",
+        "STRATA_M5N_COPY_GRAPH": "0",
+        "E1_IN": "8",
+        "E1_OUT": "0",
+        "E1_REC14": "1",
+        "E1_FOLD14": "1",
+        "E1_MIX128": "0",
+        "E1_NOHIST": "1",
+        "E1_W15_DMA": "1",
+        "E1_W15_ROUTER": "1",
+        "E1_W15_ONE": "1",
+        "E1_W15_INPUT": "1",
+        "E1_W15_OUTPUT": "1",
+        "E1_W15_HEAD": "1",
+        "E1_W15_DSA": "1",
+        "E1_W15_GATHER": "1",
+        "E1_W15_MTP": "1",
+        "E1_TEACHER": "0",
+        "E1_W15_AUDIT": "0",
+        "E1_W16_EXPERT": "1",
+        "E1_W16_PLANES": "1",
+        "E1_W16_FUSE": "1",
+        "E1_W16_INT_HEAD": "1",
+        "E1_W16_SCORE_DECODE": "0",
+        "E1_W16_AUDIT": "0",
+        "E1_W17_EXPERT": "1",
+        "E1_W17_CPU": "1",
+        "E1_W17_PLAN": "1",
+        "E1_W17_GDP": "1",
+        "E1_W17_WIDE": "1",
+        "STRATA_KEEP_LEFTOVERS": "1",
+        "E1_W19_HEAD": "0",
+        "E1_W19_JOIN": "1",
+        "E1_W19_IDX_TILE": "1",
+        "E1_W19_IDX_PAIR": "0",
+        "E1_W19_RING_READY": "1",
+        "E1_W20_COEFF": "1",
+        "E1_W20_MERGE": "1",
+        "E1_W20_MTP_EARLY": "1",
+        "E1_W20_GROUP": "4",
+        "E1_W20_BACKUP_MIB": "1536",
+        "STRATA_M5N_PREFETCH": "2",
+        "STRATA_M5N_HOST_CORE": "2",
+        "STRATA_M5N_POOL_RESERVE": "1",
+        "E1_W23_SUPER": "0",
+        "E1_W23_VRAM_SUPER": "24",
+        "E1_W23_RING_SLICES": "8",
+        "E1_W23_DSA_TC": "1",
+        "E1_W23_IDX_TC": "1",
+        "E1_W23_PF_BF16": "1",
+        "E1_W23_PF_I8": "1",
+        "E1_W23_PF_KQ_I8": "1",
+        "E1_W23_PREFETCH": "1",
+        "E1_W23_GDP_WY": "tf32",
+        "E1_W22_SUPER": "8",
+        "E1_W21_JOIN_GROUPS": "1",
+        "E1_W22_BIGTILE": "1",
+        "E1_W22_JOIN_HITS": "1",
+        "E1_W23_DMTP": "1",
+        "E1_W23_DMTP_K": "5",
+        "E1_W23_DMTP_FULL512": "1",
+        "E1_W23_DMTP_WARM_S2": "64",
+        "E1_W23_DMTP_DP4A": "1",
+        "E1_W23_DMTP_DCUT": "1.00",
+        "E1_W23_DMTP_DCUT_Q": "0",
+        "E1_W23_DMTP_ADAPTER": "0",
+        "E1_W23_DMTP_CONF_CUT": "0",
+        "E1_W23_PROXY_BASE": "65024",
+        "E1_W23_PROXY_STRIDE": "1",
+        "E1_W23_ADAPT_FETCH": "1",
+        "E1_W23_ADAPT_MARGIN_MIB": "512",
+        "E1_W22_GRAPH": "1",
+        "E1_W22_RAISE": "host",
+        "E1_W22_TMAX": "8",
+        "STRATA_VRAM_FREE": "device",
+        "E1_W22_VRAM_RESERVE_MIB": "768",
+        "E1_W22_WAIT_MS": "15000",
+        "E1_W22_SHARED_STREAM": "1",
+        "E1_W22_L2PF": "1",
+        "E1_W22_COPY": "1",
+        "E1_W22_COST": "0.88,1.00,1.13,1.26,1.39,1.51,1.63,1.75",
+        "E1_W22_BALANCE": "1",
+        "E1_W23_BALANCE_AUTO": "1",
+        "E1_W22_PCIE_GBS": "22",
+        "E1_W22_PCIE_LAT_US": "60",
+        "E1_W22_KERN_US": "8",
+        "E1_W22_TRUNK_US": "200",
+        "E1_W23_ADAPT_NONEX": "1",
+        "STRATA_M5N_HITRATE_V1": "1",
+        "STRATA_M5N_TIER_A_LOAN": "1",
+        "E1_W22_BAL_MIN1": "dma",
+        "STRATA_M5N_PREFETCH_VM": "0",
+        "E1_B3_KV_RESERVE_MIB": "960",
+        "E1_B3_DMTP_COLD_OPT": "1",
+        "E1_B3_DMTP_PIN_LRU": "1",
+        "E1_B3_HITRATE_V2": "1",
+        "E1_B3_ADAPTIVE_K": "0",
+        "E1_B3_W22_COND": "0",
+        "E1_B3_GRAPH_COND": "0",
+        "E1_B3_GDP_WIDE": "1",
+        "E1_B3_HOST_MMAP": "1",
+        "E1_B3_MMAP_PREFETCH": "1",
+        "E1_B3_MMAP_WARM": "1",
+        "E1_B3_ELASTIC_KV12": "1",
+        "E1_B3_TOPK_WIDE": "1",
+        "E1_B3_IDX_DEC_OPT": "1",
+        "E1_B3_IDX_DEC_TC": "1",
+        "E1_W25_DSA_BATCH": "1",
+        "STRATA_M5N_DSA_PAIR": "1",
+        "E1_B3_PAIRED19_COPY": "1",
+        "E1_B3_DMTP_MQA64": "1",
+        "E1_B3_DMTP_SINKS": "64",
+        "E1_B4_IDLE_KEEPWARM": "1",
+        "E1_B4_SHORT_NO_LOAN": "32",
+        "E1_B4_DMTP_CTX_SLOTS": "1280",
+        "E1_W23_DMTP_WINDOW": "16384",
+        "E1_B4_IDX_HIER": "0",
+        "E1_B4_KV_SPILL_GATHER": "1",
+        "E1_B4_KV_TIER2": "0",
+        "E1_B4_KV_SHRINK": "1"
+      },
+      "wp12_ctx_262144_ready": true,
+      "dflash2_ready": true,
+      "preset": "baltv2l",
+      "match": "^balt-v2-l$",
+      "experts_gib": 31.5,
+      "fits_ram_gib": 48,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（3.00 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (3.00 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（3.00 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Balt-v2-L",
+        "revision": "97565a0684b35092b3981d6b17d665dd4129c66c",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "experts.v3.bin",
+          "bytes": 33822867456,
+          "sha256": "aee52d16fbaf198296467c8155f25835c51b6ba6663855eb124134870fb485bf"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1060,
+          "sha256": "39cb3c67eba35c75440fdd36e3042c96dd421f01b08b267e4fe9615138a93e2b"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 223325,
+          "sha256": "44658d1ae2bf79377b28e08f1f46ba2d8360b2ebb34d5aa122dcfc82a7ccb968"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 6614,
+          "sha256": "0c485eae2698192cf44b67a228b85ffe67a0673b52bfca5e6cf8714619404dbe"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15233,
+          "sha256": "0063547561f46a08364578ed51ea5f36ffbe5905f97dda9a59a81e14731879b5"
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 373740,
+          "sha256": "53facb64a5f60eacebe9d462cd17b7014431b3cfb00b4bdc6d56baf714db336e"
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 92573,
+          "sha256": "ccb32cd8058d19cb7023d881a966c1bfe7177d1e05343fa36308ce28f21d6528"
+        },
+        {
+          "path": "w8mtp.txt",
+          "bytes": 3474,
+          "sha256": "bb271d84825b8d0965140968004c21da154d9006ef665a17de6a4028d8d93681"
+        },
+        {
+          "path": "w8pin.txt",
+          "bytes": 56457,
+          "sha256": "6a0aa5bc1bf20dc839a9967949a6b9fd2d6126ada75af00e3abcc99f9cb91f3a"
+        },
+        {
+          "path": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+          "bytes": 3010,
+          "sha256": "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
+        }
+      ],
+      "local_dir": "balt-v2-l",
+      "shared_trunk_version": "v2"
+    },
+    {
+      "id": "balt-v2-xl",
+      "name": "Balt v2 XL (FITQ v2.0.0)",
+      "family": "balt-v2",
+      "tier": "XL",
+      "legacy": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shape": "m5n",
+      "engine_shape": "m5n",
+      "m5n_level": "dflash2",
+      "r_rule": "sync",
+      "base_name": "Mistral-5-Nano",
+      "base_model": "Mistral-5-Nano",
+      "fits_vram_gib": 10,
+      "default_r": 10,
+      "needs": [
+        "balt-v2-trunk",
+        "balt-v2-mtp",
+        "balt-v2-dmtp5",
+        "balt-v2-tokenizer",
+        "balt-v2-vision",
+        "balt-v2-vision-stub",
+        "balt-v2-draft-vocab"
+      ],
+      "self_contained": false,
+      "engine_kinds": [
+        "cuda13",
+        "cuda12",
+        "hip-rx9070",
+        "hip-rdna3",
+        "hip-rdna2",
+        "vulkan"
+      ],
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "effort_labels": {
+        "low": {
+          "ja": "低",
+          "en": "Low",
+          "zh": "低"
+        },
+        "medium": {
+          "ja": "高",
+          "en": "High",
+          "zh": "高"
+        },
+        "high": {
+          "ja": "最大",
+          "en": "Max",
+          "zh": "最大"
+        }
+      },
+      "effort_map": {
+        "none": "low",
+        "medium": "high",
+        "high": "max"
+      },
+      "effort_fallback": "low",
+      "launch_args": [
+        "--spec",
+        "auto",
+        "--spec-k",
+        "5",
+        "--kv",
+        "fp8",
+        "--ctx",
+        "262144",
+        "--vram-reserve-mib",
+        "768",
+        "--pcie-frac",
+        "0.55",
+        "--pcie-mode",
+        "dma",
+        "--tail-scope",
+        "token",
+        "--adapt-async",
+        "1",
+        "--adapt-every",
+        "4",
+        "--adapt-swaps",
+        "16",
+        "--adapt-min-gain",
+        "1.5",
+        "--prefill-fast",
+        "experts,trunk,ring",
+        "--prefill-chunk",
+        "1024",
+        "--mtp-vram-cap-gib",
+        "0.59173583984375",
+        "--graphs",
+        "1",
+        "--kv-grow",
+        "--kv-resident",
+        "65536",
+        "--mtp-draft-vocab",
+        "draft_vocab_m5n_65024_ja3x.bin"
+      ],
+      "launch_env": {
+        "STRATA_PARTIAL_PIN": "1",
+        "STRATA_PARTIAL_PIN_GIB": "12",
+        "STRATA_QL_PCIE_MIXED": "1",
+        "STRATA_QL_SWAP_MIXED": "1",
+        "STRATA_QL_RAM_ROTATE": "1",
+        "STRATA_QL_PIN_BISECT": "1",
+        "STRATA_COLD_OVERLAP": "1",
+        "STRATA_QL_PRIO_CPU": "above",
+        "STRATA_QL_REFILL_PAR": "8",
+        "STRATA_M5N_POOL_FAST": "1",
+        "STRATA_M5N_PCIE_BACKFILL": "1",
+        "STRATA_M5N_PCIE_PACK_META": "1",
+        "STRATA_M5N_FIXED_FAST": "1",
+        "STRATA_M5N_ADAPT_BATCH_BACK": "1",
+        "STRATA_M5N_DMA_ADMIT": "1",
+        "STRATA_M5N_TILE_MID": "1",
+        "STRATA_M5N_POOL_EPOCH": "1",
+        "STRATA_M5N_DSA_HEADS": "1",
+        "STRATA_M5N_IDX_WARP": "1",
+        "STRATA_M5N_PF_CAUSAL": "1",
+        "STRATA_M5N_CHAIN_GRAPH": "1",
+        "STRATA_M5N_TQ_SINGLE": "1",
+        "STRATA_M5N_PCIE_GRAPH": "1",
+        "STRATA_M5N_PCIE_PUSH_PLAN": "1",
+        "STRATA_M5N_RADIX": "1",
+        "STRATA_M5N_GEMV_WARPS": "8",
+        "STRATA_M5N_POS_GRAPH": "1",
+        "STRATA_M5N_POOL_SHORT": "1",
+        "STRATA_M5N_POOL_SHARE": "1",
+        "STRATA_M5N_PICK10": "1",
+        "STRATA_M5N_MERGE_VEC": "1",
+        "STRATA_M5N_PIN_STRICT12": "1",
+        "STRATA_M5N_LOAN_HOST": "1",
+        "STRATA_M5N_VERIFY_POS_GRAPH": "1",
+        "STRATA_M5N_VERIFY_PCIE_GRAPH": "1",
+        "STRATA_M5N_VERIFY_PROJECT": "1",
+        "STRATA_M5N_SHAPE_WARPS": "1",
+        "STRATA_M5N_GDP_O_HALF": "1",
+        "STRATA_M5N_VERIFY_W2": "1",
+        "STRATA_M5N_POOL_SHARE_MULTI": "1",
+        "STRATA_M5N_BIH3_SMALL": "1",
+        "STRATA_M5N_CPU_LEAN": "1",
+        "STRATA_M5N_CPU_SMALL": "1",
+        "STRATA_M5N_HOT_LOOKUP": "1",
+        "STRATA_M5N_PICK_MULTI": "1",
+        "STRATA_M5N_SAMPLE_PAIR": "1",
+        "STRATA_QL_CPU_NTFOLD": "1",
+        "STRATA_M5N_MERGE_ONCE": "1",
+        "STRATA_M5N_COMMIT_BATCH": "1",
+        "STRATA_M5N_MTP_KV_ONLY": "1",
+        "STRATA_M5N_COMMIT_GRAPH": "1",
+        "STRATA_M5N_MTP_GRAPH": "1",
+        "STRATA_M5N_SPEC_TIMING": "0",
+        "STRATA_M5N_MTP_DMA": "1",
+        "STRATA_M5N_MTP_PROFILE": "w8mtp.txt",
+        "STRATA_M5N_PIN_PROFILE": "w8pin.txt",
+        "STRATA_M5N_VERIFY_KEPT": "1",
+        "STRATA_M5N_SPEC_EXACT": "1",
+        "STRATA_M5N_DECODE_TIMING": "0",
+        "STRATA_M5N_BIH3_PIPE": "1",
+        "STRATA_M5N_W2_READY": "1",
+        "STRATA_M5N_CPU_EARLY": "1",
+        "STRATA_M5N_VERIFY_HITS": "1",
+        "STRATA_M5N_SPLIT_VERIFY": "1",
+        "STRATA_M5N_DECODE_CAUSAL": "1",
+        "STRATA_M5N_SHARED_ACT": "0",
+        "STRATA_M5N_BIH3_PAIR": "0",
+        "STRATA_M5N_COPY_GRAPH_VERIFY": "0",
+        "STRATA_M5N_COPY_GRAPH": "0",
+        "E1_IN": "8",
+        "E1_OUT": "0",
+        "E1_REC14": "1",
+        "E1_FOLD14": "1",
+        "E1_MIX128": "0",
+        "E1_NOHIST": "1",
+        "E1_W15_DMA": "1",
+        "E1_W15_ROUTER": "1",
+        "E1_W15_ONE": "1",
+        "E1_W15_INPUT": "1",
+        "E1_W15_OUTPUT": "1",
+        "E1_W15_HEAD": "1",
+        "E1_W15_DSA": "1",
+        "E1_W15_GATHER": "1",
+        "E1_W15_MTP": "1",
+        "E1_TEACHER": "0",
+        "E1_W15_AUDIT": "0",
+        "E1_W16_EXPERT": "1",
+        "E1_W16_PLANES": "1",
+        "E1_W16_FUSE": "1",
+        "E1_W16_INT_HEAD": "1",
+        "E1_W16_SCORE_DECODE": "0",
+        "E1_W16_AUDIT": "0",
+        "E1_W17_EXPERT": "1",
+        "E1_W17_CPU": "1",
+        "E1_W17_PLAN": "1",
+        "E1_W17_GDP": "1",
+        "E1_W17_WIDE": "1",
+        "STRATA_KEEP_LEFTOVERS": "1",
+        "E1_W19_HEAD": "0",
+        "E1_W19_JOIN": "1",
+        "E1_W19_IDX_TILE": "1",
+        "E1_W19_IDX_PAIR": "0",
+        "E1_W19_RING_READY": "1",
+        "E1_W20_COEFF": "1",
+        "E1_W20_MERGE": "1",
+        "E1_W20_MTP_EARLY": "1",
+        "E1_W20_GROUP": "4",
+        "E1_W20_BACKUP_MIB": "1536",
+        "STRATA_M5N_PREFETCH": "2",
+        "STRATA_M5N_HOST_CORE": "2",
+        "STRATA_M5N_POOL_RESERVE": "1",
+        "E1_W23_SUPER": "0",
+        "E1_W23_VRAM_SUPER": "24",
+        "E1_W23_RING_SLICES": "8",
+        "E1_W23_DSA_TC": "1",
+        "E1_W23_IDX_TC": "1",
+        "E1_W23_PF_BF16": "1",
+        "E1_W23_PF_I8": "1",
+        "E1_W23_PF_KQ_I8": "1",
+        "E1_W23_PREFETCH": "1",
+        "E1_W23_GDP_WY": "tf32",
+        "E1_W22_SUPER": "8",
+        "E1_W21_JOIN_GROUPS": "1",
+        "E1_W22_BIGTILE": "1",
+        "E1_W22_JOIN_HITS": "1",
+        "E1_W23_DMTP": "1",
+        "E1_W23_DMTP_K": "5",
+        "E1_W23_DMTP_FULL512": "1",
+        "E1_W23_DMTP_WARM_S2": "64",
+        "E1_W23_DMTP_DP4A": "1",
+        "E1_W23_DMTP_DCUT": "1.00",
+        "E1_W23_DMTP_DCUT_Q": "0",
+        "E1_W23_DMTP_ADAPTER": "0",
+        "E1_W23_DMTP_CONF_CUT": "0",
+        "E1_W23_PROXY_BASE": "65024",
+        "E1_W23_PROXY_STRIDE": "1",
+        "E1_W23_ADAPT_FETCH": "1",
+        "E1_W23_ADAPT_MARGIN_MIB": "512",
+        "E1_W22_GRAPH": "1",
+        "E1_W22_RAISE": "host",
+        "E1_W22_TMAX": "8",
+        "STRATA_VRAM_FREE": "device",
+        "E1_W22_VRAM_RESERVE_MIB": "768",
+        "E1_W22_WAIT_MS": "15000",
+        "E1_W22_SHARED_STREAM": "1",
+        "E1_W22_L2PF": "1",
+        "E1_W22_COPY": "1",
+        "E1_W22_COST": "0.88,1.00,1.13,1.26,1.39,1.51,1.63,1.75",
+        "E1_W22_BALANCE": "1",
+        "E1_W23_BALANCE_AUTO": "1",
+        "E1_W22_PCIE_GBS": "22",
+        "E1_W22_PCIE_LAT_US": "60",
+        "E1_W22_KERN_US": "8",
+        "E1_W22_TRUNK_US": "200",
+        "E1_W23_ADAPT_NONEX": "1",
+        "STRATA_M5N_HITRATE_V1": "1",
+        "STRATA_M5N_TIER_A_LOAN": "1",
+        "E1_W22_BAL_MIN1": "dma",
+        "STRATA_M5N_PREFETCH_VM": "0",
+        "E1_B3_KV_RESERVE_MIB": "960",
+        "E1_B3_DMTP_COLD_OPT": "1",
+        "E1_B3_DMTP_PIN_LRU": "1",
+        "E1_B3_HITRATE_V2": "1",
+        "E1_B3_ADAPTIVE_K": "0",
+        "E1_B3_W22_COND": "0",
+        "E1_B3_GRAPH_COND": "0",
+        "E1_B3_GDP_WIDE": "1",
+        "E1_B3_HOST_MMAP": "1",
+        "E1_B3_MMAP_PREFETCH": "1",
+        "E1_B3_MMAP_WARM": "1",
+        "E1_B3_ELASTIC_KV12": "1",
+        "E1_B3_TOPK_WIDE": "1",
+        "E1_B3_IDX_DEC_OPT": "1",
+        "E1_B3_IDX_DEC_TC": "1",
+        "E1_W25_DSA_BATCH": "1",
+        "STRATA_M5N_DSA_PAIR": "1",
+        "E1_B3_PAIRED19_COPY": "1",
+        "E1_B3_DMTP_MQA64": "1",
+        "E1_B3_DMTP_SINKS": "64",
+        "E1_B4_IDLE_KEEPWARM": "1",
+        "E1_B4_SHORT_NO_LOAN": "32",
+        "E1_B4_DMTP_CTX_SLOTS": "1280",
+        "E1_W23_DMTP_WINDOW": "16384",
+        "E1_B4_IDX_HIER": "0",
+        "E1_B4_KV_SPILL_GATHER": "1",
+        "E1_B4_KV_TIER2": "0",
+        "E1_B4_KV_SHRINK": "1"
+      },
+      "wp12_ctx_262144_ready": true,
+      "dflash2_ready": true,
+      "preset": "baltv2xl",
+      "match": "^balt-v2-xl$",
+      "experts_gib": 42.0,
+      "fits_ram_gib": 64,
+      "description": {
+        "ja": "0.3.0 FITQ v2.0.0（4.00 bpw）",
+        "en": "0.3.0 FITQ v2.0.0 (4.00 bpw)",
+        "zh": "0.3.0 FITQ v2.0.0（4.00 bpw）"
+      },
+      "hf": {
+        "repo": "sync-strata/Balt-v2-XL",
+        "revision": "d3fba168b4e3ed4ee8eed9bf3789089b991b48a8",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "experts.v3.bin",
+          "bytes": 45096960000,
+          "sha256": "7ee29a027c926c1bcde7c75b1f5bc502e1eceb9d07f2d05b1413639b1d598dde"
+        },
+        {
+          "path": "native_experts.txt",
+          "bytes": 1062,
+          "sha256": "726017e526bcdd10241835d5a98d2cf5683b6fa2490e63fffb621cca1650bb24"
+        },
+        {
+          "path": "experts_k.txt",
+          "bytes": 223325,
+          "sha256": "18bf842d7f963307e3e03daa3a2df1c6bcdabeb52d589b155df1340455bc5cfd"
+        },
+        {
+          "path": "hadamard.txt",
+          "bytes": 6614,
+          "sha256": "0c485eae2698192cf44b67a228b85ffe67a0673b52bfca5e6cf8714619404dbe"
+        },
+        {
+          "path": "fitq_pack_meta.json",
+          "bytes": 15294,
+          "sha256": "08c8e8d106482253321c0fd02f19789dad2d439aba293c027e4e20964d1746e0"
+        },
+        {
+          "path": "conversions.json",
+          "bytes": 373740,
+          "sha256": "53facb64a5f60eacebe9d462cd17b7014431b3cfb00b4bdc6d56baf714db336e"
+        },
+        {
+          "path": "expert-profile.bin",
+          "bytes": 92573,
+          "sha256": "ccb32cd8058d19cb7023d881a966c1bfe7177d1e05343fa36308ce28f21d6528"
+        },
+        {
+          "path": "w8mtp.txt",
+          "bytes": 3474,
+          "sha256": "bb271d84825b8d0965140968004c21da154d9006ef665a17de6a4028d8d93681"
+        },
+        {
+          "path": "w8pin.txt",
+          "bytes": 56457,
+          "sha256": "6a0aa5bc1bf20dc839a9967949a6b9fd2d6126ada75af00e3abcc99f9cb91f3a"
+        },
+        {
+          "path": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+          "bytes": 3010,
+          "sha256": "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
+        }
+      ],
+      "local_dir": "balt-v2-xl",
+      "shared_trunk_version": "v2"
     }
-   ],
-   "local_dir": "sync-s-sb",
-   "experts_gib": 24.07,
-   "fits_ram_gib": 32,
-   "default_r": 7,
-   "needs": [
-    "native-gguf",
-    "mtp-rt",
-    "tokenizer",
-    "mmproj"
-   ],
-   "fits_vram_gib": 12,
-   "vram_waived_ram_gib": 48,
-   "note": "11/15 本人: RAM 32 GB でも VRAM が 12 GB 未満の PC には Sync-XS を勧める → fits_vram_gib 12（RAM が 48 GB 以上なら VRAM は問わない＝vram_waived_ram_gib）"
-  },
-  {
-   "id": "sync-m",
-   "name": "Sync-M",
-   "preset": "syncm",
-   "match": "sync-m",
-   "description": {
-    "ja": "高品質。RAM 48GB 以上向け",
-    "en": "High quality. For 48 GB of RAM or more",
-    "zh": "高质量。适合 48GB 及以上内存"
-   },
-   "hf": {
-    "repo": "sync-strata/Sync-M",
-    "revision": "435b4178227d9fb13b7e63f8645b7213819419a2",
-    "repo_type": "model"
-   },
-   "files": [
+  ],
+  "shared": [
     {
-     "path": "MANIFEST.json",
-     "bytes": 1920
+      "id": "native-gguf",
+      "name": "GGUF（語彙・射影・PLE の表などの共通の重み）",
+      "role": [
+        "--native",
+        "--ple-gguf",
+        "vision.model"
+      ],
+      "hf": {
+        "repo": "hiru2005/Sync-shared",
+        "revision": "5aabe39c669208e8ae0c6ecad8e9d34f808c8d02",
+        "repo_type": "model"
+      },
+      "local_dir": ".",
+      "files": [
+        {
+          "path": "native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf",
+          "bytes": 32692038016,
+          "sha256": "82a78508d291130fdf4654b90acb5780e8f7f44b28b0ac3495aed59163a00e69"
+        }
+      ]
     },
     {
-     "path": "compat-bf16.json",
-     "bytes": 36116
+      "id": "mtp-rt",
+      "name": "下書きの層（MTP）",
+      "role": [
+        "--mtp"
+      ],
+      "hf": {
+        "repo": "hiru2005/Sync-shared",
+        "revision": "5aabe39c669208e8ae0c6ecad8e9d34f808c8d02",
+        "repo_type": "model"
+      },
+      "local_dir": ".",
+      "files": [
+        {
+          "path": "mtp-rt/dense.bin",
+          "bytes": 116099072,
+          "sha256": "c724dc0b0822ada5d2977bf5bde821605feabaa64ea2e0045b67ca656329070a"
+        },
+        {
+          "path": "mtp-rt/dense.txt",
+          "bytes": 1880,
+          "sha256": "8773c81ebb0986e37fe94a8a9933e87be48b1fabc6889a0106bcdab179d1c2ac"
+        },
+        {
+          "path": "mtp-rt/draft_vocab.bin",
+          "bytes": 425196,
+          "sha256": "b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91"
+        },
+        {
+          "path": "mtp-rt/experts.bin",
+          "bytes": 707788800,
+          "sha256": "09398406be61f1f54c93861f449e48b8df0bfccbc9ec9b2b7636775a6ea9244f"
+        }
+      ]
     },
     {
-     "path": "conversions.json",
-     "bytes": 151849
+      "id": "tokenizer",
+      "name": "トークナイザー",
+      "role": [
+        "tokenizer"
+      ],
+      "hf": {
+        "repo": "hiru2005/Sync-shared",
+        "revision": "5aabe39c669208e8ae0c6ecad8e9d34f808c8d02",
+        "repo_type": "model"
+      },
+      "local_dir": ".",
+      "files": [
+        {
+          "path": "tokenizer/chat_template.jinja",
+          "bytes": 9993,
+          "sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce"
+        },
+        {
+          "path": "tokenizer/merges.txt",
+          "bytes": 3600844,
+          "sha256": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9"
+        },
+        {
+          "path": "tokenizer/token_type.json",
+          "bytes": 744960,
+          "sha256": "5088c8c298fc06af8382ddb3b76c888703ac2634e82263b97eedcc2ad202738b"
+        },
+        {
+          "path": "tokenizer/tokenizer.json",
+          "bytes": 554,
+          "sha256": "87be2ac47d8bc7393b7435df6ccd276740019a393941a2585d5edce59f450c54"
+        },
+        {
+          "path": "tokenizer/vocab.json",
+          "bytes": 5737005,
+          "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"
+        }
+      ]
     },
     {
-     "path": "dense_nq.txt",
-     "bytes": 2013
+      "id": "mmproj",
+      "name": "画像の読み取り（任意）",
+      "role": [
+        "vision.mmproj"
+      ],
+      "optional": true,
+      "hf": {
+        "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+        "repo_type": "model"
+      },
+      "local_dir": ".",
+      "files": [
+        {
+          "path": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+          "bytes": 907543008,
+          "sha256": "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0"
+        }
+      ]
     },
     {
-     "path": "experts_k.txt",
-     "bytes": 358331
+      "id": "melc-native-gguf",
+      "name": "Melc の GGUF（語彙・幹の重みなど．幹の dense）",
+      "role": [
+        "--native",
+        "--native-dense-gguf",
+        "vision.model"
+      ],
+      "hf": {
+        "repo": "hiru2005/Melc-shared",
+        "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
+        "repo_type": "model"
+      },
+      "local_dir": "melc-shared",
+      "files": [
+        {
+          "path": "native-gguf/Melc-L-trunk40.gguf",
+          "bytes": 2569362144,
+          "sha256": "4e3fb5df6549b6d3af21f1b41d9bbe1fa50950544997a485992f342232eb93de"
+        }
+      ],
+      "pending": false,
+      "note": "12/04 Melc の共通の部品（Sync の native-gguf と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ"
     },
     {
-     "path": "hadamard.txt",
-     "bytes": 8938
+      "id": "melc-ple",
+      "name": "Melc の n-gram の表（engram）",
+      "role": [
+        "--ple-gguf"
+      ],
+      "hf": {
+        "repo": "hiru2005/Melc-shared",
+        "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
+        "repo_type": "model"
+      },
+      "local_dir": "melc-shared",
+      "files": [
+        {
+          "path": "ple/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "pending": false,
+      "note": "12/04 Melc の共通の部品（Sync の ple と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ"
     },
     {
-     "path": "index.txt",
-     "bytes": 93669
+      "id": "melc-mtp-rt",
+      "name": "Melc の下書きの層（MTP）",
+      "role": [
+        "--mtp"
+      ],
+      "hf": {
+        "repo": "hiru2005/Melc-shared",
+        "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
+        "repo_type": "model"
+      },
+      "local_dir": "melc-shared",
+      "files": [
+        {
+          "path": "mtp-rt/dense.bin",
+          "bytes": 67713024,
+          "sha256": "3f14388cb204faea8d596a80fa262848785a3303a4ab0e06ba966e82690abf57"
+        },
+        {
+          "path": "mtp-rt/dense.txt",
+          "bytes": 1640,
+          "sha256": "9d475b858ef422d4ebd37bd5e554b736e37c24d067e301d1ea1a0d31492e8be5"
+        },
+        {
+          "path": "mtp-rt/draft_vocab.bin",
+          "bytes": 425196,
+          "sha256": "b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91"
+        },
+        {
+          "path": "mtp-rt/experts.bin",
+          "bytes": 855638016,
+          "sha256": "ce12b1ecc17ca63297eaa2c10a1a64da1393767c07b9e0d59899ddf6638ed512"
+        },
+        {
+          "path": "mtp-rt/experts.txt",
+          "bytes": 93,
+          "sha256": "a691c21d8f93d6a5474799799bcf17c1cfa7002dab09d00da1227d9b2cd9c8fc"
+        }
+      ],
+      "pending": false,
+      "note": "12/04 Melc の共通の部品（Sync の mtp-rt と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ．12/05 本人の決め（04:4x）：dense.bin の尾の使わない 2 つ（token_embd・output）を外した軽い版（mtp-rt-slim）．dense.bin 1,148,401,664 → 67,713,024 B"
     },
     {
-     "path": "native_experts.txt",
-     "bytes": 3547
+      "id": "melc-tokenizer",
+      "name": "Melc のトークナイザー（Qwen4 の型．pre=qwen4）",
+      "role": [
+        "tokenizer"
+      ],
+      "hf": {
+        "repo": "hiru2005/Melc-shared",
+        "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
+        "repo_type": "model"
+      },
+      "local_dir": "melc-shared",
+      "files": [
+        {
+          "path": "tokenizer/chat_template.jinja",
+          "bytes": 11670,
+          "sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
+        },
+        {
+          "path": "tokenizer/merges.txt",
+          "bytes": 3600844,
+          "sha256": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9"
+        },
+        {
+          "path": "tokenizer/token_type.json",
+          "bytes": 744960,
+          "sha256": "4b6efcb1612066847b5ad7522d44908d311484f022bd521f470daa621c29db36"
+        },
+        {
+          "path": "tokenizer/tokenizer.json",
+          "bytes": 536,
+          "sha256": "3fb7a67360ce4d41c7092eb6411f8f4925bed65ea99cbe57ed19f2ffe4ae7ea5"
+        },
+        {
+          "path": "tokenizer/vocab.json",
+          "bytes": 5737005,
+          "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"
+        }
+      ],
+      "pending": false,
+      "note": "12/04 Melc の共通の部品（Sync の tokenizer と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ"
     },
     {
-     "path": "r1q2.txt",
-     "bytes": 3823
+      "id": "melc-mmproj",
+      "name": "Melc の画像の射影（mmproj）",
+      "role": [
+        "vision.mmproj"
+      ],
+      "hf": {
+        "repo": "hiru2005/Melc-shared",
+        "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
+        "repo_type": "model"
+      },
+      "local_dir": "melc-shared",
+      "files": [
+        {
+          "path": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+          "bytes": 902822144,
+          "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+        }
+      ],
+      "pending": false,
+      "note": "12/04 Melc の共通の部品（Sync の mmproj と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ",
+      "optional": true
     },
     {
-     "path": "dense_nq.bin",
-     "bytes": 755548160
+      "id": "balt-v2-trunk",
+      "family": "balt-v2",
+      "name": "Balt v2 共通トランク（FITQ v2.0.0）",
+      "role": [
+        "--native",
+        "shared_dir"
+      ],
+      "optional": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shared_trunk_version": "v2",
+      "local_dir": "balt-v2-shared-out6",
+      "files": [
+        {
+          "path": "m5n-trunk-v2.gguf",
+          "bytes": 4373929728,
+          "sha256": "d9e0b9592a98a8a5fd529b8fef29d3fb10457f9d832d91d4d45898b5d0de7cf8"
+        }
+      ],
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "hf": {
+        "repo": "sync-strata/Balt-v2-shared",
+        "revision": "43c7d46b9bba31746cfecc83f26d92edc84ff300",
+        "repo_type": "model"
+      }
     },
     {
-     "path": "dense.bin",
-     "bytes": 1538035200
+      "id": "balt-v2-mtp",
+      "family": "balt-v2",
+      "name": "Balt v2 下書き層（MTP）",
+      "role": [
+        "--mtp",
+        "shared_dir"
+      ],
+      "optional": false,
+      "local_dir": "balt-v2-shared-out6",
+      "files": [
+        {
+          "path": "mtp/dense.bin",
+          "bytes": 87422976,
+          "sha256": "2f494f10953c712881e52161c369926710f582c16ed66b23cd242c19fa191ed2"
+        },
+        {
+          "path": "mtp/dense.txt",
+          "bytes": 964,
+          "sha256": "590f8f5e159165b4c4501fe9f344afb91bbfd05665c12ad1ef05670c0da24622"
+        },
+        {
+          "path": "mtp/experts.bin",
+          "bytes": 1270743040,
+          "sha256": "7533a929dd5b2d7b03915a6282cf10f0861ddcb0f22bcbb39758570613040152"
+        },
+        {
+          "path": "mtp/experts_k.txt",
+          "bytes": 7194,
+          "sha256": "be4a9b35bb0699f2d485da17c1f4387b463dd864a74c7dd2ad4ccc6d693fe5ec"
+        },
+        {
+          "path": "mtp/hadamard.txt",
+          "bytes": 12527,
+          "sha256": "c47fc4264bbd8ebe89776097797a8369426721d2a46e9569b0641f17e93c0586"
+        },
+        {
+          "path": "mtp/native_experts.txt",
+          "bytes": 552,
+          "sha256": "0286b41d8c7e06d03763986b5053f49d7634dc8a843f4734dc43adb58a9478b8"
+        },
+        {
+          "path": "mtp/r1q2.txt",
+          "bytes": 506,
+          "sha256": "2666959029bda53e568c0fb2fdaac39bbd4d9078ebd841a17f0b60cf1034461c"
+        }
+      ],
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "hf": {
+        "repo": "sync-strata/Balt-v2-shared",
+        "revision": "43c7d46b9bba31746cfecc83f26d92edc84ff300",
+        "repo_type": "model"
+      }
     },
     {
-     "path": "experts.v2.bin",
-     "bytes": 32294701056
+      "id": "balt-v2-dmtp5",
+      "family": "balt-v2",
+      "name": "Balt v2 下書き層（DMTP-5）",
+      "role": [
+        "shared_dir"
+      ],
+      "optional": false,
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shared_trunk_version": "v2",
+      "local_dir": "balt-v2-shared-out6",
+      "files": [
+        {
+          "path": "NemoChonk-Nano-95B-A7B-DMTP5.strata",
+          "bytes": 1075544064,
+          "sha256": "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a"
+        }
+      ],
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "hf": {
+        "repo": "sync-strata/Balt-v2-shared",
+        "revision": "43c7d46b9bba31746cfecc83f26d92edc84ff300",
+        "repo_type": "model"
+      }
+    },
+    {
+      "id": "balt-v2-tokenizer",
+      "family": "balt-v2",
+      "name": "Balt v2 トークナイザー（Tekken）",
+      "role": [
+        "tokenizer",
+        "shared_dir"
+      ],
+      "optional": false,
+      "local_dir": "balt-v2-shared-out6",
+      "files": [
+        {
+          "path": "tokenizer/merges.txt",
+          "bytes": 7776198,
+          "sha256": "8c54623b2e1b35ff71a393750a0cfba644d77333cc38b3e1d4ee476e1420173e"
+        },
+        {
+          "path": "tokenizer/token_type.json",
+          "bytes": 786432,
+          "sha256": "12c9b240c882890e01690241124e723161b1b1e162599f2f8023d7a8bdbe28c3"
+        },
+        {
+          "path": "tokenizer/tokenizer.json",
+          "bytes": 614,
+          "sha256": "d37a0f8c6323003ea3f005ea0c477b3095341a20ac4a64506d9f8d99d3506c5e"
+        },
+        {
+          "path": "tokenizer/vocab.json",
+          "bytes": 6513539,
+          "sha256": "d672caf0307106d7679a72eeb3dc4b2ed97fbaacd773029725f8e8271a0ebf16"
+        }
+      ],
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "hf": {
+        "repo": "sync-strata/Balt-v2-shared",
+        "revision": "43c7d46b9bba31746cfecc83f26d92edc84ff300",
+        "repo_type": "model"
+      }
+    },
+    {
+      "id": "balt-dflash2",
+      "name": "Balt v2 共通ドラフター（Linear-DFlash2）",
+      "family": "balt-v2",
+      "role": [
+        "--dflash2"
+      ],
+      "optional": true,
+      "local_dir": "balt-v2-shared-out6",
+      "files": [
+        {
+          "path": "balt-dflash2-q4q8.df2p",
+          "bytes": 543437824,
+          "sha256": "96ea583e8400624c6adaddec9c80d19a492711e9934a8491a29eb5c26d19103e"
+        }
+      ],
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "hf": {
+        "repo": "sync-strata/Balt-v2-shared",
+        "revision": "43c7d46b9bba31746cfecc83f26d92edc84ff300",
+        "repo_type": "model"
+      }
+    },
+    {
+      "id": "balt-v2-vision",
+      "name": "Balt v2 画像エンコーダ（Pixtral mmproj・任意）",
+      "family": "balt-v2",
+      "role": [
+        "vision.mmproj"
+      ],
+      "optional": true,
+      "local_dir": "balt-v2-shared-out6",
+      "files": [
+        {
+          "path": "balt-m-vision-mmproj-q8_0.gguf",
+          "bytes": 1812460736,
+          "sha256": "58eae366432d9096f990d25851e68a0087a2331f111a8bcd0f1e02bac02eec32"
+        }
+      ],
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "hf": {
+        "repo": "sync-strata/Balt-v2-shared",
+        "revision": "43c7d46b9bba31746cfecc83f26d92edc84ff300",
+        "repo_type": "model"
+      }
+    },
+    {
+      "id": "balt-v2-vision-stub",
+      "name": "Balt v2 画像エンコーダ語彙スタブ（480 B・任意）",
+      "family": "balt-v2",
+      "role": [
+        "vision.model"
+      ],
+      "optional": true,
+      "local_dir": "balt-v2-shared-out6",
+      "files": [
+        {
+          "path": "balt-m-vision-vocab-stub.gguf",
+          "bytes": 480,
+          "sha256": "adcfda521c576ef7c583f33cb17acc750194508d4a69e95bad63856c6e1d7774"
+        }
+      ],
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "hf": {
+        "repo": "sync-strata/Balt-v2-shared",
+        "revision": "43c7d46b9bba31746cfecc83f26d92edc84ff300",
+        "repo_type": "model"
+      }
+    },
+    {
+      "id": "balt-v2-draft-vocab",
+      "name": "Balt v2 ドラフト語彙（日本語最適化・任意）",
+      "family": "balt-v2",
+      "role": [
+        "--mtp-draft-vocab"
+      ],
+      "optional": true,
+      "local_dir": "balt-v2-shared-out6",
+      "files": [
+        {
+          "path": "draft_vocab_m5n_65024_ja3x.bin",
+          "bytes": 260096,
+          "sha256": "ceb651638099ea54cfd59d31fabb7055c268da9899967ffce22e3287864f0821"
+        }
+      ],
+      "license": "LICENSE-Mistral-5-Ecosystem-Open-Weight.md",
+      "attribution": "2026 - Mistral",
+      "hf": {
+        "repo": "sync-strata/Balt-v2-shared",
+        "revision": "43c7d46b9bba31746cfecc83f26d92edc84ff300",
+        "repo_type": "model"
+      }
+    },
+    {
+      "id": "melc-v2-trunk",
+      "family": "melc-v2",
+      "name": "Melc v2 共通トランク（FITQ v2.0.0 mix4）",
+      "role": [
+        "--native",
+        "--native-dense-gguf",
+        "vision.model"
+      ],
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shared_trunk_version": "v2",
+      "local_dir": "melc-v2-shared",
+      "files": [
+        {
+          "path": "melc-v2-trunk-mix4-gdn4p5.gguf",
+          "bytes": 2476484480,
+          "sha256": "efc2ff3bcfd8ce5ac012b1d60ad6bc50adaeb373979c84f934aa346c591a29e6"
+        }
+      ],
+      "hf": {
+        "repo": "sync-strata/Melc-v2-shared",
+        "revision": "52bcb40ed6609b90f6d8bc63788b807377b39441",
+        "repo_type": "model"
+      },
+      "license": "LICENSE-Apache-2.0.txt",
+      "attribution": "Qwen Team, Alibaba Cloud (Apache-2.0)"
+    },
+    {
+      "id": "melc-v2-ple",
+      "family": "melc-v2",
+      "name": "Melc v2 PLE 共通表",
+      "role": [
+        "--ple-gguf"
+      ],
+      "local_dir": "melc-v2-shared",
+      "reuse_legacy_id": "melc-ple",
+      "hf": {
+        "repo": "sync-strata/Melc-v2-shared",
+        "revision": "52bcb40ed6609b90f6d8bc63788b807377b39441",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "ple/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "license": "LICENSE-Apache-2.0.txt",
+      "attribution": "Qwen Team, Alibaba Cloud (Apache-2.0)"
+    },
+    {
+      "id": "melc-v2-mtp-rt",
+      "name": "Melc v2 の下書きの層（MTP Q4_K -> Q3_K repack）",
+      "role": [
+        "--mtp"
+      ],
+      "hf": {
+        "repo": "sync-strata/Melc-v2-shared",
+        "revision": "52bcb40ed6609b90f6d8bc63788b807377b39441",
+        "repo_type": "model"
+      },
+      "local_dir": "melc-v2-shared",
+      "files": [
+        {
+          "path": "mtp-rt-q4k/dense.bin",
+          "bytes": 67713024,
+          "sha256": "5f8065d975f42887ea658b2f27c5d3da238427fdee8519fd382a44ae80e751a3"
+        },
+        {
+          "path": "mtp-rt-q4k/dense.txt",
+          "bytes": 1640,
+          "sha256": "9d475b858ef422d4ebd37bd5e554b736e37c24d067e301d1ea1a0d31492e8be5"
+        },
+        {
+          "path": "mtp-rt-q4k/draft_vocab.bin",
+          "bytes": 425196,
+          "sha256": "b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91"
+        },
+        {
+          "path": "mtp-rt-q4k/experts.bin",
+          "bytes": 452984832,
+          "sha256": "35bdd34b5ac3d78f1974f371a967d93981a58af956b53e2068d626b10c27287c"
+        },
+        {
+          "path": "mtp-rt-q4k/experts.txt",
+          "bytes": 95,
+          "sha256": "3e4feb5c22de67a3f02049bec1491167d15d1ffb9e490428e4088e2c4d210ad1"
+        }
+      ],
+      "note": "0.3.0 Wave 7D Melc v2 Q4_K MTP (auto repacked to Q3_K = 396 MiB VRAM)",
+      "family": "melc-v2",
+      "license": "LICENSE-Apache-2.0.txt",
+      "attribution": "Qwen Team, Alibaba Cloud (Apache-2.0)"
+    },
+    {
+      "id": "melc-v2-tokenizer",
+      "family": "melc-v2",
+      "name": "Melc v2 トークナイザー（Qwen4）",
+      "role": [
+        "tokenizer"
+      ],
+      "local_dir": "melc-v2-shared",
+      "reuse_legacy_id": "melc-tokenizer",
+      "hf": {
+        "repo": "sync-strata/Melc-v2-shared",
+        "revision": "52bcb40ed6609b90f6d8bc63788b807377b39441",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "tokenizer/chat_template.jinja",
+          "bytes": 11670,
+          "sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
+        },
+        {
+          "path": "tokenizer/merges.txt",
+          "bytes": 3600844,
+          "sha256": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9"
+        },
+        {
+          "path": "tokenizer/token_type.json",
+          "bytes": 744960,
+          "sha256": "4b6efcb1612066847b5ad7522d44908d311484f022bd521f470daa621c29db36"
+        },
+        {
+          "path": "tokenizer/tokenizer.json",
+          "bytes": 536,
+          "sha256": "3fb7a67360ce4d41c7092eb6411f8f4925bed65ea99cbe57ed19f2ffe4ae7ea5"
+        },
+        {
+          "path": "tokenizer/vocab.json",
+          "bytes": 5737005,
+          "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"
+        }
+      ],
+      "license": "LICENSE-Apache-2.0.txt",
+      "attribution": "Qwen Team, Alibaba Cloud (Apache-2.0)"
+    },
+    {
+      "id": "melc-v2-mmproj",
+      "family": "melc-v2",
+      "name": "Melc v2 画像エンコーダ（mmproj・任意）",
+      "role": [
+        "vision.mmproj"
+      ],
+      "optional": true,
+      "local_dir": "melc-v2-shared",
+      "reuse_legacy_id": "melc-mmproj",
+      "hf": {
+        "repo": "sync-strata/Melc-v2-shared",
+        "revision": "52bcb40ed6609b90f6d8bc63788b807377b39441",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+          "bytes": 902822144,
+          "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+        }
+      ],
+      "license": "LICENSE-Apache-2.0.txt",
+      "attribution": "Qwen Team, Alibaba Cloud (Apache-2.0)"
+    },
+    {
+      "id": "sync-v2-trunk",
+      "family": "sync-v2",
+      "name": "Sync v2 共通トランク（FITQ v2.0.0 mix4）",
+      "role": [
+        "--native",
+        "--native-dense-gguf"
+      ],
+      "codec_version": "fitq2-v200",
+      "a8_block_size": 128,
+      "srow_dtype": "fp32",
+      "shared_trunk_version": "v2",
+      "local_dir": "sync-v2-shared",
+      "files": [
+        {
+          "path": "sync-v2-trunk-mix4-safe4p5.gguf",
+          "bytes": 3445291072,
+          "sha256": "ea535e1ecfa030a4038d1b23b55d5417910c7863d99d864e401566d3622f956a"
+        }
+      ],
+      "hf": {
+        "repo": "sync-strata/Sync-v2-shared",
+        "revision": "3768087010205add34e782f50fc5a266c042a007",
+        "repo_type": "model"
+      },
+      "license": "LICENSE-Qwen-Community-1.0.txt",
+      "attribution": "Copyright (c) 2026 Qwen (Qwen Community License 1.0)"
+    },
+    {
+      "id": "sync-v2-ple",
+      "family": "sync-v2",
+      "name": "Sync v2 PLE 共通表（スリム版 26.82 GiB）",
+      "role": [
+        "--ple-gguf"
+      ],
+      "local_dir": "sync-v2-shared",
+      "hf": {
+        "repo": "sync-strata/Sync-v2-shared",
+        "revision": "3768087010205add34e782f50fc5a266c042a007",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "ple/sync-v2-ple-iq4nl.gguf",
+          "bytes": 28800138432,
+          "sha256": "f39e92ebc5cdae239fc4dc2b0a22ff9ab0449afff9d84d6107aa9c6ec1c06340"
+        }
+      ],
+      "license": "LICENSE-Qwen-Community-1.0.txt",
+      "attribution": "Copyright (c) 2026 Qwen (Qwen Community License 1.0)"
+    },
+    {
+      "id": "sync-v2-mtp-rt",
+      "family": "sync-v2",
+      "name": "Sync v2 下書き層（MTP）",
+      "role": [
+        "--mtp"
+      ],
+      "local_dir": "sync-v2-shared",
+      "reuse_legacy_id": "mtp-rt",
+      "hf": {
+        "repo": "sync-strata/Sync-v2-shared",
+        "revision": "3768087010205add34e782f50fc5a266c042a007",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "mtp-rt/dense.bin",
+          "bytes": 116099072,
+          "sha256": "c724dc0b0822ada5d2977bf5bde821605feabaa64ea2e0045b67ca656329070a"
+        },
+        {
+          "path": "mtp-rt/dense.txt",
+          "bytes": 1880,
+          "sha256": "8773c81ebb0986e37fe94a8a9933e87be48b1fabc6889a0106bcdab179d1c2ac"
+        },
+        {
+          "path": "mtp-rt/draft_vocab.bin",
+          "bytes": 425196,
+          "sha256": "b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91"
+        },
+        {
+          "path": "mtp-rt/experts.bin",
+          "bytes": 707788800,
+          "sha256": "09398406be61f1f54c93861f449e48b8df0bfccbc9ec9b2b7636775a6ea9244f"
+        }
+      ],
+      "license": "LICENSE-Qwen-Community-1.0.txt",
+      "attribution": "Copyright (c) 2026 Qwen (Qwen Community License 1.0)"
+    },
+    {
+      "id": "sync-v2-tokenizer",
+      "family": "sync-v2",
+      "name": "Sync v2 トークナイザー",
+      "role": [
+        "tokenizer"
+      ],
+      "local_dir": "sync-v2-shared",
+      "reuse_legacy_id": "tokenizer",
+      "hf": {
+        "repo": "sync-strata/Sync-v2-shared",
+        "revision": "3768087010205add34e782f50fc5a266c042a007",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "tokenizer/chat_template.jinja",
+          "bytes": 9993,
+          "sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce"
+        },
+        {
+          "path": "tokenizer/merges.txt",
+          "bytes": 3600844,
+          "sha256": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9"
+        },
+        {
+          "path": "tokenizer/token_type.json",
+          "bytes": 744960,
+          "sha256": "5088c8c298fc06af8382ddb3b76c888703ac2634e82263b97eedcc2ad202738b"
+        },
+        {
+          "path": "tokenizer/tokenizer.json",
+          "bytes": 554,
+          "sha256": "87be2ac47d8bc7393b7435df6ccd276740019a393941a2585d5edce59f450c54"
+        },
+        {
+          "path": "tokenizer/vocab.json",
+          "bytes": 5737005,
+          "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"
+        }
+      ],
+      "license": "LICENSE-Qwen-Community-1.0.txt",
+      "attribution": "Copyright (c) 2026 Qwen (Qwen Community License 1.0)"
+    },
+    {
+      "id": "sync-v2-mmproj",
+      "family": "sync-v2",
+      "name": "Sync v2 画像エンコーダ（mmproj・任意）",
+      "role": [
+        "vision.mmproj"
+      ],
+      "optional": true,
+      "local_dir": "sync-v2-shared",
+      "reuse_legacy_id": "mmproj",
+      "hf": {
+        "repo": "sync-strata/Sync-v2-shared",
+        "revision": "3768087010205add34e782f50fc5a266c042a007",
+        "repo_type": "model"
+      },
+      "files": [
+        {
+          "path": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+          "bytes": 907543008,
+          "sha256": "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0"
+        }
+      ],
+      "license": "LICENSE-Qwen-Community-1.0.txt",
+      "attribution": "Copyright (c) 2026 Qwen (Qwen Community License 1.0)"
     }
-   ],
-   "local_dir": "sync-r1q2-sb",
-   "experts_gib": 30.08,
-   "fits_ram_gib": 48,
-   "default_r": 7,
-   "needs": [
-    "native-gguf",
-    "mtp-rt",
-    "tokenizer",
-    "mmproj"
-   ]
-  },
-  {
-   "id": "sync-l",
-   "name": "Sync-L",
-   "preset": "syncl",
-   "match": "sync-l",
-   "description": {
-    "ja": "最高品質。RAM 64GB 以上向け",
-    "en": "Highest quality. For 64 GB of RAM or more",
-    "zh": "最高质量。适合 64GB 及以上内存"
-   },
-   "hf": {
-    "repo": "sync-strata/Sync-L",
-    "revision": "ad600c825244612cebd9461992085d24f8f4dae9",
-    "repo_type": "model"
-   },
-   "files": [
-    {
-     "path": "MANIFEST.json",
-     "bytes": 3599
-    },
-    {
-     "path": "r1q2_pack.json",
-     "bytes": 257
-    },
-    {
-     "path": "dense_nq.txt",
-     "bytes": 2013
-    },
-    {
-     "path": "native_experts.txt",
-     "bytes": 3552
-    },
-    {
-     "path": "r1q2.txt",
-     "bytes": 3829
-    },
-    {
-     "path": "hadamard.txt",
-     "bytes": 8938
-    },
-    {
-     "path": "compat-bf16.json",
-     "bytes": 36116
-    },
-    {
-     "path": "index.txt",
-     "bytes": 93669
-    },
-    {
-     "path": "conversions.json",
-     "bytes": 151849
-    },
-    {
-     "path": "experts_k.txt",
-     "bytes": 358331
-    },
-    {
-     "path": "dense_nq.bin",
-     "bytes": 755548160
-    },
-    {
-     "path": "dense.bin",
-     "bytes": 1538035200
-    },
-    {
-     "path": "experts.v2.bin",
-     "bytes": 45297862656
-    }
-   ],
-   "local_dir": "sync-l-sb",
-   "experts_gib": 42.19,
-   "fits_ram_gib": 64,
-   "default_r": 7,
-   "needs": [
-    "native-gguf",
-    "mtp-rt",
-    "tokenizer",
-    "mmproj"
-   ],
-   "note": "11/30 本人: Sync-L も一覧に（RAM 64 GB 以上向け．fits_ram_gib 64）．11/30 本物のエンジンで起動と会話を確かめた．12/01 本人: pending を外した（Hugging Face に上げる時に，上げた commit に tag v1 を付ける．落とすのは v1）．",
-   "pending": false
-  },
-  {
-   "id": "melc-l",
-   "name": "Melc-L",
-   "preset": "melcl",
-   "match": "melc-l",
-   "shape": "q4_lite",
-   "base_name": "Qwen4-35B-A3B",
-   "description": {
-    "ja": "Qwen4 を元にした新しいモデル。RAM 32GB 向け",
-    "en": "A new model based on Qwen4. For 32 GB of RAM",
-    "zh": "基于 Qwen4 的新模型。适合 32GB 内存"
-   },
-   "hf": {
-    "repo": "sync-strata/Melc-L",
-    "revision": "65fb70169ffd86042db1c57ee135f94460e6c072",
-    "repo_type": "model"
-   },
-   "files": [
-    {
-     "path": "MANIFEST.json",
-     "bytes": 1896
-    },
-    {
-     "path": "compat-bf16.json",
-     "bytes": 85
-    },
-    {
-     "path": "r1q2_pack.json",
-     "bytes": 215
-    },
-    {
-     "path": "native_experts.txt",
-     "bytes": 1427
-    },
-    {
-     "path": "r1q2.txt",
-     "bytes": 3182
-    },
-    {
-     "path": "hadamard.txt",
-     "bytes": 7254
-    },
-    {
-     "path": "conversions.json",
-     "bytes": 13856
-    },
-    {
-     "path": "index.txt",
-     "bytes": 77158
-    },
-    {
-     "path": "expert-profile.bin",
-     "bytes": 81944
-    },
-    {
-     "path": "experts_k.txt",
-     "bytes": 146731
-    },
-    {
-     "path": "dense.bin",
-     "bytes": 809652736
-    },
-    {
-     "path": "experts.v2.bin",
-     "bytes": 12080381952
-    }
-   ],
-   "local_dir": "melc-l-sb",
-   "experts_gib": 11.25,
-   "fits_ram_gib": 32,
-   "needs": [
-    "melc-native-gguf",
-    "melc-ple",
-    "melc-mtp-rt",
-    "melc-tokenizer",
-    "melc-mmproj"
-   ],
-   "pending": false,
-   "note": "12/04 本人の決め（0.2.0 に Melc を入れる）．Qwen4-35B-A3B を Sync-L と同じ 3.0 ビット（SL3）で丸めた 1 つ．形は q4_lite で，エンジンは engine-<種類>-q4_lite（起動器が shape で選ぶ）．pack ができるまで pending（ファイル・大きさ・revision はその時に書く）．上げるのは本人の確かめの後．experts_gib は計画の見込み（12.08 GB）．自動の選び（管理の決め 17:27 の A．案 (b)）：手元が Melc だけの時と名指しの時に起こす．おすすめ・軽いモデルの勧めには入れない．名乗りと画面の題は base_name ＋ name（Qwen4-35B-A3B Melc-L）．12/04 23:5x files を本番の pack の MANIFEST から埋めた（12 ファイル，experts.v2.bin a996a87c…，experts_gib 11.25 は実物と同じ）．revision（タグ v1）は上げた後に確かめる．pending は上げてから外す"
-  }
- ],
- "shared": [
-  {
-   "id": "native-gguf",
-   "name": "GGUF（語彙・射影・PLE の表などの共通の重み）",
-   "role": [
-    "--native",
-    "--ple-gguf",
-    "vision.model"
-   ],
-   "hf": {
-    "repo": "hiru2005/Sync-shared",
-    "revision": "5aabe39c669208e8ae0c6ecad8e9d34f808c8d02",
-    "repo_type": "model"
-   },
-   "local_dir": ".",
-   "files": [
-    {
-     "path": "native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf",
-     "bytes": 32692038016,
-     "sha256": "82a78508d291130fdf4654b90acb5780e8f7f44b28b0ac3495aed59163a00e69"
-    }
-   ]
-  },
-  {
-   "id": "mtp-rt",
-   "name": "下書きの層（MTP）",
-   "role": [
-    "--mtp"
-   ],
-   "hf": {
-    "repo": "hiru2005/Sync-shared",
-    "revision": "5aabe39c669208e8ae0c6ecad8e9d34f808c8d02",
-    "repo_type": "model"
-   },
-   "local_dir": ".",
-   "files": [
-    {
-     "path": "mtp-rt/dense.bin",
-     "bytes": 116099072,
-     "sha256": "c724dc0b0822ada5d2977bf5bde821605feabaa64ea2e0045b67ca656329070a"
-    },
-    {
-     "path": "mtp-rt/dense.txt",
-     "bytes": 1880,
-     "sha256": "8773c81ebb0986e37fe94a8a9933e87be48b1fabc6889a0106bcdab179d1c2ac"
-    },
-    {
-     "path": "mtp-rt/draft_vocab.bin",
-     "bytes": 425196,
-     "sha256": "b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91"
-    },
-    {
-     "path": "mtp-rt/experts.bin",
-     "bytes": 707788800,
-     "sha256": "09398406be61f1f54c93861f449e48b8df0bfccbc9ec9b2b7636775a6ea9244f"
-    }
-   ]
-  },
-  {
-   "id": "tokenizer",
-   "name": "トークナイザー",
-   "role": [
-    "tokenizer"
-   ],
-   "hf": {
-    "repo": "hiru2005/Sync-shared",
-    "revision": "5aabe39c669208e8ae0c6ecad8e9d34f808c8d02",
-    "repo_type": "model"
-   },
-   "local_dir": ".",
-   "files": [
-    {
-     "path": "tokenizer/chat_template.jinja",
-     "bytes": 9993,
-     "sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce"
-    },
-    {
-     "path": "tokenizer/merges.txt",
-     "bytes": 3600844,
-     "sha256": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9"
-    },
-    {
-     "path": "tokenizer/token_type.json",
-     "bytes": 744960,
-     "sha256": "5088c8c298fc06af8382ddb3b76c888703ac2634e82263b97eedcc2ad202738b"
-    },
-    {
-     "path": "tokenizer/tokenizer.json",
-     "bytes": 554,
-     "sha256": "87be2ac47d8bc7393b7435df6ccd276740019a393941a2585d5edce59f450c54"
-    },
-    {
-     "path": "tokenizer/vocab.json",
-     "bytes": 5737005,
-     "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"
-    }
-   ]
-  },
-  {
-   "id": "mmproj",
-   "name": "画像の読み取り（任意）",
-   "role": [
-    "vision.mmproj"
-   ],
-   "optional": true,
-   "hf": {
-    "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
-    "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
-    "repo_type": "model"
-   },
-   "local_dir": ".",
-   "files": [
-    {
-     "path": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
-     "bytes": 907543008,
-     "sha256": "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0"
-    }
-   ]
-  },
-  {
-   "id": "melc-native-gguf",
-   "name": "Melc の GGUF（語彙・幹の重みなど．幹の dense）",
-   "role": [
-    "--native",
-    "--native-dense-gguf",
-    "vision.model"
-   ],
-   "hf": {
-    "repo": "hiru2005/Melc-shared",
-    "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
-    "repo_type": "model"
-   },
-   "local_dir": "melc-shared",
-   "files": [
-    {
-     "path": "native-gguf/Melc-L-trunk40.gguf",
-     "bytes": 2569362144,
-     "sha256": "4e3fb5df6549b6d3af21f1b41d9bbe1fa50950544997a485992f342232eb93de"
-    }
-   ],
-   "pending": false,
-   "note": "12/04 Melc の共通の部品（Sync の native-gguf と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ"
-  },
-  {
-   "id": "melc-ple",
-   "name": "Melc の n-gram の表（engram）",
-   "role": [
-    "--ple-gguf"
-   ],
-   "hf": {
-    "repo": "hiru2005/Melc-shared",
-    "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
-    "repo_type": "model"
-   },
-   "local_dir": "melc-shared",
-   "files": [
-    {
-     "path": "ple/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
-     "bytes": 11520258240,
-     "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
-    }
-   ],
-   "pending": false,
-   "note": "12/04 Melc の共通の部品（Sync の ple と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ"
-  },
-  {
-   "id": "melc-mtp-rt",
-   "name": "Melc の下書きの層（MTP）",
-   "role": [
-    "--mtp"
-   ],
-   "hf": {
-    "repo": "hiru2005/Melc-shared",
-    "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
-    "repo_type": "model"
-   },
-   "local_dir": "melc-shared",
-   "files": [
-    {
-     "path": "mtp-rt/dense.bin",
-     "bytes": 67713024,
-     "sha256": "3f14388cb204faea8d596a80fa262848785a3303a4ab0e06ba966e82690abf57"
-    },
-    {
-     "path": "mtp-rt/dense.txt",
-     "bytes": 1640,
-     "sha256": "9d475b858ef422d4ebd37bd5e554b736e37c24d067e301d1ea1a0d31492e8be5"
-    },
-    {
-     "path": "mtp-rt/draft_vocab.bin",
-     "bytes": 425196,
-     "sha256": "b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91"
-    },
-    {
-     "path": "mtp-rt/experts.bin",
-     "bytes": 855638016,
-     "sha256": "ce12b1ecc17ca63297eaa2c10a1a64da1393767c07b9e0d59899ddf6638ed512"
-    },
-    {
-     "path": "mtp-rt/experts.txt",
-     "bytes": 93,
-     "sha256": "a691c21d8f93d6a5474799799bcf17c1cfa7002dab09d00da1227d9b2cd9c8fc"
-    }
-   ],
-   "pending": false,
-   "note": "12/04 Melc の共通の部品（Sync の mtp-rt と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ．12/05 本人の決め（04:4x）：dense.bin の尾の使わない 2 つ（token_embd・output）を外した軽い版（mtp-rt-slim）．dense.bin 1,148,401,664 → 67,713,024 B"
-  },
-  {
-   "id": "melc-tokenizer",
-   "name": "Melc のトークナイザー（Qwen4 の型．pre=qwen4）",
-   "role": [
-    "tokenizer"
-   ],
-   "hf": {
-    "repo": "hiru2005/Melc-shared",
-    "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
-    "repo_type": "model"
-   },
-   "local_dir": "melc-shared",
-   "files": [
-    {
-     "path": "tokenizer/chat_template.jinja",
-     "bytes": 11670,
-     "sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
-    },
-    {
-     "path": "tokenizer/merges.txt",
-     "bytes": 3600844,
-     "sha256": "080cf95432173729d160346b7882bd2a644b07f7a3813a3eb73f4e66787bfde9"
-    },
-    {
-     "path": "tokenizer/token_type.json",
-     "bytes": 744960,
-     "sha256": "4b6efcb1612066847b5ad7522d44908d311484f022bd521f470daa621c29db36"
-    },
-    {
-     "path": "tokenizer/tokenizer.json",
-     "bytes": 536,
-     "sha256": "3fb7a67360ce4d41c7092eb6411f8f4925bed65ea99cbe57ed19f2ffe4ae7ea5"
-    },
-    {
-     "path": "tokenizer/vocab.json",
-     "bytes": 5737005,
-     "sha256": "4ba64f0332abcfb0b600b7df1537d1e836e68009d5fb7cdb77339738dc6365c4"
-    }
-   ],
-   "pending": false,
-   "note": "12/04 Melc の共通の部品（Sync の tokenizer と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ"
-  },
-  {
-   "id": "melc-mmproj",
-   "name": "Melc の画像の射影（mmproj）",
-   "role": [
-    "vision.mmproj"
-   ],
-   "hf": {
-    "repo": "hiru2005/Melc-shared",
-    "revision": "604e3ee5967b35631fde6b07164d0fa5172514db",
-    "repo_type": "model"
-   },
-   "local_dir": "melc-shared",
-   "files": [
-    {
-     "path": "mmproj-Qwen4-35B-A3B-BF16.gguf",
-     "bytes": 902822144,
-     "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
-    }
-   ],
-   "pending": false,
-   "note": "12/04 Melc の共通の部品（Sync の mmproj と同じ付け方）．ファイルは pack ができてから．12/04 23:4x ファイル・大きさ・sha256 を埋めた（23:40 に測った．置き場 hiru2005/Melc-shared（revision は上げた後に書く））．pending は上げてから外す．12/05 エンジン 3：置き場を models の下の melc-shared に分けた（12/04 は「.」で，Sync の mtp-rt・tokenizer と道のりが重なり，並べると Sync の物を上書きした．エンジン 2・管理 04:29〜04:33）．HF の中の道のりは同じ",
-   "optional": true
-  }
- ],
- "note_shared": "11/15 app1115: 共通の部品（どのモデルにも要る物）．hf.repo が空のものは置き場が未定（作者が決める．それまではダウンロードできず，手元にあるかだけ見る）．sha256 があれば落とした後にそれで確かめ，無ければ大きさだけ．optional は無くても起動できる物．",
- "note_dist": "配布物の一覧（s2/make_chat_pack.py が本番の models.json から作った）．local_dir は設定 models_dir からの相対．起動の道具が SYNC_HOME\\models-state\\catalog.json に絶対の道のりで書き出し，中継（DSH_MODELS_CATALOG）に渡す"
+  ],
+  "note_shared": "11/15 app1115: 共通の部品（どのモデルにも要る物）．hf.repo が空のものは置き場が未定（作者が決める．それまではダウンロードできず，手元にあるかだけ見る）．sha256 があれば落とした後にそれで確かめ，無ければ大きさだけ．optional は無くても起動できる物．",
+  "note_dist": "配布物の一覧（s2/make_chat_pack.py が本番の models.json から作った）．local_dir は設定 models_dir からの相対．起動の道具が SYNC_HOME\\models-state\\catalog.json に絶対の道のりで書き出し，中継（DSH_MODELS_CATALOG）に渡す"
 }

@@ -42,7 +42,8 @@ SCHEMA_ROWS = {
 
 def engine_features(server_py):
     """{"script_guard": bool, "script_guard_words": bool} from the serve next to server_py (LAY["server_py"]).
-    0.2.0's serve (engine-0.2.7-win1204) has no script_guard.py: both False there."""
+    A serve without script_guard.py gives both False.  That was the development build engine-0.2.7-win1204
+    (12/04); the released 0.2.0 has script_guard.py (its release notes; e0976f062 is in the sync-0.2.0 tags)."""
     p = os.path.join(os.path.dirname(server_py or ""), "script_guard.py")
     try:
         with open(p, encoding="utf-8", errors="replace") as f:
@@ -81,10 +82,12 @@ def guard_config(s, feats):
 # (flag, setting, choices, help).  "auto" is the setting's default (sync_home.effective), as --ram-squeeze auto: not the
 # value in settings.json (leave the flag out for that).
 ONCE = (
-    ("--long-context", "long_context", ("on", "off", "auto"), "長い文脈（100 万語．Melc-L だけ）をこの起動だけ入・切（auto＝既定の切）"),
+    ("--long-context", "long_context", ("on", "off", "auto"), "長い文脈（100 万語．Melc-L・Balt だけ）をこの起動だけ入・切（auto＝既定の切）"),
     ("--long-sessions", "long_sessions", ("off", "one", "auto"),
      "長い会話（262,144 語を超える）の保存を，この sync up が起こした会話の中継が動いている間だけ（auto＝既定の off．その間は"
      "画面や sync settings set の long_sessions より先に効く）"),
+    ("--session-cache-mode", "session_cache_mode", ("auto", "ssd", "ram-only"),
+     "会話切替キャッシュ（GH#26）：auto（既定．RAM 会話キャッシュ優先）・ssd（毎回 SSD 保存）・ram-only（切替時 SSD 書込 0）"),
     ("--refusal-reduction", "refusal_reduction", ("on", "off", "auto"), "拒否を減らす（無検閲・試験的）をこの起動だけ入・切（auto＝既定の切）"),
     ("--script-guard", "script_guard", ("auto", "off"), "言語混在防止をこの起動だけ切る off（auto＝既定の入）"),
     ("--script-guard-words", "script_guard_words", ("on", "off", "auto"),
@@ -92,7 +95,7 @@ ONCE = (
     ("--coexist", "coexist", ("on", "off", "auto"), "ほかのアプリと一緒に使うをこの起動だけ入・切（auto＝既定の切）"),
 )
 ENGINE_KEYS = ("long_context", "refusal_reduction", "script_guard", "script_guard_words", "coexist")   # reach the engine at its start
-RELAY_KEYS = ("long_sessions",)                                                                       # reach the session proxy at its start
+RELAY_KEYS = ("long_sessions", "session_cache_mode")                                                   # reach the session proxy at its start
 
 
 def add_once_args(ap):
@@ -190,8 +193,8 @@ def table_rows():
 
 
 # ------------------------------------------------------------------------------------------------- 4. sync settings get
-SWITCHES = ("long_context", "long_sessions", "refusal_reduction", "script_guard", "script_guard_words", "coexist")
-LABEL = {"long_context": "長い文脈（100 万語．Melc-L）", "long_sessions": "長い会話の保存", "refusal_reduction": "拒否を減らす（無検閲）",
+SWITCHES = ("long_context", "long_sessions", "session_cache_mode", "refusal_reduction", "script_guard", "script_guard_words", "coexist")
+LABEL = {"long_context": "長い文脈（100 万語．Melc-L・Balt）", "long_sessions": "長い会話の保存", "session_cache_mode": "会話切替キャッシュ", "refusal_reduction": "拒否を減らす（無検閲）",
          "script_guard": "言語混在防止", "script_guard_words": "言語混在防止の単語の守り", "coexist": "ほかのアプリと一緒に使う"}
 
 

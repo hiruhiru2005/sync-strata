@@ -30,8 +30,11 @@ with open(A.log, "a", encoding="utf-8") as log:
         m = re.match(r"^dsh web: (http\S+)", line)
         if m:
             tmp = A.url_file + ".tmp"
-            json.dump({"url": m.group(1)}, open(tmp, "w", encoding="utf-8"))
+            _flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(tmp, _flags, 0o600), "w", encoding="utf-8") as _uf:
+                json.dump({"url": m.group(1)}, _uf)
             os.replace(tmp, A.url_file)
+            H.restrict(A.url_file)
         log.write(TOKEN.sub(r"\1<伏せた>", line) + "\n")
         log.flush()
 sys.exit(p.wait())

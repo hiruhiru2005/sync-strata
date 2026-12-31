@@ -127,7 +127,16 @@ function refuse(req, res, why) {
 
 export function start(ctx) {
   C = ctx;
-  if (MODE === "off") return;
+  if (MODE === "off") {
+    // #18 hardening: ensure stale remote-key from a prior LAN/Tailscale session cannot linger on disk
+    if (RUN) {
+      try {
+        const kp = path.join(RUN, "remote-key");
+        if (fs.existsSync(kp)) fs.writeFileSync(kp, "", { mode: 0o600 });
+      } catch { /* ignore */ }
+    }
+    return;
+  }
   if (!BIND.length || !NAMES.length) {
     console.log(`dsh mobile: スマホの接続（${MODE}）の番地が渡されていないので，127.0.0.1 だけで待ち受けます`);
     return;
@@ -174,10 +183,12 @@ function keyOk(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-// the PC page (dsh login cookie, x-dsh-mobile on a POST) or the launcher's CLI (the key file)
-async function localAuth(req, post) {
+// the PC page (dsh login cookie, x-dsh-mobile on a POST) or, when allowKey=true, the launcher's CLI (remote-key).
+// #18 least-privilege: remote-key is allowed ONLY for status & pair (used by `sync remote-url [--pair]`);
+// devices, revoke, and apply require a real PC browser dsh cookie (allowKey=false).
+async function localAuth(req, post, allowKey = true) {
   if (!isLocal(req)) return false;
-  if (keyOk(req)) return true;
+  if (allowKey && keyOk(req)) return true;
   if (post && req.headers["x-dsh-mobile"] !== "1") return false;
   return C.dshCookieOk(req, post);
 }
@@ -272,8 +283,8 @@ export async function route(req, res, url, name) {
     if (v.state !== "ok") return send(res, { ok: false, auth: false, device: v.state }, 401);
     return send(res, { ok: true, remote: true, days_left: daysLeft(v.d), expires_at: v.d.expires, warn: v.d.expires - Date.now() <= WARN_MS });
   }
-  if (name === "remote/devices" && req.method === "GET") {    // 11/16: the PC page lists the phones (never a phone)
-    if (!(await localAuth(req, false))) return send(res, { ok: false, error: "この PC の画面からだけ見られます" }, 403);
+  if (name === "remote/devices" && req.method === "GET") {    // 11/16: the PC page lists the phones (never a phone or CLI key)
+    if (!(await localAuth(req, false, false))) return send(res, { ok: false, error: "この PC の画面からだけ見られます" }, 403);
     C.logAccess(req, res);
     return send(res, { ok: true, days: Math.round(DEVICE_MS / DAY_MS), warn_days: 7,
       devices: devices.map((d) => ({ id: d.id.slice(0, 16), name: d.name, created: d.created, last_used: d.last_used, expires: d.expires,
@@ -290,8 +301,8 @@ export async function route(req, res, url, name) {
     const q = qrMatrix(link);
     return send(res, { ok: true, url: link, expires_in: Math.round(TTL_MS / 1000), qr: { size: q.size, rows: q.rows } });
   }
-  if (name === "remote/revoke") {      // 11/16: take a phone's login back (the PC page only); it stops at its next request
-    if (!(await localAuth(req, true))) return send(res, { ok: false, error: "この PC の画面からだけ取り消せます" }, 403);
+  if (name === "remote/revoke") {      // 11/16: take a phone's login back (the PC page only; never CLI key); it stops at its next request
+    if (!(await localAuth(req, true, false))) return send(res, { ok: false, error: "この PC の画面からだけ取り消せます" }, 403);
     let body = null;
     try { body = JSON.parse((await readBody(req)) || "null"); } catch { body = null; }
     const before = devices.length;
@@ -328,8 +339,8 @@ export async function route(req, res, url, name) {
     return send(res, { ok: true });
   }
   if (name === "remote/apply") {
-    // restart dsh and this relay with the setting now in settings.json (the launcher does it; this relay ends on the way)
-    if (!(await localAuth(req, true))) return send(res, { ok: false, error: "この PC の画面からだけ切り替えられます" }, 403);
+    // restart dsh and this relay with the setting now in settings.json (the launcher does it; PC page cookie only, never CLI key)
+    if (!(await localAuth(req, true, false))) return send(res, { ok: false, error: "この PC の画面からだけ切り替えられます" }, 403);
     if (!process.env.SYNC_LAUNCHER) return send(res, { ok: false, error: "この中継は起動の道具から起こされていません" }, 404);
     send(res, { ok: true });
     setTimeout(() => {

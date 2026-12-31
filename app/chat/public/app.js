@@ -97,7 +97,8 @@ function AuthView(kind) {
     const vp = document.querySelector('meta[name="viewport"]');
     if (!vp) return;
     const base = vp.content.replace(/,\s*maximum-scale=1/, "");
-    vp.content = wide() ? base : base.replace("initial-scale=1", "initial-scale=1, maximum-scale=1");
+    const next = wide() ? base : base.replace("initial-scale=1", "initial-scale=1, maximum-scale=1");
+    if (vp.content !== next) vp.content = next;
   }
 
   // Builds the places for the current layout, keeping every view whose key is still wanted.
@@ -239,28 +240,45 @@ function AuthView(kind) {
   // 11/2: the screen is as tall as the area actually shown. 100dvh sometimes stayed taller than it (the status and
   // navigation bars counted in, e.g. after the keyboard closed or the app came back), so the bottom (the box) was cut
   // off, or the whole page shifted up and the top was cut off. The page itself never scrolls.
+  // 0.3.0 Patch Set 28 (P0-4): diff-guard --app-h writes, skip while pinch-zoomed (iPad wide viewport), and rAF-coalesce
+  // visualViewport resize/scroll so WebKit never runs full-document :root custom-property style recalcs at 120Hz.
+  let lastAppH = 0;
+  let fitRaf = 0;
+  const isPinchZoomed = () => {
+    const vv = window.visualViewport;
+    return !!(vv && typeof vv.scale === "number" && vv.scale > 1.01);
+  };
   function fitHeight() {
+    fitRaf = 0;
+    if (isPinchZoomed()) return;
     const vv = window.visualViewport;
     const hgt = Math.round(vv ? vv.height : window.innerHeight);
-    if (hgt > 0) document.documentElement.style.setProperty("--app-h", `${hgt}px`);
+    if (hgt > 0 && hgt !== lastAppH) {
+      lastAppH = hgt;
+      document.documentElement.style.setProperty("--app-h", `${hgt}px`);
+    }
     if (window.scrollY || document.documentElement.scrollTop || document.body.scrollTop) {
       window.scrollTo(0, 0);
       document.documentElement.scrollTop = 0;
       document.body.scrollTop = 0;
     }
   }
-  const fitSoon = () => { fitHeight(); setTimeout(fitHeight, 350); }; // some phones settle their bars a moment later
+  function scheduleFitHeight() {
+    if (fitRaf) return;
+    fitRaf = requestAnimationFrame(fitHeight);
+  }
+  const fitSoon = () => { scheduleFitHeight(); setTimeout(scheduleFitHeight, 350); }; // some phones settle their bars a moment later
   fitHeight();
-  window.addEventListener("resize", fitHeight);
+  window.addEventListener("resize", scheduleFitHeight);
   if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", fitHeight);
-    window.visualViewport.addEventListener("scroll", fitHeight);
+    window.visualViewport.addEventListener("resize", scheduleFitHeight);
+    window.visualViewport.addEventListener("scroll", scheduleFitHeight);
   }
   window.addEventListener("orientationchange", fitSoon);
   window.addEventListener("pageshow", fitSoon);
   window.addEventListener("focusout", fitSoon); // the keyboard closing
   document.addEventListener("visibilitychange", () => { if (!document.hidden) fitSoon(); });
-  window.addEventListener("scroll", () => { if (window.scrollY) window.scrollTo(0, 0); }, { passive: true });
+  window.addEventListener("scroll", () => { if (!isPinchZoomed() && window.scrollY) window.scrollTo(0, 0); }, { passive: true });
 
   // 11/14: the words come first (the dictionaries are fetched), then the screens are drawn
   I18n.init().finally(() => {

@@ -20,6 +20,8 @@ const Copy = (() => {
 
   const ICON_COPY = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M15 9V6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v6A2.5 2.5 0 0 0 6.5 15H9"/></svg>';
   const ICON_PART = '<svg viewBox="0 0 24 24"><path d="M4 6h9M4 11h6M4 16h9"/><path d="M18 5v14M16 5h4M16 19h4"/></svg>';
+  const ICON_CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>';
+  const flashTimers = new WeakMap();
 
   // An element counts once marked; text: what コピー writes.
   function mark(el, text) {
@@ -63,7 +65,37 @@ const Copy = (() => {
   }
 
   async function copyText(text) {
-    notice((await write(text)) ? tr("Copied") : tr("Could not copy"));
+    const ok = await write(text);
+    notice(ok ? tr("Copied") : tr("Could not copy"));
+    return ok;
+  }
+
+  function extractCodeCopyText(btn) {
+    const kind = btn && btn.getAttribute && btn.getAttribute("data-code-copy");
+    if (kind === "block") {
+      const box = btn.closest(".md-codeblock");
+      const code = box && box.querySelector("code");
+      return code ? code.textContent : null;
+    }
+    if (kind === "inline") {
+      const wrap = btn.closest(".md-inline-code");
+      const code = wrap && wrap.querySelector("code");
+      return code ? code.textContent : null;
+    }
+    return null;
+  }
+
+  function flashCopied(btn) {
+    if (!btn) return;
+    const prev = flashTimers.get(btn);
+    if (prev) clearTimeout(prev);
+    btn.classList.add("copied");
+    btn.innerHTML = ICON_CHECK;
+    flashTimers.set(btn, setTimeout(() => {
+      btn.classList.remove("copied");
+      btn.innerHTML = ICON_COPY;
+      flashTimers.delete(btn);
+    }, 1400));
   }
 
   // --- the menu ---
@@ -246,7 +278,24 @@ const Copy = (() => {
       return el;
     };
     const cancel = () => { if (hold) { clearTimeout(hold.timer); hold = null; } };
+    const codeBtnOf = (e) => {
+      const btn = e.target && e.target.closest && e.target.closest("[data-code-copy]");
+      return btn && root.contains(btn) ? btn : null;
+    };
+    const onCodeMouseDown = (e) => { if (codeBtnOf(e)) e.stopPropagation(); };
+    const onCodeClick = async (e) => {
+      const btn = codeBtnOf(e);
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+      closeMenu();
+      const text = extractCodeCopyText(btn);
+      if (text == null) return;
+      if (await copyText(text)) flashCopied(btn);
+    };
     const onDown = (e) => {
+      if (codeBtnOf(e)) { cancel(); e.stopPropagation(); return; }
       if (e.pointerType === "mouse") return; // a mouse opens it with the right button (contextmenu)
       const t = targetOf(e);
       if (!t || (partial && partial.el === t)) return; // in partial copy, a hold on it goes back to the phone's selection
@@ -259,6 +308,7 @@ const Copy = (() => {
     };
     const onMove = (e) => { if (hold && e.pointerId === hold.id && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > MOVE_PX) cancel(); };
     const onCtx = (e) => {
+      if (codeBtnOf(e)) { e.stopPropagation(); return; }
       const t = targetOf(e);
       if (!t || (partial && partial.el === t)) return;
       if (e.pointerType === "mouse" || !("pointerType" in e) || e.button === 2) {
@@ -302,6 +352,8 @@ const Copy = (() => {
     root.addEventListener("pointerleave", onLeave);
     root.addEventListener("scroll", hideHover, { passive: true });
 
+    root.addEventListener("mousedown", onCodeMouseDown);
+    root.addEventListener("click", onCodeClick);
     root.addEventListener("pointerdown", onDown);
     root.addEventListener("pointermove", onMove);
     root.addEventListener("pointerup", cancel);
@@ -316,6 +368,8 @@ const Copy = (() => {
         root.removeEventListener("scroll", hideHover);
         closeMenu();
         endPartial();
+        root.removeEventListener("mousedown", onCodeMouseDown);
+        root.removeEventListener("click", onCodeClick);
         root.removeEventListener("pointerdown", onDown);
         root.removeEventListener("pointermove", onMove);
         root.removeEventListener("pointerup", cancel);
@@ -325,5 +379,5 @@ const Copy = (() => {
     };
   }
 
-  return { mark, attach, write, notice, closeMenu, endPartial, _state: () => ({ menu: !!menu, partial: !!partial }) };
+  return { mark, attach, write, copyText, notice, closeMenu, endPartial, _state: () => ({ menu: !!menu, partial: !!partial }) };
 })();

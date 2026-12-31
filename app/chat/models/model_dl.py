@@ -343,6 +343,103 @@ def _write_json_atomic(p, d):
     os.replace(t, p)
 
 
+def _record_verified_file(f_rel, rec_entry):
+    """Persist a single verified file entry into hashcheck-<id>.json atomically."""
+    if not f_rel or not isinstance(rec_entry, dict):
+        return
+    hc = _hash_record()
+    hc.setdefault("files", {})[f_rel] = {
+        "bytes": int(rec_entry.get("bytes") or 0),
+        "mtime_ns": str(rec_entry.get("mtime_ns") or ""),
+        "sha256": str(rec_entry.get("sha256") or "").lower(),
+    }
+    hc["at"] = time.time()
+    _write_json_atomic(_hash_record_path(), hc)
+
+
+def _is_non_transient_dl_error(e):
+    """Return True for permanent/non-retryable download errors (auth, 404, revision, disk full, stop)."""
+    if isinstance(e, Stopped):
+        return True
+    if isinstance(e, OSError):
+        import errno as _errno
+        if getattr(e, "errno", None) == _errno.ENOSPC or getattr(e, "winerror", None) in (39, 112):
+            return True
+    name = type(e).__name__
+    if name in ("RepositoryNotFoundError", "GatedRepoError", "RevisionNotFoundError", "EntryNotFoundError", "BadRequestError"):
+        return True
+    code = getattr(getattr(e, "response", None), "status_code", None)
+    if code in (400, 401, 403, 404, 405, 410, 422):
+        return True
+    txt = str(e)
+    for tok in ("401 Client Error", "403 Client Error", "404 Client Error", " 401 ", " 403 ", " 404 "):
+        if tok in f" {txt} ":
+            return True
+    return False
+
+
+def _retry_delays():
+    raw = (os.environ.get("SYNC_DL_RETRY_DELAYS") or "").strip()
+    if raw:
+        try:
+            ds = tuple(max(0.0, float(x.strip())) for x in raw.split(",") if x.strip())
+            if ds:
+                return ds
+        except ValueError:
+            pass
+    return (3, 6, 12, 24, 30, 30)
+
+
+def _download_with_retry(hfh, filename, kw):
+    """Wrap hfh.hf_hub_download with transient network error retries (up to 6 attempts; polls stop_asked every 0.5s)."""
+    delays = _retry_delays()
+    max_attempts = len(delays)
+    for attempt in range(1, max_attempts + 1):
+        if stop_asked():
+            raise Stopped()
+        try:
+            res = hfh.hf_hub_download(filename=filename, **kw)
+            if S.get("message") and "再試行" in str(S.get("message")):
+                S["message"] = None
+            return res
+        except Stopped:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if _is_non_transient_dl_error(e) or attempt >= max_attempts:
+                raise
+            wait_s = delays[attempt - 1]
+            S["message"] = f"一時的な通信エラーのため {wait_s:g} 秒後に再試行します ({attempt}/{max_attempts}): {filename}"
+            S["speed_bps"] = None
+            S["eta_s"] = None
+            _samples.clear()
+            write(True)
+            end_t = time.time() + wait_s
+            while True:
+                if stop_asked():
+                    raise Stopped()
+                rem = end_t - time.time()
+                if rem <= 0:
+                    break
+                time.sleep(min(0.5, rem))
+
+
+def _cleanup_split_leftovers(parts, parts_manifest=None):
+    """Delete leftover split part files, their HF download cache entries, and temporary parts manifest."""
+    for p in (parts or ()):
+        pp = p["path"] if isinstance(p, dict) else str(p)
+        try:
+            os.remove(os.path.join(LOCAL, pp))
+        except OSError:
+            pass
+        _remove_hf_cache_for(pp)
+    if parts_manifest:
+        try:
+            os.remove(os.path.join(LOCAL, parts_manifest))
+        except OSError:
+            pass
+        _remove_hf_cache_for(parts_manifest)
+
+
 def recheck_same_size(files, sizes, revision, shas):
     """11/26（止めない形）: 空きが足りないと出たときだけ，「分からない」が大きさの合うファイル（手で写した物など）を，
     その場で sha256 で照らす．照らした結果は 1 ファイル終わるごとに hashcheck-<id>.json に残すので，途中で止めても
@@ -380,18 +477,220 @@ def recheck_same_size(files, sizes, revision, shas):
     return total
 
 
-def need_bytes(files, sizes, revision, shas):
-    """落とすのに要るバイト数（空きの見積もり）．分かっている物は 0，ほかは大きさ − 途中のファイルの分"""
+def _normalize_parts(raw_parts):
+    """Normalize split-part entries from catalog or *.parts.json into [{path, bytes, sha256}]."""
+    out = []
+    for it in (raw_parts or []):
+        if isinstance(it, str):
+            out.append({"path": it, "bytes": 0, "sha256": None})
+        elif isinstance(it, dict):
+            p = it.get("path") or it.get("filename") or it.get("file") or it.get("name")
+            if not p:
+                continue
+            b = int(it.get("bytes") or it.get("size") or it.get("size_bytes") or 0)
+            sha = it.get("sha256")
+            out.append({"path": str(p), "bytes": b, "sha256": str(sha).lower() if sha else None})
+    return out
+
+
+def _read_parts_manifest(manifest_path):
+    """Parse a *.parts.json manifest file -> (parts_list, total_bytes, full_sha256)."""
+    d = json.load(open(manifest_path, encoding="utf-8-sig"))
+    parts = _normalize_parts(d.get("parts"))
+    total_bytes = int(d.get("total_bytes") or d.get("bytes") or d.get("size") or sum(p["bytes"] for p in parts))
+    sha = d.get("sha256") or d.get("target_sha256") or d.get("full_sha256")
+    return parts, total_bytes, (str(sha).lower() if sha else None)
+
+
+def _part_disk_size(rel_path):
+    try:
+        return os.path.getsize(os.path.join(LOCAL, rel_path))
+    except OSError:
+        return -1
+
+
+def _remove_hf_cache_for(rel_path):
+    parts = rel_path.split("/")
+    meta = os.path.join(LOCAL, ".cache", "huggingface", "download", *parts) + ".metadata"
+    try:
+        os.remove(meta)
+    except OSError:
+        pass
+    import base64
+    d = os.path.join(LOCAL, ".cache", "huggingface", "download", *parts[:-1])
+    pre = base64.urlsafe_b64encode(hashlib.sha1((parts[-1] + ".metadata").encode()).digest()).decode() + "."
+    try:
+        for n in os.listdir(d):
+            if n.startswith(pre) and n.endswith(".incomplete"):
+                try:
+                    os.remove(os.path.join(d, n))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _split_need_bytes(f_entry, target_size, rev, sha):
+    """Disk bytes needed for a split-part target file (remaining part bytes + atomic .tmp concat buffer)."""
+    f = f_entry["path"]
+    if _known_current(f, target_size, rev, sha):
+        return 0
+    parts = _normalize_parts(f_entry.get("parts"))
+    if not parts and f_entry.get("parts_manifest"):
+        mp = os.path.join(LOCAL, f_entry["parts_manifest"])
+        if os.path.isfile(mp):
+            try:
+                parts, _, _ = _read_parts_manifest(mp)
+            except (OSError, ValueError):
+                parts = []
+    if not parts:
+        # Parts manifest not yet fetched: reserve full download + concat target size
+        return target_size * 2
+    parts_need = 0
+    for p in parts:
+        psz = p["bytes"]
+        if psz > 0 and _part_disk_size(p["path"]) == psz:
+            continue
+        parts_need += max(0, psz - _partial_bytes(p["path"]))
+    return parts_need + target_size
+
+
+def _concat_and_verify_parts(target_rel, parts, expected_bytes, expected_sha, parts_manifest=None):
+    """Stream-concatenate split parts into <target>.tmp, verify per-part & full SHA256, atomically replace, and clean up parts."""
+    target_path = os.path.join(LOCAL, target_rel)
+    tmp_path = target_path + ".tmp"
+    os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
+    total_expect = expected_bytes or sum(p["bytes"] for p in parts)
+    S.update(state="verifying", file=target_rel,
+             verify={"done_bytes": 0, "total_bytes": total_expect, "bad": [], "file": target_rel})
+    write(True)
+
+    full_h = hashlib.sha256()
+    written = 0
+    try:
+        with open(tmp_path, "wb") as out:
+            for p in parts:
+                ppath = os.path.join(LOCAL, p["path"])
+                if not os.path.isfile(ppath):
+                    fail(f"分割ファイルがありません: {p['path']}", 4)
+                if p["bytes"] > 0 and os.path.getsize(ppath) != p["bytes"]:
+                    try:
+                        os.remove(ppath)
+                    except OSError:
+                        pass
+                    _remove_hf_cache_for(p["path"])
+                    fail(f"分割ファイルの大きさが合いません: {p['path']}（消しました．再開で落とし直します）", 4)
+                ph = hashlib.sha256() if p.get("sha256") else None
+                with open(ppath, "rb", buffering=0) as inp:
+                    while True:
+                        buf = inp.read(8 << 20)
+                        if not buf:
+                            break
+                        out.write(buf)
+                        full_h.update(buf)
+                        if ph is not None:
+                            ph.update(buf)
+                        written += len(buf)
+                        S["verify"]["done_bytes"] = written
+                        write()
+                        if stop_asked():
+                            raise Stopped()
+                if ph is not None and ph.hexdigest() != p["sha256"]:
+                    try:
+                        os.remove(ppath)
+                    except OSError:
+                        pass
+                    _remove_hf_cache_for(p["path"])
+                    fail(f"分割ファイルの検査が合いませんでした: {p['path']}（消しました．再開で落とし直します）", 4)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    got_sha = full_h.hexdigest()
+    if expected_bytes and written != expected_bytes:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        fail(f"結合後の大きさが合いません: {target_rel}（期待 {expected_bytes} B、実際 {written} B）", 4)
+    if expected_sha and got_sha != str(expected_sha).lower():
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        for p in parts:
+            try:
+                os.remove(os.path.join(LOCAL, p["path"]))
+            except OSError:
+                pass
+            _remove_hf_cache_for(p["path"])
+        fail(f"結合後の検査（SHA256）が合いませんでした: {target_rel}（分割ファイルを消しました．再開で落とし直します）", 4)
+
+    _replace_retries = 12
+    _replace_delay = 0.25
+    try:
+        for _attempt in range(_replace_retries):
+            try:
+                os.replace(tmp_path, target_path)
+                break
+            except OSError as _re:
+                _werr = getattr(_re, "winerror", None)
+                _is_lock = isinstance(_re, PermissionError) or (_werr in (5, 32))
+                if not _is_lock or _attempt == _replace_retries - 1:
+                    raise
+                time.sleep(_replace_delay)
+                _replace_delay = min(2.0, _replace_delay * 2.0)
+    except BaseException as _e:
+        for _rm_try in range(4):
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                break
+            except OSError:
+                time.sleep(0.25)
+        if isinstance(_e, OSError):
+            fail(f"結合済みファイルを配置できませんでした（別ソフトが掴んでいる可能性があります）: {target_rel} ({_e})", 6)
+        raise
+    # Clean up part files, their HF download cache metadata, and temporary parts manifest
+    for p in parts:
+        try:
+            os.remove(os.path.join(LOCAL, p["path"]))
+        except OSError:
+            pass
+        _remove_hf_cache_for(p["path"])
+    if parts_manifest:
+        try:
+            os.remove(os.path.join(LOCAL, parts_manifest))
+        except OSError:
+            pass
+        _remove_hf_cache_for(parts_manifest)
+    st = os.stat(target_path)
+    return {"bytes": st.st_size, "mtime_ns": str(st.st_mtime_ns), "sha256": got_sha}
+
+
+def need_bytes(files, sizes, revision, shas, entries_by_path=None):
+    """落とすのに要るバイト数（空きの見積もり）．分かっている物は 0，ほかは大きさ − 途中のファイルの分．分割ファイルは結合用の一時分も含める"""
     n = 0
+    eb = entries_by_path or {}
     for f in files:
-        if not _known_current(f, sizes.get(f, -1), revision, shas.get(f)):
+        fe = eb.get(f) or {}
+        if fe.get("parts") or fe.get("parts_manifest"):
+            n += _split_need_bytes(fe, sizes.get(f, 0), revision, shas.get(f))
+        elif not _known_current(f, sizes.get(f, -1), revision, shas.get(f)):
             n += max(0, sizes.get(f, 0) - _partial_bytes(f))
     return n
 
 
-def verify(files, manifest, deletable=()):
+def verify(files, manifest, deletable=(), preverified=None):
     """MANIFEST.json の sha256 で確かめる．合わないファイルの名前を返す．消すのは deletable（今回ダウンロードした物）だけで，
     前から手元にあったファイルは消さない（11/15: 本人が作った pack の専門家のファイルを，検査のボタンで消さないため）"""
+    pv = preverified or {}
     total = sum(manifest[f]["bytes"] for f in files)
     S.update(state="verifying", verify={"done_bytes": 0, "total_bytes": total, "bad": [], "file": None})
     write(True)
@@ -412,9 +711,17 @@ def verify(files, manifest, deletable=()):
         if not want.get("sha256"):          # 11/15 app1115: 指紋の無いファイル（共通の部品の一部）は大きさだけ
             st = os.stat(p)
             rec[f] = {"bytes": st.st_size, "mtime_ns": str(st.st_mtime_ns)}
+            on(want["bytes"])
+            continue
+        st0 = os.stat(p)
+        pvr = pv.get(f)
+        if (pvr and pvr.get("bytes") == st0.st_size and str(pvr.get("mtime_ns")) == str(st0.st_mtime_ns)
+                and pvr.get("sha256") == str(want["sha256"]).lower()):
+            rec[f] = dict(pvr)
+            on(want["bytes"])
             continue
         got = sha256_of(p, on)
-        if got != want["sha256"]:
+        if got != str(want["sha256"]).lower():
             bad.append(f)
             if f not in deletable:
                 KEPT.append(f)
@@ -433,7 +740,29 @@ def verify(files, manifest, deletable=()):
     return bad, rec
 
 
+def move_unfinished():
+    """12/19 エンジン 3（0.3.0 P3c．design-0300\\move-lock-table-e3.md の表 2 の 2）: データの置き場の移動が済んでいないか．状態のファイルの
+    置き場（--verified-dir か --status のフォルダー＝models-state）の move.json を，起動の道具の sync_move.active と同じ決まりで読む
+    （copying・switching・cleaning，120 秒以内の checking，あるのに読めない）"""
+    p = os.path.join(A.verified_dir or os.path.dirname(os.path.abspath(A.status)), "move.json")
+    if not os.path.exists(p):
+        return False
+    try:
+        with open(p, encoding="utf-8-sig") as f:
+            j = json.load(f)
+    except (OSError, ValueError):
+        return True
+    if not isinstance(j, dict):
+        return j is None
+    st = j.get("state")
+    if st == "checking":
+        return time.time() - float(j.get("started_at") or 0) <= 120
+    return st in ("copying", "switching", "cleaning")
+
+
 def main():
+    if move_unfinished():      # 移している最中の置き場には書かない（中継が先に断る．ここは手で流した時・古い中継の時のため）
+        fail("データの置き場を移しています（終わってからやり直してください）")
     if M is None:
         fail(f"一覧に {A.id} がありません")
     if not LOCAL:
@@ -442,11 +771,22 @@ def main():
     write(True)
     os.makedirs(LOCAL, exist_ok=True)
     files = [f["path"] for f in M["files"]]
+    entries_by_path = {f["path"]: f for f in M["files"]}
     if A.only:
         files = [f for f in files if f in A.only] or list(A.only)
     sizes = {f["path"]: f["bytes"] for f in M["files"]}
+    # Addendum #2: Clean any stale <target>.tmp left by a killed/power-cut split concat BEFORE disk-space check!
+    if not A.verify_only:
+        for _tf in files:
+            _tmp_stale = os.path.join(LOCAL, _tf) + ".tmp"
+            if os.path.isfile(_tmp_stale):
+                try:
+                    os.remove(_tmp_stale)
+                except OSError:
+                    pass
     # 始める前から大きさどおりにあったファイル（今回のダウンロードでは触らない物）
     pre = {f for f in files if os.path.exists(os.path.join(LOCAL, f)) and os.path.getsize(os.path.join(LOCAL, f)) == sizes.get(f, -1)}
+    preverified = {}   # 分割結合の途中で全バイトの sha256 を照合済みのファイル（後の verify で再読込を省く）
 
     if not A.verify_only:
         try:
@@ -465,15 +805,16 @@ def main():
         total = sum(sizes.get(f, 0) for f in files)
         rev = hf.get("revision") or ""
         shas = {f["path"]: f.get("sha256") for f in M["files"]}
-        need = need_bytes(files, sizes, rev, shas)
+        need = need_bytes(files, sizes, rev, shas, entries_by_path)
         free = shutil.disk_usage(LOCAL).free
         if free < need + 2 * GIB:
             # 11/26（止めない形）: 足りないと出たときだけ，大きさの合うファイルをその場で照らして数え直す．pack は一覧に
             # sha256 が無いので，先に MANIFEST.json（小さい．いつも最初に落とす物）を落として，その sha256 で照らす
             if "MANIFEST.json" in files and not all(shas.get(f) for f in files if f != "MANIFEST.json"):
                 try:
-                    hfh.hf_hub_download(filename="MANIFEST.json", **kw)
-                    mf = json.load(open(os.path.join(LOCAL, "MANIFEST.json"), encoding="utf-8")).get("files") or {}
+                    _download_with_retry(hfh, "MANIFEST.json", kw)
+                    with open(os.path.join(LOCAL, "MANIFEST.json"), encoding="utf-8") as _mfh:
+                        mf = json.load(_mfh).get("files") or {}
                     for f in files:
                         if not shas.get(f) and (mf.get(f) or {}).get("sha256") and mf[f].get("bytes") == sizes.get(f):
                             shas[f] = mf[f]["sha256"]
@@ -482,7 +823,7 @@ def main():
                 except Exception as e:     # noqa: BLE001  つながらない・読めない: 照らせないまま，下の決まりで断る
                     print(f"[model_dl] MANIFEST.json for the space check: {explain(e)}", flush=True)
             if recheck_same_size(files, sizes, rev, shas):
-                need = need_bytes(files, sizes, rev, shas)
+                need = need_bytes(files, sizes, rev, shas, entries_by_path)
                 S.update(verify=None)
             if free < need + 2 * GIB:
                 fail(f"置き場のドライブの空きが足りません（要 {need / GIB + 2:.1f} GiB、空き {free / GIB:.1f} GiB）", 3)
@@ -493,11 +834,109 @@ def main():
         for i, f in enumerate(order):
             if stop_asked():
                 raise Stopped()
+            fe = entries_by_path.get(f) or {}
+            is_split = bool(fe.get("parts") or fe.get("parts_manifest"))
+            if is_split:
+                parts_cat = _normalize_parts(fe.get("parts"))
+                pm_rel = fe.get("parts_manifest")
+                want_sha_pre = shas.get(f)
+                if not want_sha_pre and os.path.isfile(os.path.join(LOCAL, "MANIFEST.json")):
+                    try:
+                        with open(os.path.join(LOCAL, "MANIFEST.json"), encoding="utf-8") as _mfh:
+                            mf_f = (json.load(_mfh).get("files") or {}).get(f) or {}
+                        if mf_f.get("sha256") and (not sizes.get(f) or mf_f.get("bytes") == sizes.get(f)):
+                            want_sha_pre = mf_f["sha256"]
+                            shas[f] = want_sha_pre
+                    except (OSError, ValueError):
+                        pass
+                # Addendum #3: If target file ALREADY exists on disk with exact size, verify in-place BEFORE downloading any split parts!
+                target_disk = os.path.join(LOCAL, f)
+                if (not _known_current(f, sizes.get(f, -1), rev, want_sha_pre)
+                        and want_sha_pre and os.path.isfile(target_disk) and os.path.getsize(target_disk) == sizes.get(f, -1)):
+                    recheck_same_size([f], sizes, rev, {f: want_sha_pre})
+                    S.update(state="downloading", verify=None)
+                if _known_current(f, sizes.get(f, -1), rev, want_sha_pre):
+                    _cleanup_split_leftovers(parts_cat, pm_rel)
+                    _hc_entry = (_hash_record().get("files") or {}).get(f)
+                    if _hc_entry and want_sha_pre and _hc_entry.get("sha256") == str(want_sha_pre).lower():
+                        preverified[f] = dict(_hc_entry)
+                    _samples.clear()
+                    CUR["base"] += sizes.get(f, 0)
+                    CUR["file_n"] = 0
+                    S.update(files_done=i + 1, done_bytes=CUR["base"], speed_bps=None, eta_s=None)
+                    write(True)
+                    continue
+                parts = list(parts_cat)
+                pm_sha = None
+                pm_total = 0
+                if not parts and pm_rel:
+                    try:
+                        S["file"] = pm_rel
+                        write(True)
+                        _download_with_retry(hfh, pm_rel, kw)
+                        parts, pm_total, pm_sha = _read_parts_manifest(os.path.join(LOCAL, pm_rel))
+                    except Stopped:
+                        raise
+                    except Exception as e:  # noqa: BLE001  parts.json が無いリポは通常の単体ファイル取得へフォールバック
+                        if type(e).__name__ == "EntryNotFoundError" or "404" in str(e):
+                            parts = []
+                        else:
+                            import traceback
+                            traceback.print_exc()
+                            fail(explain(e))
+                if parts:
+                    # 結合時の期待 SHA256（catalog -> parts.json -> MANIFEST.json の順で解決）
+                    want_sha = shas.get(f) or pm_sha
+                    if not want_sha and os.path.isfile(os.path.join(LOCAL, "MANIFEST.json")):
+                        try:
+                            with open(os.path.join(LOCAL, "MANIFEST.json"), encoding="utf-8") as _mfh:
+                                mf_f = (json.load(_mfh).get("files") or {}).get(f) or {}
+                            want_sha = mf_f.get("sha256")
+                        except (OSError, ValueError):
+                            pass
+                    want_bytes = sizes.get(f) or pm_total or sum(p["bytes"] for p in parts)
+                    part_base_start = CUR["base"]
+                    for p in parts:
+                        if stop_asked():
+                            raise Stopped()
+                        S["file"] = p["path"]
+                        CUR["file_n"] = 0
+                        p_disk = os.path.join(LOCAL, p["path"])
+                        part_cached = bool(p["bytes"] > 0 and os.path.isfile(p_disk) and os.path.getsize(p_disk) == p["bytes"])
+                        write(True)
+                        try:
+                            _download_with_retry(hfh, p["path"], kw)
+                        except Stopped:
+                            raise
+                        except Exception as e:  # noqa: BLE001
+                            import traceback
+                            traceback.print_exc()
+                            fail(explain(e))
+                        psz = p["bytes"] or os.path.getsize(p_disk)
+                        CUR["base"] += psz
+                        CUR["file_n"] = 0
+                        S["done_bytes"] = min(S["total_bytes"], CUR["base"])
+                        if part_cached:
+                            _samples.clear()
+                        else:
+                            account(S["done_bytes"])
+                        write(True)
+                    rec_joined = _concat_and_verify_parts(f, parts, want_bytes, want_sha, parts_manifest=pm_rel)
+                    preverified[f] = rec_joined
+                    # Addendum #3: Persist verified hash immediately after concat+replace so crash before final verify never re-downloads 60 GB!
+                    _record_verified_file(f, rec_joined)
+                    _samples.clear()
+                    CUR["base"] = part_base_start + sizes.get(f, rec_joined["bytes"])
+                    CUR["file_n"] = 0
+                    S.update(state="downloading", files_done=i + 1, done_bytes=CUR["base"], verify=None)
+                    write(True)
+                    continue
             S["file"] = f
             CUR["file_n"] = 0
+            f_cached = _known_current(f, sizes.get(f, -1), rev, shas.get(f))
             write(True)
             try:
-                hfh.hf_hub_download(filename=f, **kw)
+                _download_with_retry(hfh, f, kw)
             except Stopped:
                 raise
             except Exception as e:     # noqa: BLE001  画面に 1 行で出す（詳しくは標準出力＝中継の記録へ）
@@ -507,14 +946,17 @@ def main():
             CUR["base"] += sizes.get(f, os.path.getsize(os.path.join(LOCAL, f)))
             CUR["file_n"] = 0
             S.update(files_done=i + 1, done_bytes=CUR["base"])
-            account(CUR["base"])
+            if f_cached:
+                _samples.clear()
+            else:
+                account(CUR["base"])
             write(True)
 
     mpath = os.path.join(LOCAL, "MANIFEST.json")
     if not any(f["path"] == "MANIFEST.json" for f in M["files"]):
         # 11/15 app1115: MANIFEST.json の無い物（共通の部品）は，一覧の大きさと sha256 で確かめる
         manifest = {f["path"]: {"bytes": f["bytes"], "sha256": f.get("sha256")} for f in M["files"]}
-        bad, rec = verify(files, manifest, deletable=set() if A.verify_only else {f for f in files if f not in pre})
+        bad, rec = verify(files, manifest, deletable=set() if A.verify_only else {f for f in files if f not in pre}, preverified=preverified)
         out = {"id": A.id, "local_dir": os.path.abspath(LOCAL), "at": time.time(), "ok": not bad and not A.only,
                "partial": bool(A.only), "bad": bad, "files": rec,
                "revision": (M.get("hf") or {}).get("revision") or ""}   # 11/26: どの版で確かめたか
@@ -535,7 +977,7 @@ def main():
     wrong = [f for f in check if f in sizes and sizes[f] != manifest[f]["bytes"]]
     if wrong:
         fail(f"一覧と MANIFEST.json で大きさが違います: {', '.join(wrong)}（一覧を新しくしてください）")
-    bad, rec = verify(check, manifest, deletable=set() if A.verify_only else {f for f in check if f not in pre})
+    bad, rec = verify(check, manifest, deletable=set() if A.verify_only else {f for f in check if f not in pre}, preverified=preverified)
     st = os.stat(mpath)
     rec["MANIFEST.json"] = {"bytes": st.st_size, "mtime_ns": str(st.st_mtime_ns)}
     out = {"id": A.id, "local_dir": os.path.abspath(LOCAL), "at": time.time(), "ok": not bad and not A.only,

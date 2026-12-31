@@ -85,6 +85,33 @@ def min_vram_gib():
     return VRAM_ENGINE_GIB + RESERVE_FLOOR_MIB / 1024 + MIN_SLOTS * SLOT_MIB / 1024
 
 
+# 12/27 エンジン 3（0.3.0）: 「小さい VRAM の型」．上の線（約 7.04 GiB）は Sync の幹と MTP の量から出した物で，幹の小さい Melc v2 には大きすぎる．
+# 線は残す（GPU の選びと，線以上の PC の設定は前と同じ）．線に届かない PC だけを別の型にする．通すかどうかは，エンジンの部品の印
+# （component.json の cuda_archs・min_vram_gib．sync_env.low_vram）と，一覧の行の vram_min_gib（pack の性質）が決める
+NOSEAT_VRAM_GIB = 5.5         # これ未満（4 GB のカード）は専門家を VRAM に置かない型．エンジンの low_vram_rules.hpp の kLowVram4GiB と同じ線
+LOW_KEEP_GIB = 0.79           # 小さい型の席の見込みから引く分: WDDM の床 640 MiB（kWddmFloor6To8GMib）＋席の後に取る約 170 MiB【計算: 記録の 282 − 117】
+LOW_SEATS_MIN_GIB = 0.25      # 見込みがこれ未満なら席なしと見る
+
+
+def is_low_vram(total_gib):
+    """VRAM の総量（GiB）が分かっていて，上の線に届かない PC か（分からない時は False＝前と同じ扱い）"""
+    try:
+        return 0 < float(total_gib or 0) < min_vram_gib()
+    except (TypeError, ValueError):
+        return False
+
+
+def tail_skip_off(total_gib):
+    """専門家を VRAM に置かない PC か．tail skip は VRAM に無い専門家だけを飛ばすので，ここでは選ばれた専門家の多くを毎回捨てる → 使わない"""
+    return is_low_vram(total_gib) and float(total_gib) < NOSEAT_VRAM_GIB
+
+
+def low_seats_gib(vram_free_gib, base_gib):
+    """小さい型の席の見込み（GiB）．base＝席の外の VRAM（一覧の行の vram_base_gib．MTP なし．無ければ VRAM_ENGINE_GIB）"""
+    s = float(vram_free_gib or 0) - float(base_gib or VRAM_ENGINE_GIB) - LOW_KEEP_GIB
+    return s if s >= LOW_SEATS_MIN_GIB else 0.0
+
+
 PACKS = [   # 専門家の大きさ（GiB）．名前は配る名前
     {"id": "sync-l", "name": "Sync-L", "experts_gib": 42.19},   # 11/30（本人の決め 02:02 の 7）: Sync-L（SL3．一覧では pending のまま）
     {"id": "sync-m", "name": "Sync-M", "experts_gib": 30.08},
@@ -148,7 +175,7 @@ def nvidia():
     q = ("name,memory.total,memory.used,memory.free,clocks.gr,power.draw,power.limit,temperature.gpu,"
          "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,display_active,display_mode,driver_version,utilization.gpu")
     try:
-        o = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=30).stdout
+        o = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
     except Exception:
         return []
     out = []
@@ -172,7 +199,7 @@ def ssd_probe(pack, n=96, seed=1):
     """専門家のファイルを，OS の控えを通さずに（FILE_FLAG_NO_BUFFERING），1 件 1.25 MiB で n 回，ばらばらの場所から読む．
     1 件ずつ（待ち行列 1）の時間の中央値・90% 点と，8 件同時の速さ（GB/s）を返す．エンジンの冷たい読みと同じ読み方の物差し．"""
     path = None
-    for nm in ("experts.v2.bin", "experts.bin"):
+    for nm in ("experts.v3.bin", "experts.v2.bin", "experts.bin"):
         p = os.path.join(pack, nm)
         if os.path.exists(p):
             path = p
@@ -263,6 +290,27 @@ def sync_m_advice(d, seats_seen=None):
     return lines
 
 
+_DISCRETE_INTEL_ARC_RE = re.compile(r"\bArc(?:\(TM\))?\s+(?:Pro\s+)?[AB]\d{3}\b", re.I)
+_IGPU_NAME_RE = re.compile(
+    r"Radeon(?:\(TM\))?\s+Graphics"
+    r"|AMD\s+Radeon(?:\(TM\))?\s+(?:\d{3}M|80[456]0S)\b"
+    r"|Vega\s+\d+\s+Graphics"
+    r"|Intel(?:\(R\))?.*(?:Arc|UHD|Iris|HD|\s)Graphics"
+    r"|Intel(?:\(R\))?\s+Arc(?:\(TM\))?\s+1[34]0[VT]\s+GPU\b",
+    re.I,
+)
+
+
+def is_igpu_name(name):
+    """Return True if a display adapter name looks like an integrated GPU (Intel HD/UHD/Iris/Meteor-Lunar-Arrow Lake
+    'Intel(R) Graphics' / integrated 'Intel(R) Arc(TM) Graphics' / 'Arc 130V/140V/130T/140T', or AMD Radeon iGPU),
+    excluding discrete Intel Arc A/B-series dGPUs."""
+    s = str(name or "").strip()
+    if not s or _DISCRETE_INTEL_ARC_RE.search(s):
+        return False
+    return bool(_IGPU_NAME_RE.search(s))
+
+
 def preflight(pack_dir=None, do_ssd=True, amd_name=None):
     # 11/26（レビュー #15）: amd_name（計算に使う Radeon の名前．sync doctor が渡す）があれば，nvidia-smi の GPU（画面用の NVIDIA など）の値で
     # 席・予約・画面・PCIe の幅の見立てを作らず，固定の上限もその Radeon の DXGI の値で出す
@@ -313,7 +361,7 @@ def preflight(pack_dir=None, do_ssd=True, amd_name=None):
     d["gpus"] = gp
     d["video_adapters"] = p.get("video")
     names = [(v.get("name") or "") for v in p.get("video") or []]
-    d["igpu_present"] = any(re.search(r"Radeon\(TM\) Graphics|Intel\(R\).*(UHD|Iris|HD) Graphics|AMD Radeon Graphics", n) for n in names)
+    d["igpu_present"] = any(is_igpu_name(n) for n in names)
     d["hags"] = {2: "on", 1: "off"}.get(p.get("hags"), "不明")
     d["power_plan"] = p.get("power_plan")
     apps = []

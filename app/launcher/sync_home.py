@@ -39,11 +39,99 @@ def path(*p):
 APP = os.path.dirname(HERE)
 
 
+def engines_places(app=None):
+    """12/19 エンジン 3（0.3.0 P3b）: GPU 別のエンジンの部品（engine-<…>）のある置き場．入れた先の記録（<入れた先>\\state\\state.json）の engines_dir，
+    無ければ入れた先の app（今までどおり）．配布の道具が移している最中（記録に印 engines_move がある）は，移す先 → 元 の順の 2 つ
+    （付け替えの途中は，部品がどちらにもありうる．エンジン 2 の 14:35 の小 1）．書くのは配布の道具だけ（engines -MoveTo）"""
+    app = os.path.abspath(app or APP)
+    try:
+        with open(os.path.join(os.path.dirname(app), "state", "state.json"), encoding="utf-8-sig") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return [app]
+    if not isinstance(st, dict):
+        return [app]
+    mv = st.get("engines_move")
+    if isinstance(mv, dict) and mv.get("to") and mv.get("from"):
+        return [os.path.abspath(str(mv["to"])), os.path.abspath(str(mv["from"]))]
+    d = st.get("engines_dir")
+    return [os.path.abspath(str(d))] if d else [app]
+
+
+def engine_part_dir(name, app=None):
+    """エンジンの部品 name のフォルダー（在る方．どこにも無ければ，置き場の 1 つ目の下の名前）"""
+    ps = engines_places(app)
+    for p in ps:
+        if os.path.isdir(os.path.join(p, name)):
+            return os.path.join(p, name)
+    return os.path.join(ps[0], name)
+
+
+def vulkan_engine(shape=None, family=None, app=None, exe_suffix=None):
+    """12/30 0.3.0 Option 1 Vulkan resolver (Windows .exe and Linux binaries):
+    Locates the shipping Vulkan binary under <app>/engine/vulkan/{melc,sync,balt}/ (or component engine-vulkan*):
+      - Balt (shape='m5n' or family='balt*'):   vulkan/balt/strata-m5n-vulkan[.exe]
+      - Melc (shape='q4_lite' or family='melc*'): vulkan/melc/strata_vulkan[.exe]
+      - Sync (default / 'flash_next' / 'sync*'):  vulkan/sync/strata_vulkan[.exe]
+    Returns {'engine_exe', 'engine_lib_dirs', 'vision_exe', 'backend': 'vulkan'} when present on disk, else None."""
+    root_app = os.path.abspath(app or APP)
+    x = X if exe_suffix is None else str(exe_suffix)
+    sh = str(shape or "").strip().lower()
+    fam = str(family or "").strip().lower()
+    vk_root = os.path.join(root_app, "engine", "vulkan")
+    if sh == "m5n" or fam.startswith("balt"):
+        part_dir = engine_part_dir("engine-vulkan-m5n", root_app)
+        cands = [
+            os.path.join(vk_root, "balt", "strata-m5n-vulkan" + x),
+            os.path.join(vk_root, "balt", "strata" + x),
+            os.path.join(part_dir, "bin", "strata-m5n-vulkan" + x),
+            os.path.join(part_dir, "bin", "strata" + x),
+            os.path.join(vk_root, "strata-m5n-vulkan" + x),
+        ]
+    elif sh == "q4_lite" or fam.startswith("melc"):
+        part_dir = engine_part_dir("engine-vulkan-q4_lite", root_app)
+        base_part = engine_part_dir("engine-vulkan", root_app)
+        cands = [
+            os.path.join(vk_root, "melc", "strata_vulkan" + x),
+            os.path.join(vk_root, "melc", "strata" + x),
+            os.path.join(part_dir, "bin", "strata_vulkan" + x),
+            os.path.join(part_dir, "bin", "strata" + x),
+            os.path.join(vk_root, "strata_vulkan" + x),
+            os.path.join(base_part, "bin", "strata_vulkan" + x),
+        ]
+    else:
+        part_dir = engine_part_dir("engine-vulkan", root_app)
+        cands = [
+            os.path.join(vk_root, "sync", "strata_vulkan" + x),
+            os.path.join(vk_root, "sync", "strata" + x),
+            os.path.join(part_dir, "bin", "strata_vulkan" + x),
+            os.path.join(part_dir, "bin", "strata" + x),
+            os.path.join(vk_root, "strata_vulkan" + x),
+        ]
+    exe = next((p for p in cands if p and os.path.isfile(p)), None)
+    if not exe:
+        return None
+    bin_ = os.path.dirname(os.path.abspath(exe))
+    vis_cands = [
+        os.path.join(bin_, "strata-vision" + x),
+        os.path.join(vk_root, "strata-vision" + x),
+        os.path.join(root_app, "engine", "bin", "strata-vision" + x),
+    ]
+    vis = next((v for v in vis_cands if os.path.isfile(v)), None)
+    return {
+        "engine_exe": os.path.normpath(exe),
+        "engine_lib_dirs": [os.path.normpath(bin_)],
+        "vision_exe": os.path.normpath(vis) if vis else None,
+        "backend": "vulkan",
+    }
+
+
 def _installed():
     """入れた先の並び（<app>\\launcher\\ とその隣の部品）か"""
     return os.path.basename(HERE).lower() == "launcher" and (
         os.path.isfile(os.path.join(APP, "chat", "server.mjs")) or os.path.isdir(os.path.join(APP, "engine", "serve"))
-        or any(os.path.isfile(os.path.join(APP, d, "bin", "strata" + X)) for d in os.listdir(APP) if d.startswith("engine")))
+        or any(os.path.isfile(os.path.join(APP, d, "bin", "strata" + X)) for d in os.listdir(APP) if d.startswith("engine"))
+        or any(os.path.isfile(os.path.join(p, d, "bin", "strata" + X)) for p in engines_places() if os.path.isdir(p) for d in os.listdir(p) if d.startswith("engine-")))     # P3b
 
 
 def _layout():
@@ -60,11 +148,19 @@ def _layout():
             kind = sync_env.check()["engine"]
         except Exception:
             kind = None
-        bin_ = j(f"engine-{kind}", "bin") if kind and os.path.isfile(j(f"engine-{kind}", "bin", "strata" + X)) else j("engine", "bin")
-        vis = os.path.join(bin_, "strata-vision" + X)
+        _vk_base = vulkan_engine(shape=None, family="sync", app=APP) if kind == "vulkan" else None
+        if _vk_base:
+            bin_ = os.path.dirname(_vk_base["engine_exe"])
+            _eng_exe = _vk_base["engine_exe"]
+            vis = _vk_base.get("vision_exe") or os.path.join(bin_, "strata-vision" + X)
+        else:
+            _eb = os.path.join(engine_part_dir(f"engine-{kind}"), "bin") if kind else None      # P3b: エンジンの部品は，記録の指す置き場（入れた先の外もある）
+            bin_ = _eb if _eb and os.path.isfile(os.path.join(_eb, "strata" + X)) else j("engine", "bin")
+            _eng_exe = os.path.join(bin_, "strata" + X)
+            vis = os.path.join(bin_, "strata-vision" + X)
         py = j("python", "python.exe") if OS.IS_WIN else j("python", "bin", "python3")     # Linux の同梱の Python は python-build-standalone の並び
         return {"kind": "installed", "python": py, "server_py": j("engine", "serve", "serve", "server.py"),
-                "engine_exe": os.path.join(bin_, "strata" + X),
+                "engine_exe": _eng_exe,
                 # 12/12 (handoff-1212 §1 D): + bin/rocm/lib - the Linux HIP engines keep ROCm there (libhipblas.so.3 ...) and their RUNPATH is only
                 # $ORIGIN and the build PC's path, so without it the engine did not start (12:17, the integrated Radeon check).  Windows has
                 # rocm/bin only (no rocm/lib): nothing changes there.  serve puts these at the head of LD_LIBRARY_PATH (PATH on Windows)
@@ -169,6 +265,10 @@ SCHEMA = {
     # 11/20 0.1.3（本人の決定．GitHub Issue #5）: 画面の言語．会話の画面で選んだ物を画面が残し，窓の部品（Tauri）が読む．auto は OS の言語
     "ui_lang":          ("画面の言語 auto・en・ja・zh（会話の画面で選んだ物．窓の部品が読む．auto は OS の言語）", _choice("auto", "en", "ja", "zh"), "auto"),
     "refusal_reduction": ("拒否を減らす（無検閲・試験的）on か off（既定）．書かせた内容は使う人の責任", _choice("on", "off"), "off"),
+    # 12/19 エンジン 3（本人 12/19 10:10 の決め．管理 10:13）: ウェブ検索（RustXNG）の検索先の組．standard＝RustXNG の既定（今まで）．full は
+    # RustXNG の full の組（検索先が増える．中身は RustXNG の説明書）．差し込みが run\rustxng-profile.json を検索のたびに読むので，
+    # 次の検索から効く（dsh は起こし直さない）．8888 に利用者の RustXNG がいる時は，その RustXNG の設定のまま（効かない）
+    "search_profile":   ("ウェブ検索（RustXNG）の検索先 standard（既定．基本的な検索先）か full（より多くの検索先．利用は自己責任）．次の検索から効く．自分で動かしている RustXNG には効かない", _choice("standard", "full"), "standard"),
     "expert_learning":  ("専門家の並びをこの PC の会話で学習して保存する on か off（既定）", _choice("on", "off"), "off"),
     # 11/22 0.1.5 候補（本人の決定．GitHub Issue #2）: エンジンの PCIe の受け渡しの方式（--pcie-mode）．auto は起動の道具の表 PCIE_MODE_AUTO で決める
     # （11/23 本人の決定 17:0x．C4: Windows の Radeon は kernel，ほかの GPU は雛形の dma．11/24 9:0x: Linux の Radeon も kernel）．kernel は窓の中の写しのカーネルで RAM の専門家を読む（上流の既定．SDMA・ホストの関数を使わない）
@@ -202,9 +302,11 @@ SCHEMA = {
     "sessions_max_gib": ("会話のキャッシュの合計の上限 GiB（auto: 20 と，そのドライブの空き＋キャッシュの 1 割の小さい方（最低 2）．今ある一番大きいキャッシュの 6 本分まではそれより広げる．ただしドライブの空きを 10 GiB は残す）", _num(1, 4096), None),
     # 12/04 エンジン 3（長文脈の型．管理の決め 17:27 の E・17:31 の 5〜7）: Melc-L（形のあるモデル）だけの 100 万語の型．既定は切（起動時に K/V の
     # 約 8 GiB を RAM に固定し，索引の鍵 約 1.25 GiB を VRAM に置くので，日常の速さを落とさないよう opt-in．エンジン 1 の 17:27 の見立て）
-    "long_context":     ("長い文脈（100 万語．Melc-L だけ）on か off（既定）．on は起動が遅くなり，RAM を約 8 GiB 多く使う", _choice("on", "off"), "off"),
+    "long_context":     ("長い文脈（100 万語．Melc-L・Balt だけ）on か off（既定）．on は起動が遅くなり，RAM を約 8 GiB 多く使う", _choice("on", "off"), "off"),
     # 12/04（管理の決め 17:31 の 6）: 262,144 語を超えた会話のキャッシュ（1 本 約 10 GB）．off（既定）＝保存しない，one＝1 本だけ（新しい物を残す）
     "long_sessions":    ("長い会話（262,144 語を超える）のキャッシュ．off（既定．保存しない）か one（1 本だけ保存．1 本 約 10 GB）", _choice("off", "one"), "off"),
+    # 12/22 GH#26: マルチエージェント切替時の RAM 会話キャッシュ優先設定（auto＝RAM 優先＋追い出し/再起動時のみ SSD，ssd＝従来どおり毎回 SSD，ram-only＝切替時の SSD 書込 0）
+    "session_cache_mode": ("会話の切り替えキャッシュ．auto（既定．エンジンの RAM 会話キャッシュを優先し，SSD 書き込みを最小化．RAM の余裕が少ない PC では SSD だけに置く）・ssd（毎回 SSD に保存．エンジンの RAM の控えは次の起動から切）・ram-only（切替時は SSD に書かない）", _choice("auto", "ssd", "ram-only"), "auto"),
     # 12/07 エンジン 3（画面と CLI の一致．本人の GO 11:21）・12/08（draft-guard-cc-1208．単語の守りも既定を入に）: 言語混在防止（serve の
     # script_guard.py）．auto.json へは cli_settings.guard_config が書く．エンジンが持たない時は効かない（画面は出さない）．文は下書き
     "script_guard":     ("言語混在防止（返事を頼みの文字の体系にそろえる．日本語の返事に混ざる簡体字などを抑える）auto（既定．入）か off．次の起動から効く", _choice("auto", "off"), "auto"),
@@ -232,9 +334,27 @@ def settings_raw():
     return {k: d.get(k, "auto") for k in SCHEMA}
 
 
+def _moving(strict=False):
+    """12/19 エンジン 3（0.3.0 P3a）: データの置き場の移動が済んでいないか（sync_move.why_not の "write"．日誌が読めない時も True）．
+    sync_move が無い・調べられない時は strict の値（キャッシュを消す側は True＝消さない，ほかは False＝今までどおり動く）"""
+    try:
+        import sync_move
+        return bool(sync_move.why_not("write", os.path.dirname(path("models-state", "x")), os.path.dirname(path("run", "x")), _proc_created))
+    except Exception:          # noqa: BLE001
+        return strict
+
+
 def settings_set(name, value):
     if name not in SCHEMA:
         raise KeyError(f"そういう設定はありません: {name}（あるのは {', '.join(SCHEMA)}）")
+    if name in ("models_dir", "sessions_dir") and _moving():      # P3a 表 2 の 7: 置き場の指し先は，移動が切り替える
+        raise ValueError("データの置き場を移している間は，models_dir と sessions_dir を変えられません（sync models move --resume か --abort）")
+    if name in ("models_dir", "sessions_dir"):      # P3b-l（エンジン 2 の 13:39 の小）: 手で変えた後は，済んだ移動の「設定の直し」を止める
+        try:
+            import sync_move
+            sync_move.note_settings_by_hand(os.path.dirname(path("models-state", "x")))
+        except Exception:          # noqa: BLE001
+            pass
     d = _settings_file()      # 11/15 S2: 知らない項目（ほかの係が足した物）も消さずに書き戻す
     for k in SCHEMA:
         d.setdefault(k, "auto")
@@ -245,6 +365,9 @@ def settings_set(name, value):
             d[name] = SCHEMA[name][1](value)
         except ValueError as e:
             raise ValueError(f"{name} は {e}") from None
+    if name == "search_profile":      # 12/19: 差し込みが次の検索で読むファイルを先に書く（起こし直さずに効く）．届かない設定は保存しない
+        if write_search_profile(d[name]) != ("full" if d[name] == "full" else "standard"):
+            raise ValueError("search_profile を保存できませんでした（検索の部品が読むファイル run\\rustxng-profile.json に書けません）．設定は前のままです")
     p = os.path.join(home(), "settings.json")
     tmp = p + ".tmp"
     json.dump(d, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
@@ -394,6 +517,8 @@ def clean_session_tmps(s, say=print, now=None):
     """控えの置き場の，エンジンの書きかけ（SESSION_TMP_RE）で 1 時間以上古い物を消す．エンジンが待ち受けている間は何もしない
     （書いている最中の物に触れない．止めた後の sync down と，次の起動の前に片付く）．中継の小さな *.tmp（index.json.tmp など．名前が
     「.」で始まらない）と控え（*.bin）には触れない．戻り値は (消した数, 消した大きさ GiB)"""
+    if _moving(True):      # P3a 表 2 の 15: 移している最中のキャッシュの置き場では何も消さない（調べられない時も消さない）
+        return 0, 0.0
     try:
         if listening(s["api_port"]):
             return 0, 0.0
@@ -427,6 +552,8 @@ def prune_sessions(s, say=print, keep_newest=1):
     ドライブの空きが少なければ，上限を「空き＋控え−LOW_FREE_GIB」までに下げる（空きが LOW_FREE_GIB に戻る分だけ消す）．
     12/09 エンジン 3: 前はこの時の上限を 0 にしていて，空き 9.56 GiB・控え 10 本 9.96 GiB の日常で，残せた 9.5 GiB を含めて全部を消した
     （12/09 22:24 の sync down --all）．中継の index.json は，中継が起きたときに無いファイルを外す"""
+    if _moving(True):      # P3a 表 2 の 15（呼ぶ所＝会話の中継を起こす前・止めた後の全部に，ここ 1 か所で効く）: 何も消さない（調べられない時も）
+        return 0
     clean_session_tmps(s, say)     # 0.2.1 #10: 先に書きかけの残りを消す（空きが戻るので，下の上限が控えを余計に消さない）
     c = sessions_caps(s)
     d, cap = c["dir"], c["cap"]
@@ -470,12 +597,14 @@ def engine_gpu_if_amd():
 # ------------------------------------------------------------------ 11/15: PC のスペックと推奨の tail skip
 def spec():
     """RAM・VRAM・GPU・CPU．決め方は中継（server.mjs の /m/spec）と同じ控えの決まり（decode の見積もりの式がまだ無いため）:
-    VRAM 16 GB 以上，または RAM 48 GB 以上かつ VRAM 12 GB 以上なら R7，ほかは R4（本人の PC＝3080 12 GB・RAM 32 GB は R4）"""
+    12/19（本人の決め．管理 09:07）: sync_r の 3 段（R4・R7・R10）．前は「VRAM 16 GB 以上，または RAM 48 GB 以上かつ VRAM 12 GB 以上なら R7，
+    ほかは R4」だった（本人の PC＝3080 12 GB・RAM 32 GB は R4 → R7 になる）"""
     ram = round(OS.mem_gib()[0], 1)
     gpu, vram = None, 0.0
     try:
-        o = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True,
-                           timeout=8, creationflags=0x08000000).stdout
+        o = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=8, creationflags=0x08000000 if OS.IS_WIN else 0).stdout
         rows = [[x.strip() for x in l.split(",")] for l in o.strip().splitlines() if "," in l]
         if rows:
             best = max(rows, key=lambda r: float(r[1]))
@@ -504,11 +633,35 @@ def spec():
     except ValueError:
         pass
     import ramtier   # 11/27 エンジン 3（m1127-use-ramtier）: 48 GB の段も下の段＋1（33 GiB から）．中継の specView と同じ
-    high = vram + 0.5 >= 16 or (ramtier.fits(ram, 48) and vram + 0.5 >= 12)
+    sr = sync_r(ram, vram)   # 12/19: Sync と Balt の勧め（3 段）
     mr = melc_r(ram, vram)   # 12/08 エンジン 3: 形のあるモデル（Melc）の推奨 R（Sync の recommended_r は前のまま）
-    return {"ram_gib": ram, "vram_gib": vram, "gpu": gpu, "threads": os.cpu_count(), "recommended_r": 7 if high else 4,
-            "reason": f"この PC は VRAM {vram} GiB・RAM {ram} GiB なので R{7 if high else 4} を勧めます",
+    import wintune   # 12/27（0.3.0）: 小さい VRAM の型は R10 を勧める（tail skip は VRAM に無い専門家を飛ばす．載る量が少ないほど多く捨てる）
+    low = {}
+    if wintune.is_low_vram(vram):
+        sr = mr = 10
+        low = {"low_vram": True, **({"tail_skip_off": True} if wintune.tail_skip_off(vram) else {})}   # 4 GB のカードは選べない（中継の specView と同じ）
+    return {**low, "ram_gib": ram, "vram_gib": vram, "gpu": gpu, "threads": os.cpu_count(), "recommended_r": sr,
+            "reason": f"この PC は VRAM {vram} GiB・RAM {ram} GiB なので R{sr} を勧めます",
             "recommended_r_melc": mr, "reason_melc": f"この PC は VRAM {vram} GiB・RAM {ram} GiB なので Melc は R{mr} を勧めます"}
+
+
+# 12/19: R10 を勧める RAM の下の線（見える量の GiB）．本人 12/19 09:22 の決め（管理 09:23 の伝え）：40 GiB 以上．ramtier の 48 GB の段
+# （33 GiB から）とは別の線（足りない RAM で R10 にすると SSD の読みが増える）．中継の SYNC_R10_RAM_GIB_MIN と同じ数
+# d: None にすると R10 の段を切る（32 GB の段以上は R7 まで）．長い会話で R10 が遅くなる既知の問題が 0.2.2 に残っている（エンジン 1 12/19 09:42）
+# ので，段を入れるかは本人の決め．中継の SYNC_R10_RAM_GIB_MIN（null）も同じにする
+# e（本人 12/19 09:45．管理 09:46）: 今は切（None）．長い会話の R10 の遅さが直るか，RAM 48 GB 以上の PC で問題なしと確かめた時に 40.0 に
+# する（本人 09:22 の線）．中継の SYNC_R10_RAM_GIB_MIN も一緒に 40 に
+SYNC_R10_RAM_GIB = None
+
+
+def sync_r(ram, vram):
+    """12/19 エンジン 3（本人 12/19 の決め．管理 09:07 の伝え）: Sync と Balt の推奨 R．RAM が 32 GB の段に届かないか VRAM 12 GB 未満 → R4，
+    RAM 32 GB の段かつ VRAM 12 GB 以上 → R7，さらに RAM が SYNC_R10_RAM_GIB 以上 → R10．量の数え方は melc_r と同じ：
+    RAM は ramtier の段（32 GB の段は 25 GiB から），VRAM は +0.5 GiB の余裕．中継の syncR（server-pack1115.mjs）と同じ式"""
+    import ramtier
+    if not ramtier.fits(ram, 32) or vram + 0.5 < 12:
+        return 4
+    return 10 if SYNC_R10_RAM_GIB is not None and float(ram or 0) >= SYNC_R10_RAM_GIB else 7
 
 
 def melc_r(ram, vram):
@@ -541,16 +694,344 @@ def _models_dir():
     return os.path.abspath(v) if v and v != "auto" else OS.default_models_dir(home())
 
 
+_REUSE_SHA_CACHE = {}
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _norm_families(raw):
+    """Normalize v2 list or v3 dict `families` into canonical list of dicts (`[{"id": fid, ...}]`)."""
+    if isinstance(raw, list):
+        return [dict(x) for x in raw if isinstance(x, dict)]
+    if isinstance(raw, dict):
+        out = []
+        for fid, fobj in raw.items():
+            row = dict(fobj) if isinstance(fobj, dict) else {}
+            row.setdefault("id", str(fid))
+            out.append(row)
+        return out
+    return None
+
+
+def family_shared_dirs(c=None):
+    """Return `{family_id: shared_dir_rel}` from catalog families (supports v2 list and v3 dict)."""
+    cat = catalog() if c is None else (c or {})
+    fams = _norm_families(cat.get("families")) or []
+    out = {}
+    for f in fams:
+        fid = f.get("id")
+        sd = f.get("shared_dir")
+        if fid and sd:
+            out[str(fid)] = str(sd)
+    return out
+
+
+def _entry_files_present(base_dir, files, optional=False, allow_empty=False):
+    """Check whether all declared files exist under `base_dir` with exact size (matching `complete()`)."""
+    if not base_dir or not os.path.isdir(base_dir):
+        return False
+    fs = files or []
+    if not fs:
+        return bool(allow_empty)
+    opt = bool(optional)
+    for f in fs:
+        p = os.path.join(base_dir, f["path"])
+        if not os.path.isfile(p):
+            return False
+        want = int(f.get("bytes") or 0)
+        try:
+            sz = os.path.getsize(p)
+        except OSError:
+            return False
+        if want > 0:
+            if sz != want:
+                return False
+        elif not (opt and sz > 0):
+            return False
+    return True
+
+
+def _file_sha256_cached(path, models_state_dir=None):
+    """Stream-compute SHA-256 with (realpath, size, mtime_ns) in-process + optional persistent disk cache."""
+    import hashlib
+    try:
+        st = os.stat(path)
+        rp = os.path.normcase(os.path.realpath(path))
+        sz, mns = int(st.st_size), str(int(st.st_mtime_ns))
+        key = (rp, sz, int(st.st_mtime_ns))
+    except OSError:
+        return None
+    cached = _REUSE_SHA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cache_path = os.path.join(models_state_dir, "reuse-sha-cache.json") if models_state_dir else None
+    disk_db = None
+    if cache_path:
+        try:
+            with open(cache_path, encoding="utf-8-sig") as cf:
+                disk_db = json.load(cf)
+            if isinstance(disk_db, dict):
+                rec = disk_db.get(rp)
+                if (isinstance(rec, dict) and int(rec.get("bytes") or -1) == sz
+                        and str(rec.get("mtime_ns")) == mns and _HEX64_RE.match(str(rec.get("sha256") or ""))):
+                    digest = str(rec["sha256"]).lower()
+                    _REUSE_SHA_CACHE[key] = digest
+                    return digest
+        except (OSError, ValueError):
+            disk_db = None
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for ch in iter(lambda: f.read(1 << 20), b""):
+                h.update(ch)
+        digest = h.hexdigest().lower()
+        _REUSE_SHA_CACHE[key] = digest
+        if cache_path:
+            try:
+                os.makedirs(models_state_dir, exist_ok=True)
+                out = dict(disk_db) if isinstance(disk_db, dict) else {}
+                out[rp] = {"bytes": sz, "mtime_ns": mns, "sha256": digest}
+                tmp = cache_path + f".{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as cf:
+                    json.dump(out, cf, ensure_ascii=False, indent=1)
+                os.replace(tmp, cache_path)
+            except OSError:
+                pass
+        return digest
+    except OSError:
+        return None
+
+
+def _resolve_legacy_reuse(entry, leg, models_state_dir=None):
+    """Zero-copy v1->v2 shared asset reuse verification (fail-closed on size or sha256 mismatch)."""
+    if not isinstance(leg, dict) or not leg.get("local_dir"):
+        return False
+    fs = entry.get("files") or []
+    opt = bool(entry.get("optional"))
+    leg_dir = leg["local_dir"]
+    if not _entry_files_present(leg_dir, fs, optional=opt, allow_empty=False):
+        return False
+    leg_by_path = {f.get("path"): f for f in (leg.get("files") or []) if f.get("path")}
+    ver_rec = None
+    if models_state_dir and leg.get("id"):
+        vp = os.path.join(models_state_dir, f"verified-{leg['id']}.json")
+        try:
+            with open(vp, encoding="utf-8-sig") as vf:
+                vj = json.load(vf)
+            if (
+                isinstance(vj, dict) and vj.get("ok")
+                and os.path.normcase(os.path.abspath(str(vj.get("local_dir") or "")))
+                == os.path.normcase(os.path.abspath(leg_dir))
+            ):
+                ver_rec = vj.get("files") if isinstance(vj.get("files"), dict) else None
+        except (OSError, ValueError):
+            ver_rec = None
+    for f in fs:
+        want_sha = str(f.get("sha256") or "").strip()
+        if not want_sha or not _HEX64_RE.match(want_sha):
+            return False  # E1 A5 audit hardening: reuse_legacy_id strictly requires real 64-hex sha256 (never size-only!)
+        want_sha_l = want_sha.lower()
+        leg_f = leg_by_path.get(f.get("path"))
+        leg_sha = str((leg_f or {}).get("sha256") or "").strip()
+        if leg_sha and _HEX64_RE.match(leg_sha) and leg_sha.lower() != want_sha_l:
+            return False
+        p = os.path.join(leg_dir, f["path"])
+        try:
+            st = os.stat(p)
+        except OSError:
+            return False
+        # Fast path for large multi-GiB files already verified by model_dl.py with matching catalog sha256
+        if ver_rec and leg_sha and leg_sha.lower() == want_sha_l:
+            vr = ver_rec.get(f["path"])
+            if (
+                isinstance(vr, dict)
+                and int(vr.get("bytes") or -1) == int(st.st_size)
+                and str(vr.get("mtime_ns")) == str(st.st_mtime_ns)
+            ):
+                continue
+        got_sha = _file_sha256_cached(p, models_state_dir=models_state_dir)
+        if got_sha != want_sha_l:
+            return False
+    return True
+
+
+def validate_catalog_v3(c, strict_public=False):
+    """0-GPU static contract validator for official 0.3.0 v3 catalogs (E1 A5 & A6 invariants).
+    Returns list of violation strings (empty = PASS):
+      1. Every entry uses strictly relative `local_dir` (and when strict_public=True, zero private C:/E:/F: paths or local_dir_fallback).
+      2. Every shared entry with `reuse_legacy_id` MUST declare non-empty `files` where EVERY file carries a real 64-hex `sha256`,
+         its legacy target exists in `shared`, and relative file paths (and declared sha256) match.
+      3. Every v2 family (`sync-v2`, `melc-v2`, `balt-v2`) declares an isolated `shared_dir` (never `.`) and its v2 shared entries use it.
+      4. `Sync v2` PLE Split invariant (E1 A6 §1.4): `sync-v2-trunk` carries `--native` & `--native-dense-gguf` (NEVER `--ple-gguf`),
+         and `sync-v2-ple` exists separately with `--ple-gguf` (never reusing bundled `native-gguf`).
+      5. `Melc v2` PLE Split invariant: `melc-v2-trunk` carries `--native` & `--native-dense-gguf` (NEVER `--ple-gguf`),
+         and `melc-v2-ple` exists separately with `--ple-gguf`.
+      6. Every model's `needs` references declared `shared` IDs.
+    """
+    errs = []
+    if not isinstance(c, dict):
+        return ["catalog root must be a JSON object"]
+    fams = _norm_families(c.get("families")) or []
+    fam_by_id = {f.get("id"): f for f in fams if f.get("id")}
+    models = c.get("models") or []
+    shared = c.get("shared") or []
+    sh_by_id = {s.get("id"): s for s in shared if s.get("id")}
+
+    for e in models + shared:
+        eid = e.get("id") or "<unnamed>"
+        rel = str(e.get("local_dir") or "")
+        if not rel or os.path.isabs(rel) or re.match(r"^[A-Za-z]:", rel):
+            errs.append(f"{eid}: local_dir must be relative, got {rel!r}")
+        if strict_public and e.get("local_dir_fallback"):
+            errs.append(f"{eid}: local_dir_fallback forbidden in public catalog ({e.get('local_dir_fallback')!r})")
+
+    for fid in ("sync-v2", "melc-v2", "balt-v2"):
+        if fid in fam_by_id:
+            sd = str(fam_by_id[fid].get("shared_dir") or "").strip()
+            if not sd or sd == "." or os.path.isabs(sd) or re.match(r"^[A-Za-z]:", sd):
+                errs.append(f"family {fid}: invalid shared_dir {sd!r}")
+
+    for s in shared:
+        sid = s.get("id") or "<unnamed>"
+        sfam = s.get("family")
+        if sfam in fam_by_id:
+            want_sd = str(fam_by_id[sfam].get("shared_dir") or "")
+            if want_sd and str(s.get("local_dir") or "") != want_sd:
+                errs.append(f"shared {sid}: local_dir {s.get('local_dir')!r} != family {sfam} shared_dir {want_sd!r}")
+        reuse_id = s.get("reuse_legacy_id")
+        if reuse_id:
+            leg = sh_by_id.get(reuse_id)
+            if not leg:
+                errs.append(f"shared {sid}: reuse_legacy_id {reuse_id!r} not found in shared[]")
+            fs = s.get("files") or []
+            if not fs:
+                errs.append(f"shared {sid}: reuse_legacy_id requires non-empty files[]")
+            leg_by_path = {f.get("path"): f for f in ((leg or {}).get("files") or []) if f.get("path")}
+            for f in fs:
+                fp = f.get("path") or "<no-path>"
+                sha = str(f.get("sha256") or "").strip()
+                if not _HEX64_RE.match(sha):
+                    errs.append(f"shared {sid} ({fp}): reuse_legacy_id requires real 64-hex sha256, got {sha!r}")
+                if leg and fp not in leg_by_path:
+                    errs.append(f"shared {sid} ({fp}): path missing in legacy target {reuse_id!r}")
+                elif leg:
+                    lsha = str(leg_by_path[fp].get("sha256") or "").strip()
+                    if lsha and _HEX64_RE.match(lsha) and _HEX64_RE.match(sha) and lsha.lower() != sha.lower():
+                        errs.append(f"shared {sid} ({fp}): sha256 disagrees with legacy target {reuse_id!r}")
+
+    # A6 PLE split invariants for Sync v2 & Melc v2
+    for fam_id, trunk_id, ple_id in (("sync-v2", "sync-v2-trunk", "sync-v2-ple"), ("melc-v2", "melc-v2-trunk", "melc-v2-ple")):
+        if fam_id in fam_by_id or trunk_id in sh_by_id:
+            tr = sh_by_id.get(trunk_id)
+            pl = sh_by_id.get(ple_id)
+            if not tr:
+                errs.append(f"{fam_id}: missing {trunk_id}")
+            else:
+                roles = set(tr.get("role") or [])
+                if "--native" not in roles or "--native-dense-gguf" not in roles:
+                    errs.append(f"{trunk_id}: role must include --native and --native-dense-gguf (got {sorted(roles)})")
+                if "--ple-gguf" in roles:
+                    errs.append(f"{trunk_id}: must NOT bundle --ple-gguf (PLE must be split into {ple_id})")
+            if not pl:
+                errs.append(f"{fam_id}: missing split PLE entry {ple_id}")
+            else:
+                if "--ple-gguf" not in set(pl.get("role") or []):
+                    errs.append(f"{ple_id}: role must include --ple-gguf")
+                if fam_id == "sync-v2" and pl.get("reuse_legacy_id") == "native-gguf":
+                    errs.append("sync-v2-ple: must NOT reuse bundled legacy native-gguf (must be split PLE shard)")
+
+    for m in models:
+        mid = m.get("id") or "<unnamed>"
+        for nid in (m.get("needs") or []):
+            if nid not in sh_by_id:
+                errs.append(f"model {mid}: needs {nid!r} not found in shared[]")
+
+    # Optional FITQ v2.0.0 (CASE beta) metadata contract (backward-compatible: omitted on legacy v7 R1Q2 / v8 FITQ 1.0 rows)
+    _VALID_CODECS = {"r1q2-v7", "fitq1-v8", "fitq2-v200"}
+    _VALID_SROW = {"fp16", "fp32"}
+    _VALID_TRUNK = {"v1", "v2"}
+    for kind, row in (
+        [("family", f) for f in fams]
+        + [("model", m) for m in models]
+        + [("shared", s) for s in shared]
+    ):
+        rid = row.get("id") or "<unnamed>"
+        cv = row.get("codec_version")
+        if cv is not None and str(cv) not in _VALID_CODECS:
+            errs.append(f"{kind} {rid}: unsupported codec_version {cv!r} (expected one of {sorted(_VALID_CODECS)})")
+        a8 = row.get("a8_block_size")
+        if a8 is not None:
+            if not isinstance(a8, int) or isinstance(a8, bool) or a8 <= 0 or (a8 & (a8 - 1)) != 0:
+                errs.append(f"{kind} {rid}: a8_block_size must be positive power-of-2 int, got {a8!r}")
+            elif cv == "fitq2-v200" and a8 != 128:
+                errs.append(f"{kind} {rid}: fitq2-v200 requires a8_block_size == 128, got {a8!r}")
+        sr = row.get("srow_dtype")
+        if sr is not None:
+            if str(sr) not in _VALID_SROW:
+                errs.append(f"{kind} {rid}: unsupported srow_dtype {sr!r} (expected fp16 or fp32)")
+            elif cv == "fitq2-v200" and str(sr) != "fp32":
+                errs.append(f"{kind} {rid}: fitq2-v200 requires srow_dtype == 'fp32', got {sr!r}")
+        tv = row.get("shared_trunk_version")
+        if tv is not None:
+            if str(tv) not in _VALID_TRUNK:
+                errs.append(f"{kind} {rid}: unsupported shared_trunk_version {tv!r} (expected v1 or v2)")
+            elif cv == "fitq2-v200" and str(tv) != "v2":
+                errs.append(f"{kind} {rid}: fitq2-v200 requires shared_trunk_version == 'v2', got {tv!r}")
+
+    if strict_public:
+        raw_txt = json.dumps(c, ensure_ascii=False)
+        for bad_pat in (r"[A-Za-z]:\\", r"[A-Za-z]:/", r"QuantLab", r"SyncStrata-check"):
+            if re.search(bad_pat, raw_txt):
+                errs.append(f"strict_public: forbidden machine-local pattern {bad_pat!r} found in catalog")
+    return errs
+
+
 def resolve_catalog(dist_path, models_dir, out_path, python=None):
-    """配布の一覧 → 絶対の道のりの一覧（中身が変わったときだけ書き直す）．書いた先を返す"""
+    """配布の一覧 → 絶対の道のりの一覧（中身が変わったときだけ書き直す）．書いた先を返す．
+    0.3.0 (Patch Set 27): supports v2/v3 catalogs, dict or list `families`, `local_dir_rel` retention,
+    and two-pass Tier 3 (`models_dir/<rel>`) -> Tier 5a (`reuse_legacy_id` zero-copy) -> Tier 5b (`local_dir_fallback`)."""
     with open(dist_path, encoding="utf-8-sig") as f:
         c = json.load(f)
-    for e in (c.get("models") or []) + (c.get("shared") or []):
+    if c.get("families") is not None:
+        nf = _norm_families(c.get("families"))
+        if nf is not None:
+            c["families"] = nf
+    models = c.get("models") or []
+    shared = c.get("shared") or []
+    tier3_ok = {}
+    for e in models + shared:
         rel = e.get("local_dir", "")
         if os.path.isabs(rel) or re.match(r"^[A-Za-z]:", rel):
             raise ValueError(f"配布の一覧の local_dir は相対の道のりにする: {e.get('id')}")
-        e["local_dir"] = os.path.normpath(os.path.join(models_dir, rel))
+        e["local_dir_rel"] = rel
+        resolved_dir = os.path.normpath(os.path.join(models_dir, rel))
+        e["local_dir"] = resolved_dir
+        e.pop("reused_from", None)
         e.pop("start_config", None)       # 配布物では起動の道具が起動の設定を作る（中継は SYNC_LAUNCHER 経由）
+        tier3_ok[id(e)] = _entry_files_present(resolved_dir, e.get("files") or [], bool(e.get("optional")), allow_empty=True)
+
+    # Pass 2a: apply local_dir_fallback to models and canonical (non-reuse_legacy_id) shared entries first
+    for e in models + [s for s in shared if not s.get("reuse_legacy_id")]:
+        if not tier3_ok.get(id(e)):
+            fb = e.get("local_dir_fallback")
+            if fb and os.path.isdir(str(fb)):
+                e["local_dir"] = os.path.normpath(str(fb))
+
+    # Pass 2b: resolve reuse_legacy_id shared entries (Tier 3 > Tier 5a reuse_legacy_id > Tier 5b local_dir_fallback)
+    shared_by_id = {s.get("id"): s for s in shared if s.get("id")}
+    state_dir = os.path.dirname(os.path.abspath(out_path)) if out_path else None
+    for s in shared:
+        reuse_id = s.get("reuse_legacy_id")
+        if not reuse_id or tier3_ok.get(id(s)):
+            continue
+        leg = shared_by_id.get(reuse_id)
+        if leg is not None and _resolve_legacy_reuse(s, leg, models_state_dir=state_dir):
+            s["local_dir"] = leg["local_dir"]
+            s["reused_from"] = reuse_id
+            continue
+        fb = s.get("local_dir_fallback")
+        if fb and os.path.isdir(str(fb)):
+            s["local_dir"] = os.path.normpath(str(fb))
+
     c["models_dir"] = models_dir
     if python:
         c["python"] = python              # 中継がダウンロードの道具（model_dl.py）を流す Python＝同梱の物
@@ -595,8 +1076,21 @@ def catalog():
 
 def complete(entry):
     fs = entry.get("files") or []
-    return bool(fs) and all(os.path.isfile(os.path.join(entry["local_dir"], f["path"])) and
-                            os.path.getsize(os.path.join(entry["local_dir"], f["path"])) == f["bytes"] for f in fs)
+    if not fs:
+        return False
+    opt = bool(entry.get("optional"))
+    for f in fs:
+        p = os.path.join(entry["local_dir"], f["path"])
+        if not os.path.isfile(p):
+            return False
+        want = int(f.get("bytes") or 0)
+        sz = os.path.getsize(p)
+        if want > 0:
+            if sz != want:
+                return False
+        elif not (opt and sz > 0):
+            return False
+    return True
 
 
 def parts_of(c, m):
@@ -624,6 +1118,62 @@ def parts_of(c, m):
     return [s for s in shared if s.get("id") in ids]
 
 
+def _resolve_shared_dir_for(s, pack_dir=None, family=None, cat=None):
+    """0.3.0 (Patch Set 27): Unified 5-tier NVMe-first shared asset base dir resolution:
+      Tier 2: Pack-local (`<pack_dir>/<file>`) — 100% compat with self-contained beta/custom packs
+      Tier 3: Configured `models_dir` family shared (`<models_dir>/<local_dir_rel>`)
+      Tier 4: Pack-sibling family shared (`<dirname(pack_dir)>/<family_shared_dir>`) — NVMe guard when models_dir='auto'
+      Tier 5: Catalog resolved `s['local_dir']` (`reuse_legacy_id` or `local_dir_fallback`)
+    """
+    fs = s.get("files") or []
+    if not fs:
+        return None
+    opt = bool(s.get("optional"))
+    c = catalog() if cat is None else (cat or {})
+    # Tier 2: Pack-local satisfaction
+    if pack_dir and _entry_files_present(pack_dir, fs, optional=opt, allow_empty=False):
+        return os.path.normpath(pack_dir)
+    # Tier 3: Configured models_dir family shared
+    md = c.get("models_dir") or _models_dir()
+    rel = s.get("local_dir_rel") or ""
+    if md and rel and not os.path.isabs(rel) and not re.match(r"^[A-Za-z]:", rel):
+        t3 = os.path.normpath(os.path.join(md, rel))
+        if _entry_files_present(t3, fs, optional=opt, allow_empty=False):
+            return t3
+    if md and not s.get("reused_from") and s.get("local_dir"):
+        try:
+            a, b = os.path.realpath(s["local_dir"]), os.path.realpath(md)
+            if (a == b or os.path.commonpath([a, b]) == b) and _entry_files_present(s["local_dir"], fs, optional=opt, allow_empty=False):
+                return os.path.normpath(s["local_dir"])
+        except (OSError, ValueError):
+            pass
+    # Tier 4: Pack-sibling family shared (NVMe guard even if models_dir='auto' fell back to F:)
+    if pack_dir:
+        parent = os.path.dirname(os.path.abspath(pack_dir))
+        fam = family or s.get("family")
+        fam_dirs = family_shared_dirs(c)
+        sib_rels = []
+        for cand_rel in (rel, fam_dirs.get(fam) if fam else None, f"{fam}-shared" if fam else None):
+            if cand_rel and cand_rel != "." and not os.path.isabs(cand_rel) and not re.match(r"^[A-Za-z]:", cand_rel):
+                if cand_rel not in sib_rels:
+                    sib_rels.append(cand_rel)
+        for sib_rel in sib_rels:
+            t4 = os.path.normpath(os.path.join(parent, sib_rel))
+            if _entry_files_present(t4, fs, optional=opt, allow_empty=False):
+                return t4
+    # Tier 5: Resolved catalog local_dir (reuse_legacy_id or local_dir_fallback)
+    if complete(s):
+        return os.path.normpath(s["local_dir"])
+    return None
+
+
+def part_satisfied_for(m, s, cat=None):
+    """True if shared entry `s` is satisfied for model `m` via any of Tiers 2..5 (incl. pack-local & pack-sibling)."""
+    pack_dir = (m or {}).get("local_dir") if isinstance(m, dict) else None
+    family = (m or {}).get("family") if isinstance(m, dict) else None
+    return _resolve_shared_dir_for(s, pack_dir=pack_dir, family=family, cat=cat) is not None
+
+
 def models_state():
     """installed: pack のそろったモデル．ready: そのうち起動できる物（準備中でなく，自分の部品のうち任意でない物がそろっている）．
     missing_shared: 起動できる物が 1 つも無い時に足りない部品（pack のある行の分．pack が 1 つも無ければ Sync の行の分）．起動できる物が
@@ -634,9 +1184,9 @@ def models_state():
     installed = [m["id"] for m in rows if complete(m)]
 
     def lacks(m):
-        if m.get("shape") and not m.get("needs"):
+        if m.get("shape") and not m.get("needs") and m.get("self_contained") is not True:     # 12/19 (item-m5n-needs): a self_contained row needs no part
             return ["(needs)"]       # 形のモデルは needs が要る（無い行は main が done 7 で止める）．一覧の部品ではないので missing_shared には出ない
-        return [s["id"] for s in parts_of(c, m) if not s.get("optional") and not complete(s)]
+        return [s["id"] for s in parts_of(c, m) if not s.get("optional") and not part_satisfied_for(m, s, c)]
     lack = {m["id"]: lacks(m) for m in rows if complete(m) and not m.get("pending")}
     ready = [i for i, v in lack.items() if not v]
     if ready:
@@ -649,32 +1199,45 @@ def models_state():
     return {"installed": installed, "ready": ready, "missing_shared": missing_shared, "catalog": catalog_path()}
 
 
-def shared_paths(needs=None):
+def shared_paths(needs=None, pack_dir=None, family=None):
     """共通の部品の置き場（エンジンの設定に入れる）．role → 道のり．
     12/04 エンジン 3（Melc）: needs（一覧のモデルの行の "needs"）を渡すと，その部品だけ（Melc の部品と Sync の部品は同じ role の名前
-    （--native など）を持つので，モデルごとに絞る）．None なら今までどおり全部"""
+    （--native など）を持つので，モデルごとに絞る）．None なら今までどおり全部．
+    0.3.0 (Patch Set 27): pack_dir/family を渡すと 5-tier NVMe-first 解決（pack-local → models_dir → pack-sibling → fallback）を行う．"""
     out = {}
+    c = catalog()
     want = None if needs is None else set(needs)
-    for s in catalog().get("shared", []):
+    pack_norm = os.path.normcase(os.path.abspath(pack_dir)) if pack_dir else None
+    for s in c.get("shared", []):
         if want is not None and s.get("id") not in want:
             continue
-        if not complete(s) or not s.get("files"):
+        if not s.get("files"):
             continue
-        d = s["local_dir"]
+        d = _resolve_shared_dir_for(s, pack_dir=pack_dir, family=family, cat=c)
+        if not d:
+            continue
         if len(s["files"]) == 1:
             p = os.path.normpath(os.path.join(d, s["files"][0]["path"]))
         else:   # 11/15 夜: 置き場の中の並び（<id>/<ファイル>）のまま落とした物は，ファイルの共通のフォルダー
             p = os.path.normpath(os.path.join(d, os.path.commonpath([os.path.dirname(f["path"]) or "." for f in s["files"]])))
         for r in s.get("role") or []:
+            if r == "shared_dir":
+                is_pack = bool(pack_norm) and os.path.normcase(os.path.abspath(d)) == pack_norm
+                if r not in out or not is_pack:
+                    out[r] = os.path.normpath(d)
+                continue
             out[r] = p
     return out
 
 
-def missing_needs(needs):
+def missing_needs(needs, pack_dir=None, family=None):
     """12/04 エンジン 3（Melc）: モデルの行の "needs" のうち，手元でそろっていない共通の部品の id（そろっていれば []）．
-    任意の部品（optional．画像の mmproj）は数えない（無ければ画像を読まずに起こす．Sync と同じ．12/04 17:4x）．一覧に無い id は足りない"""
-    sh = catalog().get("shared", [])
-    have = {s.get("id") for s in sh if complete(s)}
+    任意の部品（optional．画像の mmproj）は数えない（無ければ画像を読まずに起こす．Sync と同じ．12/04 17:4x）．一覧に無い id は足りない．
+    0.3.0 (Patch Set 27): pack_dir/family を渡すと Tier 2 pack-local / Tier 4 pack-sibling NVMe も充足扱いとする．"""
+    c = catalog()
+    sh = c.get("shared", [])
+    m_ctx = {"local_dir": pack_dir, "family": family} if (pack_dir or family) else None
+    have = {s.get("id") for s in sh if part_satisfied_for(m_ctx, s, c)}
     opt = {s.get("id") for s in sh if s.get("optional")}
     return sorted(i for i in set(needs or []) if i not in have and i not in opt)
 
@@ -683,7 +1246,11 @@ def engine_kind():
     """12/04 エンジン 3: 入れた先で使う Strata のエンジンの種類（cuda13・cuda12・hip-*）．_layout が選んだ exe の置き場 engine-<種類>\\bin から読む
     （_layout の "engine_kind" は sync_env の選んだ種類で，その置き場に exe が無く前の並び engine\\bin に落ちた時も種類を持つ．形のエンジンは
     実際に使う置き場の隣に置くので，ここは置き場から読む）．前の並び（engine\\bin）や作者の並びは None"""
-    eb = os.path.dirname(LAYOUT.get("engine_exe") or "")
+    exe = str(LAYOUT.get("engine_exe") or "")
+    norm = exe.replace("\\", "/").lower()
+    if "/engine/vulkan/" in norm or os.path.basename(norm).startswith(("strata_vulkan", "strata-m5n-vulkan")):
+        return "vulkan"
+    eb = os.path.dirname(exe)
     part = os.path.basename(os.path.dirname(eb)) if eb else ""
     return part[len("engine-"):] if part.startswith("engine-") and len(part) > len("engine-") else None
 
@@ -775,14 +1342,21 @@ def pack_shape(pack_dir):
     return str(m.get("shape") or "flash_next")
 
 
-def engine_parts_mismatch():
+def engine_parts_mismatch(exe=None):
     """12/04 エンジン 3（検閲解除の直し 3．管理の GO 17:31）: 入れた先の記録（<入れた先>\\state\\state.json の components）で，engine（serve と
     engine\\data）と，この PC の GPU の engine-<種類>（strata.exe）の版が違えば (engine の版, 種類, engine-<種類> の版)．同じ・記録が無い・
     入れた先でない時は None．公開の道具は engine と engine-* に同じ版を付ける（0.1.3・0.1.4 は 0.2.7-win1120，0.2.0 の候補は 0.2.7-win1202）．
     違うのは，更新が GPU の種類を調べられずに engine-<種類> を入れ替えなかった時（0.1.0〜0.1.4 の update は黙って飛ばした）"""
     if LAYOUT.get("kind") != "installed":
         return None
-    kind = engine_kind()
+    # 12/19 エンジン 3（0.3.0．エンジン 2 の低 1）: exe（これから起こすエンジン）が入れた先の部品 engine-<…> の物なら，その部品と比べる
+    # （形のエンジン engine-<種類>-<形> も．更新の後に足したエンジンは，更新を戻しても新しい版のまま残る）．返す 2 つ目は「engine-」の後ろ
+    kind = None
+    if exe:
+        d = os.path.dirname(os.path.dirname(os.path.abspath(exe)))
+        if os.path.normcase(os.path.dirname(d)) in {os.path.normcase(p) for p in engines_places()} and os.path.basename(d).startswith("engine-"):     # P3b
+            kind = os.path.basename(d)[len("engine-"):]
+    kind = kind or engine_kind()
     if not kind:
         return None
     try:
@@ -791,7 +1365,18 @@ def engine_parts_mismatch():
         a, b = (comps.get("engine") or {}).get("version"), (comps.get(f"engine-{kind}") or {}).get("version")
     except (OSError, ValueError, AttributeError):
         return None
-    return (a, kind, b) if a and b and a != b else None
+    if not (a and b) or a == b:
+        return None
+    # 0.3.0-beta.2: compatible preserved legacy engines (0.2.x cuda13/q4_lite/hip) do not mismatch 0.3.0-beta engine;
+    # for m5n engines accept matching base release prefix (e.g. 0.3.0-beta.2 vs 0.3.0-beta.2-fitq).
+    a_s, b_s = str(a), str(b)
+    if a_s.startswith("0.3.0-beta"):
+        if str(kind).endswith("-m5n"):
+            if b_s == a_s or b_s.startswith(a_s + "-"):
+                return None
+        elif b_s.startswith(("0.2.", "0.3.0-beta")):
+            return None
+    return (a, kind, b)
 
 
 REFUSAL_RANGE_DEFAULT = [4, 44]   # 配っている Flash-Next の方向の .json（本家 esp-1120）の layer_range．その .json は配っていない
@@ -820,34 +1405,66 @@ def refusal_files(base=None, shape=None):
     if not v:
         return None
     rng, frm = list(REFUSAL_RANGE_DEFAULT), "default"
+    meta = {}
     try:
-        r = json.load(open(os.path.splitext(v)[0] + ".json", encoding="utf-8")).get("layer_range")
+        meta = json.load(open(os.path.splitext(v)[0] + ".json", encoding="utf-8"))
+        r = meta.get("layer_range") if isinstance(meta, dict) else None
         if (isinstance(r, list) and len(r) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in r)
                 and 1 <= r[0] <= r[1]):
             rng, frm = [r[0], r[1]], "json"
     except (OSError, ValueError, AttributeError):
-        pass
+        meta = {}
+    # 12/30 0.3.0 P0 KL guard: block legacy R1Q2 Qwen4-35B-A3B vectors unless explicitly KL-gated.
+    _kl_gated = bool(isinstance(meta, dict) and meta.get("kl_gated") is True)
+    if base == "Qwen4-35B-A3B" and not _kl_gated:
+        return None
+    # 12/30 0.3.0: v2 kl_gated / schema_version>=2 / explicit 1-vector JSON packs intentionally ship 1 vector
+    # (no vector_file_2) — flag single_vector_expected so sync_launch does not emit a stale "2nd vector missing" warning.
+    _single_vec = bool(
+        isinstance(meta, dict)
+        and not meta.get("vector_file_2")
+        and (
+            _kl_gated
+            or (isinstance(meta.get("schema_version"), int) and meta.get("schema_version") >= 2)
+            or bool(meta.get("vector_file"))
+        )
+    )
     return {"base": base or None, "vector": v, "vector_2": v2 if v2 and os.path.isfile(v2) else None, "layer_range": rng,
-            "range_from": frm}
+            "range_from": frm, "kl_gated": _kl_gated, "single_vector_expected": _single_vec}
 
 
-def shape_engine(shape):
-    """12/04 エンジン 3（Melc．管理の決め 16:55・16:58）: 形の違うモデル（Melc-L＝q4_lite）のエンジン．Strata のエンジン engine-<種類> を
-    置き換えず，その隣の部品 engine-<種類>-<形>（本家 0.2.23 の shape engine の考えを私たちの部品の形に写した物）．
+def shape_engine(shape, backend=None, family=None):
+    """12/04 エンジン 3（Melc．管理の決め 16:55・16:58）+ 12/30 0.3.0 Vulkan Option 1: 形の違うモデル（Melc-L＝q4_lite・Balt＝m5n）のエンジン．
     {"engine_exe", "engine_lib_dirs", "vision_exe"}，無ければ None．作者の並び（layout.dev.json）は "shape_engines" の {形: {...}}"""
     if not shape:
         return None
     if LAYOUT.get("kind") == "installed":
-        kind = engine_kind()
+        # 12/19 エンジン 3（0.3.0）: エンジンはモデルを取る時に入れるので，Sync のエンジン（engine-<種類>）が無い PC がある（手元が Melc だけ）．
+        # その時は置き場から種類を読めないので，sync_env の選んだ種類（_layout の engine_kind）を使う．前は None で，形のエンジンを見つけなかった
+        kind = "vulkan" if backend == "vulkan" else (engine_kind() or LAYOUT.get("engine_kind"))
         if not kind:
             return None
-        bin_ = os.path.join(APP, f"engine-{kind}-{shape}", "bin")
+        if kind == "vulkan":
+            return vulkan_engine(shape=shape, family=family, app=APP)
+        bin_ = os.path.join(engine_part_dir(f"engine-{kind}-{shape}"), "bin")     # P3b: 記録の指す置き場
         exe = os.path.join(bin_, "strata" + X)
+        if not os.path.isfile(exe) and shape == "m5n":
+            alt = os.path.join(bin_, "strata-m5n" + X)
+            if os.path.isfile(alt):
+                exe = alt
         if not os.path.isfile(exe):
             return None
+        base_bin = os.path.join(engine_part_dir(f"engine-{kind}"), "bin")
         vis = os.path.join(bin_, "strata-vision" + X)
-        # 12/12 (handoff-1212 §1 D): + bin/rocm/lib, as the installed layout above (the shape engines: Melc-L's q4_lite on a Linux Radeon)
-        return {"engine_exe": exe, "engine_lib_dirs": [bin_] + [d for d in (os.path.join(bin_, "rocm", "bin"), os.path.join(bin_, "rocm", "lib")) if os.path.isdir(d)],
+        if not os.path.isfile(vis) and shape == "m5n":
+            base_vis = os.path.join(base_bin, "strata-vision" + X)
+            if os.path.isfile(base_vis):
+                vis = base_vis
+        lib_dirs = [bin_] + [d for d in (os.path.join(bin_, "rocm", "bin"), os.path.join(bin_, "rocm", "lib")) if os.path.isdir(d)]
+        if os.path.isdir(base_bin) and os.path.normcase(os.path.abspath(base_bin)) != os.path.normcase(os.path.abspath(bin_)):
+            lib_dirs.append(base_bin)
+        # 12/12 (handoff-1212 §1 D): + bin/rocm/lib + base engine-{kind}/bin (CUDA DLLs like cublas64_13.dll for strata-vision)
+        return {"engine_exe": exe, "engine_lib_dirs": lib_dirs,
                 "vision_exe": vis if os.path.isfile(vis) else None}
     d = (LAYOUT.get("shape_engines") or {}).get(shape) or {}
     exe = d.get("engine_exe")
@@ -949,13 +1566,101 @@ def stop_tree(name):
     return ok
 
 
+# ------------------------------------------------------------------ 0.2.2 #5（GitHub #23．12/16 エンジン 3）: 鍵が替わった時の 3 つ
+# 会話の中継（session-proxy）・dsh・会話の画面の中継（relay）は，起きた時の鍵（環境変数 STRATA_API_KEY）を持ち続け，読み直す口が無い．
+# API の鍵を入れた・替えた後にエンジンだけ起こし直すと，3 つは古い鍵のまま Strata に断られ（401），画面が Strata を見失った．
+# 起こした時の鍵の指紋（sha256 の頭 8．鍵そのものは書かない）を procs.json に残し，今の鍵と違う物を止めて起こし直す．
+# 指紋の無い記録（0.2.1 までの起動の物）は分からないので触らない
+def _key_fp(key):
+    """鍵の指紋（sha256 の頭 8）．鍵が無ければ """""
+    import hashlib
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:8] if key else ""
+
+
+def _current_key():
+    """3 つに渡す鍵：環境変数 STRATA_API_KEY，無ければ置き場（sync key）の鍵（_start_dsh_once の env と同じ決め方）"""
+    k = os.environ.get("STRATA_API_KEY")
+    if k:
+        return k
+    import apikey
+    return apikey.load() or ""
+
+
+def _stale_key_parts(fp):
+    """起こした時の鍵の指紋が fp と違い，自分で起こして今も動いている部品（relay・dsh・proxy の順）"""
+    d = procs()
+    return [n for n in ("relay", "dsh", "proxy") if "key_fp" in (d.get(n) or {}) and d[n]["key_fp"] != fp and alive(n)]
+
+
+def _remember_key(name, fp):
+    d = procs()
+    if name in d:
+        d[name]["key_fp"] = fp
+        _save_procs(d)
+
+
+def _restart_for_new_key(ports, say=print):
+    """鍵の指紋が今と違う部品を止める（下の起こす所が起こし直す）．止めた名前の並びを返す．
+    （エンジン 2 の 01:52 の中 1）自分で起こしたエンジンが動いていて，起きた時の鍵の指紋が今の鍵と違う時（sync key new の後，
+    エンジンを起こし直さずに sync up）は，3 つも古い鍵のままにして 1 行だけ出す．3 つだけを新しい鍵にすると，エンジンと食い違って
+    断られる（直す前は 4 つとも古い鍵でそろっていた）"""
+    cur = _key_fp(_current_key())
+    eng = procs().get("engine") or {}
+    if "key_fp" in eng and eng["key_fp"] != cur and alive("engine"):
+        say("  新しい API の鍵は、エンジンを起動し直した後に効きます。")
+        return []
+    old = _stale_key_parts(cur)
+    if not old:
+        return []
+    say("  API の鍵が変わったため、会話の中継・画面の中継・dsh を起動し直します。")
+    if "dsh" in old and procs().get("dsh-node"):
+        stop("dsh-node")
+    for name in old:
+        stop(name)
+    for name in old:
+        t0 = time.time()
+        while listening(ports[name]) and time.time() - t0 < 15:
+            time.sleep(0.3)
+    return old
+
+
+_START_ONLY = None    # restart_running_for_new_key の間だけ，起こす部品の名前の集まり（None は 3 つとも）
+
+
+def _wanted(name):
+    return _START_ONLY is None or name in _START_ONLY
+
+
+def restart_running_for_new_key(s, say=print):
+    """--api-only でエンジンを起こした後（作者の決め 12/16 02:1x）: 鍵の指紋が今と違う，動いている 3 つだけを止めて起こし直す．
+    止まっている物は起こさない．起こし直した名前の並びを返す"""
+    global _START_ONLY
+    ports = {"proxy": s["proxy_port"], "dsh": s["dsh_port"], "relay": s["relay_port"]}
+    old = _restart_for_new_key(ports, say)
+    if not old:
+        return []
+    _START_ONLY = set(old)
+    try:
+        start_dsh(s, say)
+    finally:
+        _START_ONLY = None
+    return old
+
+
 NO_WINDOW = 0x08000000 | 0x00000200   # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP（窓を出さず，起こした端末を閉じても残る）
 
 
 def spawn(name, cmd, env=None, log=None, port=None, cwd=None):
     out = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
-    p = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
-                         close_fds=True)
+    try:
+        p = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
+                             close_fds=True)
+    finally:
+        if log and out is not subprocess.DEVNULL:
+            try:
+                out.close()
+            except OSError:
+                pass
     try:
         remember(name, p.pid, port)
     except Exception:
@@ -1048,9 +1753,26 @@ def task_exists():
 # 移した物は 1 つだけ残す）．差し込みは本体が無いと落とし直すので，検索の動きは消した時と同じ．固定の値はこの RUSTXNG の 1 か所．
 # ただし差し込みは置き場に本体があると落とし直さない（install-binary.js 'already installed'）ので，ここを上げても，残した本体の
 # ある PC には届かない（届くのは新しい PC と答えない本体だけ．12/07 エンジン 2 の監査 中 1）．
-RUSTXNG = {"version": "0.32.0", "port": 8888, "idle_minutes": 30,
-           "sha256": {"windows": "58ee07c420f5d3787024210c1e2fedc8685b6593ae9d8cfadf56db632950eca1",
-                      "linux": "b19d2fbea16a1b182823edad000518391d435a1a9cca8d182ec61a6df38a484e"}}
+# 0.2.2（12/13 エンジン 3．12/16 本人の決め）: 作者の GitHub（sahenjp/rustxng）が戻ったので，配布元を GitHub の
+# リリースの直の URL に，版を v0.40.1 にする（脆弱性の直しを含む版）．sha256 は 12/13 に落とし，リリースの API の digest・.sha256・
+# release-manifest.json の 3 つと
+# 照らした値（作りの証明は 46a26bd3 の release.yml）．上の「届かない」を埋めるため，old_sha256（前の固定の公式版．0.2.0 が落とした物）と
+# 同じ本体だけは，配布元に新しい版が見えている時に横の rustxng(.exe).old へ移す（次の検索で新しい版を落とす）．利用者が自分で置いた
+# 本体（sha256 が old_sha256 にも無い物．#12）は今までどおり残す．12/16 にリリースの API の digest をもう一度照らした（同じ値）．
+# 0.40.0 から既定で入った検索先 MDN は，差し込みが lib/rustxng-settings.toml を --config で渡して切る（12/16 本人の決め．
+# 試しは日本語の Web 開発でない問いで，関係の薄い MDN の頁が上位を占めた）．8888 に利用者の RustXNG がいる時は，それを
+# その設定のまま使う（この設定は効かない）
+# 12/19 エンジン 3（item-rustxng-1000．本人 22:02 の頼み）: RustXNG は 12/19 に公式が RustXNG/RustXNG（Organization）へ移り，v1.0.0 が出た．
+# 前の固定 v0.40.1 は，前の置き場（sahenjp/rustxng → sahenjp/RustXNG-old．リリース 0 個）にも新しい公式（v0.40.1 の項に本体が無い）にも
+# GitLab の写しにも無く，落とせない．v1.0.0 の sha256 は 12/19 に落とし，SHA256SUMS・.sha256・リリースの API の digest・release-manifest.json
+# の 4 つと照らした値．v0.40.1 の本体（前の私たちの固定）も old_sha256 に入れ，見えていれば横に移して v1.0.0 を落とす
+RUSTXNG = {"version": "1.0.0", "port": 8888, "idle_minutes": 30,
+           "sha256": {"windows": "7840af4a9b5e6de2ee46948af2e1683ecc3ebb8b54eddf84f0fb42df872a5212",
+                      "linux": "000108108ddf2503866441e72309065aa124f496c7a1838ef6a611e2a3780480"},
+           "old_sha256": {"windows": ("58ee07c420f5d3787024210c1e2fedc8685b6593ae9d8cfadf56db632950eca1",      # v0.32.0（0.2.0）
+                                      "2e0a7b8e8f87c126b8af0b26b731cc5852f8876ceb9faca707ca8a3532bde859"),     # v0.40.1（0.2.2 の下書きの間）
+                          "linux": ("b19d2fbea16a1b182823edad000518391d435a1a9cca8d182ec61a6df38a484e",
+                                    "368aec9ad9305818fd849b2876c552c92413baf68fdb3067af4b663491f9f70b")}}
 SEARCH_BEGIN = "# >>> sync-strata: web search (RustXNG). The launcher rewrites this block on every start; do not edit."
 SEARCH_END = "# <<< sync-strata: web search"
 
@@ -1058,6 +1780,41 @@ SEARCH_END = "# <<< sync-strata: web search"
 def search_plugin():
     p = os.path.join(DSH_ROOT, "plugins", "dsh-rustxng", "index.js")
     return p if os.path.isfile(p) else None
+
+
+def search_profile_file():
+    return path("run", "rustxng-profile.json")
+
+
+def write_search_profile(value=None):
+    """12/19 エンジン 3（本人 12/19 10:10）: 設定 search_profile を run\\rustxng-profile.json に {"profile": "standard" | "full"} で書く．
+    差し込み dsh-rustxng（lib/process-manager.js の readProfile）が検索のたびに読み，自分で起こした RustXNG の組が違えば起こし直す．
+    full 以外の値（auto・無し・知らない語）は standard．value が None なら今の設定から．中身が同じなら書き直さない．
+    返すのは「ファイルが今どちらを指すか」: 書けた組．書けなかった時はファイルを消す（無いファイルは standard）ので "standard"．
+    書けも消せもしなければ None（古い中身が残っている．呼ぶ側が standard に倒す）"""
+    f = search_profile_file()
+    try:
+        if value is None:
+            value = settings_raw().get("search_profile")
+        prof = "full" if value == "full" else "standard"
+        text = json.dumps({"profile": prof}) + "\n"
+        if os.path.exists(f):
+            with open(f, encoding="utf-8") as fh:
+                if fh.read() == text:
+                    return prof
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        tmp = f + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.replace(tmp, f)
+        return prof
+    except Exception:
+        try:                      # あいまいな時は standard: 古い full を残さない
+            if os.path.lexists(f):
+                os.remove(f)
+            return "standard"
+        except Exception:
+            return None
 
 
 def search_port():
@@ -1112,8 +1869,23 @@ def search_pin_check(dsh_home, say=print):
     with open(exe, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
-    want = RUSTXNG["sha256"]["windows" if OS.IS_WIN else "linux"]
+    side = "windows" if OS.IS_WIN else "linux"
+    want = RUSTXNG["sha256"][side]
     if h.hexdigest() != want:
+        # 0.2.2（12/13 エンジン 3）: 前の固定の公式版は，配布元に新しい版が見えている時（1 日 1 回の確かめの結果が "ok"）だけ横の .old へ移す．
+        # 見えていない・確かめていない時は，この起動はそのまま使う（落とせずに検索が止まるのを避ける）．文は窓に出さない（記録と端末だけ）
+        if h.hexdigest() in RUSTXNG.get("old_sha256", {}).get(side, ()):
+            if search_source_cached() != "ok":
+                gui_quiet(say, f"  （{exe} は前の固定の版です．新しい版の配布元を確かめられるまで，このまま使います）")
+                return "kept"
+            old = exe + ".old"
+            try:
+                os.replace(exe, old)
+            except OSError as e:
+                gui_quiet(say, f"  （{exe} を新しい版に替えられません: {e}．このまま使います）")
+                return "kept"
+            gui_quiet(say, f"  （{exe} は前の固定の版なので {os.path.basename(old)} へ移しました．次の検索で v{RUSTXNG['version']} を落とします）")
+            return False
         ver = _rustxng_answers(exe)
         if ver:
             gui_quiet(say, f"  （{exe} は固定の版と違いますが，RustXNG として動くので残します: {ver}）")
@@ -1145,7 +1917,9 @@ def search_pin_check(dsh_home, say=print):
 # 届く（本当の理由は差し込みの中に隠れる）．配布元を確かめ（11/26 から 1 日に 1 回まで．search_source_cached），消えていたら検索の差し込みを外し，DSH_HOME の AGENTS.md
 # （dsh の全部の型が全体の指示として読む）に「検索は今使えないと利用者に伝えて続ける」を書く．戻っていれば両方とも元に戻す（自動）．
 # 本体が置いてある・8888 に RustXNG がいる・つながらない（オフライン）ときは今までどおり．SYNC_SEARCH_FALLBACK=0 で切る．
-RUSTXNG_BASE = "https://gitlab.com/api/v4/projects/89398191/packages/generic/rustxng"   # 11/26: 前は github.com/sahenjp/RustXNG の releases
+# 11/26: GitLab（https://gitlab.com/api/v4/projects/89398191/packages/generic/rustxng/<版>/<名前>）．0.2.2（12/13 エンジン 3）: GitHub に戻す．
+# 12/19（item-rustxng-1000）: 公式の新しい置き場 RustXNG/RustXNG（Organization）へ
+RUSTXNG_BASE = "https://github.com/RustXNG/RustXNG/releases/download"
 SEARCH_SOURCE_TTL = 24 * 3600   # 11/26 本人: 配布元の確かめは 1 日に 1 回まで（裏の糸．結果は run\search-source.json に取っておく）
 SEARCH_NOTE_BEGIN = "<!-- >>> sync-strata: web search notice. The launcher rewrites this block on every start; do not edit. -->"
 SEARCH_NOTE_END = "<!-- <<< sync-strata: web search notice -->"
@@ -1161,7 +1935,7 @@ def search_asset_url():
     """差し込みが落とす本体の URL（差し込み lib/install-binary.js の assetName・assetUrl と同じ形）"""
     v = RUSTXNG["version"]
     triple, ext = ("x86_64-pc-windows-msvc", ".exe") if OS.IS_WIN else ("x86_64-unknown-linux-gnu", "")
-    return f"{RUSTXNG_BASE}/{v}/rustxng-v{v}-{triple}{ext}"
+    return f"{RUSTXNG_BASE}/v{v}/rustxng-v{v}-{triple}{ext}"     # GitHub の形 …/download/v<版>/<名前>（GitLab は v の無い <版>）
 
 
 class _KeepHead(urllib.request.HTTPRedirectHandler):
@@ -1188,7 +1962,8 @@ def search_source(timeout=6):
         try:
             # 11/26 本人: 待ちはつながるまで 3 秒・全部で 6 秒まで
             r = subprocess.run([curl, "-s", "-I", "-L", "--max-redirs", "5", "--connect-timeout", "3", "--max-time", str(timeout),
-                                "-A", "sync-strata", "-o", os.devnull, "-w", "%{http_code}", url], capture_output=True, text=True,
+                                "-A", "sync-strata", "-o", os.devnull, "-w", "%{http_code}", url],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
                                timeout=timeout + 5, creationflags=0x08000000 if OS.IS_WIN else 0)
             code = int((r.stdout or "").strip()[-3:] or 0)
             # 11/26 エンジン 3（Gemini のレビュー #7）: curl が走って答えが無い（000＝つながらない・時間切れ）なら，urllib で
@@ -1328,6 +2103,56 @@ def _fit_search(text, s):
     return body.rstrip("\n") + "\n\n" + block
 
 
+PWSH_POOL_BEGIN = "# >>> sync-strata: pwsh worker pool (dsh-pwsh-pool). The launcher rewrites this block on every start; do not edit."
+PWSH_POOL_END = "# <<< sync-strata: pwsh worker pool"
+
+
+def pwsh_pool_plugin():
+    """0.3.0 Patch Set 29: 1st-party sandboxed persistent PowerShell worker pool plugin (Win32 only)."""
+    if not OS.IS_WIN:
+        return None
+    for cand in (
+        os.path.join(DSH_ROOT, "plugins", "dsh-pwsh-pool", "index.js"),
+        os.path.join(APP, "pack", "plugins", "dsh-pwsh-pool", "index.js"),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _fit_pwsh_pool(text, s):
+    """0.3.0 Patch Set 29: wire dsh-pwsh-pool in cordis.patch.yml (Win32 only, behind STRATA_PWSH_POOL=1 kill-switch)."""
+    a, b = text.find(PWSH_POOL_BEGIN), text.find(PWSH_POOL_END)
+    if a >= 0:
+        head = text[:a].rstrip("\n")
+        tail = text[b + len(PWSH_POOL_END):].lstrip("\n") if b >= 0 else ""
+        body = (head + "\n" + tail) if (head and tail) else (head + "\n" if head else tail)
+    else:
+        body = text
+    plugin = pwsh_pool_plugin()
+    if not plugin:
+        return body if a >= 0 else text
+    if "dsh-pwsh-pool" in body:
+        return text
+    raw_flag = str(os.environ.get("STRATA_PWSH_POOL", "1")).strip().lower()
+    if raw_flag in ("0", "off", "false", "no"):
+        return body.rstrip("\n") + "\n\n" + "\n".join([
+            PWSH_POOL_BEGIN,
+            "# pwsh worker pool disabled by STRATA_PWSH_POOL=0 (using stock @deepseek-ai/dsh-pwsh-sandbox)",
+            PWSH_POOL_END, ""])
+    path_ = plugin.replace("\\", "/").replace("'", "''")
+    block = "\n".join([
+        PWSH_POOL_BEGIN,
+        "- id: pwsh-sandbox",
+        "  disabled: true",
+        "- insert:",
+        "    - id: dsh-pwsh-pool",
+        f"      name: '{path_}'",
+        "      disabled: !!js process.platform !== 'win32'",
+        PWSH_POOL_END, ""])
+    return body.rstrip("\n") + "\n\n" + block
+
+
 def _fit_patch(text, s):
     """dsh の cordis.patch.yml を，この起動の会話の中継の番地と文脈の長さに合わせる（11/15 S2）．
     - 提供元 strata の baseURL の番号 → 設定 proxy_port
@@ -1339,6 +2164,7 @@ def _fit_patch(text, s):
     text = re.sub(r"(?m)^(\s*maxTokens:\s*)(\d+)", lambda m: f"{m.group(1)}{min(65536, max(1024, ctx // 2))}", text)
     text = _sync_ctx.fit_patch(text, ctx)   # 11/15 係 C: モデルの出力の上限を文脈の長さの表（sync_ctx.DSH_TABLE）で
     text = _fit_search(text, s)              # 11/16: ウェブ検索（RustXNG）
+    text = _fit_pwsh_pool(text, s)           # 12/25 0.3.0 Patch Set 29: Win32 sandboxed persistent PowerShell worker pool
     text = _fit_chat_ids(text)               # 11/27: 会話の番号（会話を完全に消すとき，その控えも消す）
     text = _fit_image_budget(text)           # 12/14 0.2.1 #19: 画像の合計の上限（古い画像を外して全部読み直すのを防ぐ）
     return text
@@ -1853,6 +2679,7 @@ def _start_dsh_once(s, say=print):
                 t0 = time.time()
                 while listening(port) and time.time() - t0 < 15:
                     time.sleep(0.3)
+        _restart_for_new_key(ports, say)     # 0.2.2 #5（GitHub #23）: 起こした時の鍵が今と違う物は起こし直す
         if all(listening(p) for p in ports.values()):
             return True
     elif dsh_up(s):
@@ -1874,7 +2701,10 @@ def _start_dsh_once(s, say=print):
             env["STRATA_API_KEY"] = _k
     logs = os.path.dirname(path("logs", "x"))
     _stage("proxy_port")      # 12/14 #18
-    if not listening(s["proxy_port"]):
+    if _wanted("proxy") and not listening(s["proxy_port"]) and _moving():
+        # P3a 表 2 の 16: 会話の中継は起きた時に，ファイルの無いキャッシュの行を落とし，古い物を消す．一部しか無い置き場では起こさない
+        say("  データの置き場を移している間は，会話の中継を起こしません．")
+    elif _wanted("proxy") and not listening(s["proxy_port"]):     # 0.2.2 #5: _wanted
         prune_sessions(s, say)                    # 11/16: 起こす前に古い控えを消す
         caps = sessions_caps(s)
         sd, low = caps["dir"], caps["low"]
@@ -1882,21 +2712,25 @@ def _start_dsh_once(s, say=print):
                  SESSION_DIR=sd, PROXY_LOG=os.path.join(logs, "session-proxy.log"),
                  **sessions_proxy_env(caps),              # 11/27: auto は下限と広げ方（中継が保存のたびに決め直す）
                  SYNC_SETTINGS_FILE=os.path.join(home(), "settings.json"),   # 12/04（長文脈の型）: long_sessions を保存のたびに読む（変えるとすぐ効く）
-                 HEAD_MODEL_NAME_FILE=path("run", "head-model-name.txt"),   # 11/18 W11: 起動の道具が sync up のたびに書く（中継が頼みごとに読む．モデルを替えても名前が追いつく）
+                 HEAD_MODEL_NAME_FILE=path("run", "head-model-name.txt"),
+                 EFFORT_MAP_FILE=path("run", "effort-map.json"),   # 12/18（Balt-M）: dsh の深さの id をモデルの深さに（起動の道具が write_head_name で書く）   # 11/18 W11: 起動の道具が sync up のたびに書く（中継が頼みごとに読む．モデルを替えても名前が追いつく）
                  WARM_HEAD_FILE=path("run", "warm-head.json"),    # 11/18 W11: dsh の頭の記録（起動の道具の温めが読む．会話の中身は入らない）
                  # 12/10 15:5x（頭の控えを run をまたいで．管理 15:5x の 1）: 起動の道具が設定を作るたびに書くエンジンの鍵（中継が変わるたびに読む）
                  **({"HEAD_ENGINE_ID_FILE": path("run", "head-engine-id.txt")} if os.environ.get("HEAD_FILE_PERSIST") != "0" else {}),
                  **({"LONG_SAVE_ONCE": "1"} if (s.get("_once") or {}).get("long_sessions") is not None else {}),   # 12/07: sync up --long-sessions
+                 RAM_CACHE_MODE=(s.get("session_cache_mode") or "auto"),   # 12/22 GH#26: RAM conversation cache priority
+                 **({"RAM_CACHE_MODE_ONCE": "1"} if (s.get("_once") or {}).get("session_cache_mode") is not None else {}),
                  **({"MIN_SAVE_TOKENS": "1000000000"} if low else {}))   # 11/16: エンジンの slot_save_path と同じ置き場・上限・空きが少なければ書かない
         if low:
             say(f"  {os.path.splitdrive(sd)[0] or '保存先のドライブ'} の空きが {LOW_FREE_GIB:.0f} GiB 未満のため、会話のキャッシュは保存しません。")
         p = spawn("proxy", [node, PROXY_JS], env=e, log=os.path.join(logs, "session-proxy.out"), port=s["proxy_port"])
+        _remember_key("proxy", _key_fp(env.get("STRATA_API_KEY") or ""))     # 0.2.2 #5
         if not wait_port(s["proxy_port"], 30, p):
             say("  会話の中継を起動できませんでした。")
             gui_quiet(say, f"  （{s['proxy_port']}．記録: {os.path.join(logs, 'session-proxy.out')}）")
             return False
     _stage("dsh_port")        # 12/14 #18
-    if not listening(s["dsh_port"]):
+    if _wanted("dsh") and not listening(s["dsh_port"]):
         prepare_dsh_home(s, say)
         dsh_guard(s, node, say)       # 12/07 エンジン 3（m1207-dsh-guard）: 起動のたびに止まる原因の物だけを先に移す
         run = os.path.dirname(path("run", "x"))
@@ -1905,10 +2739,17 @@ def _start_dsh_once(s, say=print):
         if os.path.exists(url_file):
             os.remove(url_file)
         ws = os.path.dirname(path("workspace", "x"))
-        e = dict(env, DSH_HOME=s["dsh_home"], STRATA_API_KEY=env.get("STRATA_API_KEY") or "strata-local",
+        e = dict(env, DSH_HOME=s["dsh_home"], SYNC_DSH_ROOT=env.get("SYNC_DSH_ROOT") or DSH_ROOT,
+                 STRATA_API_KEY=env.get("STRATA_API_KEY") or "strata-local",
                  DSH_TELEMETRY_DISABLED="1",   # 11/25 エンジン 3: 評価の送り（session-telemetry-otel）を dsh 自身の切り替えで切る（設定では戻せない）
                  # 11/27 エンジン 3: 要約の部品（dsh-compaction-sync）が「本文の無い答えをやり直した・どちらで済んだか」を 1 行書く置き場
                  SYNC_COMPACTION_LOG=os.path.join(_sync_ctx._home_run(), "strata-auto.log"))
+        # 12/19（本人 12/19 10:10）: ウェブ検索の検索先の組（設定 search_profile）．差し込みがこのファイルを検索のたびに読む
+        # 書けも消せもしない時（古い中身が残る）は，無いファイルの名前を渡す（差し込みは standard と読む）
+        _sp = write_search_profile()
+        e["SYNC_RUSTXNG_PROFILE_FILE"] = search_profile_file() if _sp is not None else search_profile_file() + ".unwritable"
+        if _sp != ("full" if settings_raw().get("search_profile") == "full" else "standard"):
+            say("ウェブ検索の検索先の設定をファイルに書けませんでした．検索は standard で動きます（SYNC_HOME の run フォルダーに書けるか確かめてください）")
         # 11/26（レビュー #6）: 計測の送り先を環境から渡さない（OpenTelemetry の OTEL_*・dsh の計測の送り先の上書き）
         for k in [k for k in e if k.upper().startswith("OTEL_") or k.upper() in ("DSH_TELEMETRY_OTLP_URL", "DSH_TELEMETRY_MODE",
                                                                                   "DSH_PRODUCT_ANALYTICS_OTLP_URL")]:
@@ -1927,6 +2768,7 @@ def _start_dsh_once(s, say=print):
         if "dsh" in _d:
             _d["dsh"]["privacy"] = DSH_PRIVACY_VER
             _d["dsh"]["ctx"] = int(s.get("context") or 262144)   # 12/04（長文脈の型）: 起こした時の文脈の窓
+            _d["dsh"]["key_fp"] = _key_fp(env.get("STRATA_API_KEY") or "")   # 0.2.2 #5: 起こした時の鍵の指紋
             _save_procs(_d)
         if not wait_port(s["dsh_port"], 120, p):
             say("  会話の画面を起動できませんでした。")
@@ -1935,7 +2777,7 @@ def _start_dsh_once(s, say=print):
     if alive("dsh"):
         ensure_workspace(s, say)      # 11/15 夜: 初回は作業フォルダーが無く送れなかった（本物の通しで見つかった）
     _stage("relay_port")      # 12/14 #18
-    if not listening(s["relay_port"]):
+    if _wanted("relay") and not listening(s["relay_port"]):
         e = dict(env, DSH_MOBILE_PORT=str(s["relay_port"]), DSH_PORT=str(s["dsh_port"]), STRATA_URL=f"http://127.0.0.1:{s['api_port']}",
                  SYNC_LAUNCHER=os.path.join(HERE, "sync.py"), SYNC_PYTHON=sys.executable, SYNC_HOME=home(),
                  DSH_MOBILE_STATE_DIR=os.path.dirname(path("relay", "x")), DSH_MODELS_STATE=os.path.dirname(path("models-state", "x")),
@@ -1945,6 +2787,7 @@ def _start_dsh_once(s, say=print):
                  SYNC_SESSIONS_DIR=sessions_caps(s)["dir"])   # 会話の中継が止まっているときは，消す部品が控えの置き場を直に片付ける
         import sync_remote; sync_remote.relay_env(s, e)   # 11/15 係 R: スマホの接続（lan_remote）の番地を中継に
         p = spawn("relay", [node, RELAY_JS], env=e, log=os.path.join(logs, "relay.out"), port=s["relay_port"])
+        _remember_key("relay", _key_fp(env.get("STRATA_API_KEY") or ""))     # 0.2.2 #5
         if not wait_port(s["relay_port"], 30, p):
             say("  会話の画面の中継を起動できませんでした。")
             gui_quiet(say, f"  （{s['relay_port']}．記録: {os.path.join(logs, 'relay.out')}）")

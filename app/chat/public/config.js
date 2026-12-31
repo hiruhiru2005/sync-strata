@@ -13,8 +13,8 @@ const DSH_CONFIG = Object.freeze({
   newSessionModel: { provider: "strata", model: "strata-r4", reasoningEffort: "low" },
   // Only these model providers are offered (dsh may also list paid APIs that this setup must never use).
   allowedProviders: ["strata"],
-  // About how much RAM Strata takes when it runs, for the notes on the Strata sheet (GiB; 0 = do not say).
-  strataRamGiB: 23,
+  // About how much RAM Strata takes when it runs, for the notes on the Strata sheet (GiB; 0 = use running model's size or generic text).
+  strataRamGiB: 0,
   // The example in the "add a folder" box (a path on the PC that runs dsh).
   workspacePathExample: "/home/me/projects/app",
   // Where the PC's own dsh page listens, as shown in the login help.

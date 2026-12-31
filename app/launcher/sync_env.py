@@ -22,7 +22,7 @@
   {"gpus": [], "adapters": []}（GPU なし）  {"gpus": [{"name": "GTX 1080", "cc": 6.1, "driver": 581.0, "vram_gib": 8}]}
   {"gpus": [], "adapters": [{"name": "AMD Radeon RX 7800 XT", "vram_gib": 16}]}  {"avx2": false}
 """
-import ctypes, json, os, re, subprocess, sys
+import ctypes, json, os, re, struct, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import oscompat as OS  # noqa: E402  11/16 S2: Linux でも同じ調べ（RAM・CPU の機能・Radeon の見分けは OS ごと）
@@ -54,9 +54,9 @@ def driver_ok(have, need):
     return a + (0,) * (n - len(a)) >= b + (0,) * (n - len(b))
 # Radeon の名前 → engine（上から順に見る．内蔵の「Radeon(TM) Graphics」などはどれにも当たらない＝対応外）
 RADEON = [
-    (r"\bRX\s*9\d{3}[MS]?\b", "hip-rx9070"),     # 11/18 W8: ノート用の M・S 付き（RX 7600M・RX 6700S・RX 7600M XT）も
-    (r"\bRX\s*7\d{3}[MS]?\b", "hip-rdna3"),
-    (r"\bRX\s*6\d{3}[MS]?\b", "hip-rdna2"),
+    (r"\b(?:RX\s*9\d{3}[MS]?|(?:AI\s+)?PRO\s+R9\d{3})\b", "hip-rx9070"),  # RDNA4: RX 9060/9070 (XT), AI PRO R9700
+    (r"\b(?:RX\s*7\d{3}[MS]?|PRO\s+W7\d{3})\b", "hip-rdna3"),             # RDNA3: RX 7600-7900 (XT/XTX/M/S), PRO W7xxx
+    (r"\b(?:RX\s*6\d{3}[MS]?|PRO\s+W6\d{3})\b", "hip-rdna2"),             # RDNA2: RX 6400-6950 (XT/M/S), PRO W6xxx
 ]
 # Radeon の device ID の範囲 → engine（名前より先に見る．古い pci.ids の PC で名前が出なくても見分けられる）．
 # 係 L の setup.sh の RADEON_IDS・AMD_IGPU_IDS と同じ表（s2/check_gpu_tables.py が食い違いを見る）
@@ -76,6 +76,58 @@ IGPU_OK_NAME = r"radeon\s*(\(tm\))?\s*80[456]0s"                    # ID が取�
 IGPU_NAME_RE = (r"radeon\s*(\(tm\))?\s*graphics|radeon graphics|vega \d+ graphics"
                 r"|radeon\s*(\(tm\))?\s*\d{3}m\b")                      # 型番の無い名前，780M・890M・680M など
 HIP_IGPU_ARCHS = {"gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx90c"}   # strata-device の arch で内蔵と見る物
+# C23-HIP-2 (paired with 68d8601 P1-H8 + multi-warp release fences): Linux HIP archs verified safe for AMD_SERIALIZE_KERNEL=0
+HIP_SAFE_NO_SERIALIZE_ARCHS = frozenset({"gfx1100", "gfx1101", "gfx1102", "gfx1151", "gfx1200", "gfx1201"})
+HIP_RUNTIME_BESIDE = ("amdhip64_7.dll", "amd_comgr.dll")
+_SEM_FAILCRITICALERRORS = 0x0001
+_SEM_NOGPFAULTERRORBOX = 0x0002
+# 12/30 0.3.0 Vulkan Option 1: Intel Arc / Intel Core Ultra Xe iGPU / AMD non-HIP (680M gfx1035, RDNA1, Vega) / explicit override
+VIRTUAL_ADAPTER_RE = re.compile(
+    r"microsoft basic|llvmpipe|swiftshader|vmware|virtualbox|parsec|meta virtual|citrix|remote display|rdpdd",
+    re.I,
+)
+LEGACY_NV_ADAPTER_RE = re.compile(
+    r"\b(?:geforce\s+)?(?:gtx|gt|gts)\s*[1-9]\d{2}\b|\bquadro\s+[km]\d+|\btesla\s+(?:[km]\d+|p100)\b",
+    re.I,
+)
+INTEL_DISCRETE_ARC_RE = re.compile(r"\barc(?:\(tm\))?\s+(?:pro\s+)?[ab]\d{3}\b", re.I)
+INTEL_DISCRETE_ARC_RANGES = ((0x5690, 0x56CF), (0xE200, 0xE22F))
+
+
+def requested_backend(facts=None):
+    """Explicit backend override via facts['backend_override'] or SYNCSTRATA_BACKEND ('vulkan'|'hip'|'cuda'|None)."""
+    raw = (facts or {}).get("backend_override") if isinstance(facts, dict) else None
+    if not raw:
+        raw = os.environ.get("SYNCSTRATA_BACKEND")
+    s = str(raw or "").strip().lower()
+    if s in ("vulkan", "vk"):
+        return "vulkan"
+    if s in ("hip", "rocm"):
+        return "hip"
+    if s in ("cuda", "cuda13", "cuda12"):
+        return "cuda"
+    return None
+
+
+def backend_for_engine(eng):
+    """Map engine component kind ('cuda13', 'hip-rdna3', 'vulkan', ...) -> backend family ('cuda'|'hip'|'vulkan'|None)."""
+    s = str(eng or "").strip().lower()
+    if not s:
+        return None
+    if s == "vulkan" or s.startswith("vulkan-"):
+        return "vulkan"
+    if s.startswith("hip"):
+        return "hip"
+    if s.startswith("cuda"):
+        return "cuda"
+    return None
+
+
+def _norm_gfx_arch(arch):
+    """Normalize 'gfx1151:xnack-' -> 'gfx1151' (empty string if missing)."""
+    if not arch:
+        return ""
+    return str(arch).strip().lower().split(":", 1)[0]
 VRAM_WARN_GIB, RAM_WARN_GIB = 12, 32   # 11/15 本人: 推奨は RAM 32 GB・VRAM 12 GB．それ未満は注意
 EXIT_UNSUPPORTED = 8          # up の終了コード（対応外）
 
@@ -110,6 +162,12 @@ TEXTS = {   # 鍵 → (英語, 日本語, 中国語)．{gpu} などは値で埋�
     "vram_too_small": ("The GPU has only {vram_gib} GB of memory, which is not enough to run the engine. A GPU with {need} GB or more is needed.",
                        "GPU のメモリが {vram_gib} GB しかなく、エンジンを動かせません。{need} GB 以上の GPU が必要です。",
                        "显卡显存只有 {vram_gib} GB，无法运行引擎。需要 {need} GB 以上的显卡。"),
+    "vram_small": ("The GPU has only {vram_gib} GB of memory, so only the small models can run.",
+                   "GPU のメモリが {vram_gib} GB のため、使えるのは小さいモデルだけです。",
+                   "显卡显存只有 {vram_gib} GB，只能运行小型模型。"),
+    "vram_shared": ("This GPU shares the PC's memory ({vram_gib} GB of its own). Settings will be on the safe side.",
+                    "この GPU は PC のメモリを分け合って使います（専用のメモリは {vram_gib} GB）。安全な設定で起動します。",
+                    "此显卡与电脑共享内存（专用显存 {vram_gib} GB），将使用保守的设置。"),
     "vram_low": ("The GPU has only {vram_gib} GB of memory, so it may be slow (12 GB or more is recommended).",
                  "GPU のメモリが {vram_gib} GB と少ないため、遅くなることがあります（12 GB 以上を推奨）。",
                  "显卡显存只有 {vram_gib} GB，可能较慢（建议 12 GB 以上）。"),
@@ -122,6 +180,9 @@ TEXTS = {   # 鍵 → (英語, 日本語, 中国語)．{gpu} などは値で埋�
     "no_avx512": ("This CPU has no AVX-512. It works, but expect it to be about 10% slower.",
                   "この CPU は AVX-512 に対応していません。動きますが、1 割ほど遅くなる見込みです。",
                   "此 CPU 不支持 AVX-512。可以运行，但预计会慢约 10%。"),
+    "avx_vnni_no_avx512": ("This CPU has no AVX-512, but supports AVX-VNNI (accelerated CPU path active).",
+                           "この CPU は AVX-512 に対応していませんが、AVX-VNNI に対応しています（高速な CPU 経路を使用します）。",
+                           "此 CPU 不支持 AVX-512，但支持 AVX-VNNI（将使用加速 CPU 路径）。"),
 }
 
 
@@ -136,7 +197,8 @@ def text(item, lang="ja"):
 def _nvidia():
     try:
         o = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version,memory.total", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=10, creationflags=0x08000000)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                           creationflags=0x08000000 if os.name == "nt" else 0)
     except (OSError, subprocess.TimeoutExpired):
         return []
     gpus = []
@@ -163,7 +225,7 @@ def _adapters_linux():
         return out
     names = {}
     try:
-        o = subprocess.run(["lspci", "-mm", "-D"], capture_output=True, text=True, timeout=8).stdout
+        o = subprocess.run(["lspci", "-mm", "-D"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8).stdout
         for l in o.splitlines():
             m = re.match(r'^(\S+)\s+"([^"]*)"\s+"([^"]*)"\s+"([^"]*)"', l)
             if m and re.search(r"VGA|Display|3D", m.group(2)):
@@ -173,31 +235,36 @@ def _adapters_linux():
     for c in cards:
         dev = os.path.join(base, c, "device")
         try:
-            vendor = open(os.path.join(dev, "vendor")).read().strip().lower()
+            with open(os.path.join(dev, "vendor"), encoding="utf-8", errors="replace") as _fh:
+                vendor = _fh.read().strip().lower()
         except OSError:
             continue
         slot = os.path.basename(os.path.realpath(dev)).lower()
         name = names.get(slot)
         if not name:
             try:
-                name = open(os.path.join(dev, "product_name")).read().strip()
+                with open(os.path.join(dev, "product_name"), encoding="utf-8", errors="replace") as _fh:
+                    name = _fh.read().strip()
             except OSError:
                 name = None
         if vendor == "0x1002" and not name:
             try:
-                o = subprocess.run(["rocm-smi", "--showproductname", "--json"], capture_output=True, text=True, timeout=8).stdout
+                o = subprocess.run(["rocm-smi", "--showproductname", "--json"], capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=8).stdout
                 j = json.loads(o or "{}")
                 name = next((v.get("Card series") or v.get("Card model") for v in j.values() if isinstance(v, dict)), None)
             except Exception:
                 name = None
         vram = None
         try:
-            vram = round(int(open(os.path.join(dev, "mem_info_vram_total")).read()) / 1024 ** 3, 1)
+            with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8", errors="replace") as _fh:
+                vram = round(int(_fh.read()) / 1024 ** 3, 1)
         except (OSError, ValueError):
             pass
         vend = {"0x1002": "AMD", "0x10de": "NVIDIA", "0x8086": "Intel"}.get(vendor, vendor)
         try:
-            dev_id = int(open(os.path.join(dev, "device")).read().strip(), 16)
+            with open(os.path.join(dev, "device"), encoding="utf-8", errors="replace") as _fh:
+                dev_id = int(_fh.read().strip(), 16)
         except (OSError, ValueError):
             dev_id = None
         nm = name or f"{vend} GPU" + (f" ({dev_id:#06x})" if dev_id is not None else "")
@@ -257,12 +324,58 @@ def _ram_gib():
 _cache = None
 
 
+def probe_hip_runtime(facts=None):
+    """Return True when the local OS appears able to execute AMD ROCm/HIP engines (0-GPU, fast filesystem check).
+    - Linux: requires accessible /dev/kfd (amdgpu KFD kernel node + render/video permission; userspace ROCm libs
+      are bundled inside engine-hip-*/bin/rocm/lib).
+    - Windows: checks for AMD Adrenalin HIP driver or bundled ROCm runtime (amdhip64_7.dll / amdhip64.dll) in
+      System32, PATH, or any installed engine-hip-* directory."""
+    is_win = (facts.get("os") == "windows") if (isinstance(facts, dict) and facts.get("os")) else OS.IS_WIN
+    if not is_win:
+        return os.path.exists("/dev/kfd") and os.access("/dev/kfd", os.R_OK | os.W_OK)
+    dirs = []
+    sys32 = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+    if os.path.isdir(sys32):
+        dirs.append(sys32)
+    for p in (os.environ.get("PATH") or "").split(os.pathsep):
+        if p and os.path.isdir(p):
+            dirs.append(p)
+    here = os.path.dirname(os.path.abspath(__file__))
+    app_dir = os.path.dirname(here)
+    places = [app_dir]
+    try:
+        fn = getattr(sys.modules.get("sync_home"), "engines_places", None)
+        if fn:
+            places = list(fn())
+    except Exception:  # noqa: BLE001
+        pass
+    for pl in places:
+        if not os.path.isdir(pl):
+            continue
+        try:
+            for nm in os.listdir(pl):
+                if nm.lower().startswith("engine-hip"):
+                    for sub in ("bin", os.path.join("bin", "rocm", "bin")):
+                        d = os.path.join(pl, nm, sub)
+                        if os.path.isdir(d):
+                            dirs.append(d)
+        except OSError:
+            pass
+    for d in dirs:
+        for dll in ("amdhip64_7.dll", "amdhip64.dll"):
+            if os.path.isfile(os.path.join(d, dll)):
+                return True
+    return False
+
+
 def probe():
     global _cache
     if _cache is not None and not os.environ.get("SYNC_ENV_OVERRIDE"):
         return _cache
     avx2, avx512 = OS.cpu_flags()
-    facts = {"gpus": _nvidia(), "avx2": avx2, "avx512": avx512, "ram_gib": _ram_gib(), "os": "windows" if OS.IS_WIN else "linux"}
+    avx_vnni = OS.cpu_avx_vnni() if hasattr(OS, "cpu_avx_vnni") else False
+    facts = {"gpus": _nvidia(), "avx2": avx2, "avx512": avx512, "avx_vnni": avx_vnni,
+             "ram_gib": _ram_gib(), "os": "windows" if OS.IS_WIN else "linux"}
     try:
         ov = json.loads(os.environ.get("SYNC_ENV_OVERRIDE") or "{}")
     except ValueError:
@@ -277,6 +390,9 @@ def probe():
     facts.update(ov)
     if "adapters" not in facts:
         facts["adapters"] = _adapters()     # 11/18 W8: NVIDIA があっても Radeon を調べる（NVIDIA が全部対応外のとき Radeon を使うため．pick_gpu は対応する NVIDIA を先に選ぶ）
+    # APP-P1-03: Probe real host HIP runtime availability when not using synthetic adapter/OS overrides
+    if "hip_runtime_ok" not in ov and "adapters" not in ov and "gpus" not in ov and "os" not in ov:
+        facts["hip_runtime_ok"] = probe_hip_runtime(facts)
     _cache = facts
     return facts
 
@@ -348,24 +464,182 @@ def _pick_radeon(f):
     return dict(ads[0], vendor="amd"), None, "too_old"
 
 
+def _is_virtual_adapter(a):
+    ven = str((a or {}).get("vendor_id") or "").strip().lower()
+    name = str((a or {}).get("name") or "")
+    return ven == "0x1414" or bool(VIRTUAL_ADAPTER_RE.search(name))
+
+
+def _is_intel_adapter(a):
+    ven = str((a or {}).get("vendor_id") or "").strip().lower()
+    name = str((a or {}).get("name") or "")
+    return ven == "0x8086" or bool(re.search(r"\bintel\b", name, re.I))
+
+
+def _is_intel_integrated(a):
+    d = _dev_id(a)
+    if d is not None:
+        for lo, hi in INTEL_DISCRETE_ARC_RANGES:
+            if lo <= d <= hi:
+                return False
+    name = str((a or {}).get("name") or "")
+    if INTEL_DISCRETE_ARC_RE.search(name):
+        return False
+    return True
+
+
+def _vulkan_available(facts=None):
+    req = requested_backend(facts)
+    if req == "vulkan":
+        return True
+    if req in ("cuda", "hip"):
+        return False
+    return bool(engine_caps("vulkan", facts))
+
+
+def _pick_vulkan(f, include_nvidia=False):
+    """Pick best Vulkan-capable GPU (Intel Arc/Xe, AMD non-HIP 680M/RDNA1/Vega, Pascal+ NVIDIA fallback, or explicit override).
+    APP-P1-05: Reject NVIDIA Maxwell (sm_52) / Kepler / Tesla P100 (cc < 6.1) and unknown zero/missing-VRAM third-party adapters."""
+    win = f.get("os", "windows" if os.name == "nt" else "linux") == "windows"
+    cands = []
+    seen_names = set()
+    if include_nvidia:
+        for g in f.get("gpus") or []:
+            nm = str(g.get("name") or "")
+            if _is_virtual_adapter(g):
+                continue
+            seen_names.add(nm.lower())
+            try:
+                cc_val = float(g.get("cc")) if g.get("cc") is not None else None
+            except (TypeError, ValueError):
+                cc_val = None
+            if cc_val is not None and cc_val < 6.1:
+                continue
+            cands.append((dict(g, vendor="nvidia", integrated=False), "vulkan", "experimental"))
+    for a in f.get("adapters") or []:
+        if _is_virtual_adapter(a):
+            continue
+        nm = str(a.get("name") or "")
+        ven = str(a.get("vendor_id") or "").strip().lower()
+        is_nv = (ven == "0x10de") or bool(re.search(r"nvidia|geforce|quadro|tesla|rtx|gtx", nm, re.I))
+        if is_nv:
+            if not include_nvidia or nm.lower() in seen_names:
+                continue
+            if LEGACY_NV_ADAPTER_RE.search(nm):
+                continue
+            cands.append((dict(a, vendor="nvidia", integrated=False), "vulkan", "experimental"))
+            continue
+        is_amd = (ven == "0x1002") or bool(re.search(r"radeon|\bamd\b", nm, re.I))
+        if is_amd:
+            _, _, integrated = amd_class(a, win)
+            cands.append((dict(a, vendor="amd", integrated=bool(integrated)), "vulkan", "experimental"))
+            continue
+        if _is_intel_adapter(a):
+            cands.append((dict(a, vendor="intel", integrated=_is_intel_integrated(a)), "vulkan", "experimental"))
+            continue
+        try:
+            _v_ok = a.get("vram_gib") is not None and float(a.get("vram_gib")) > 0
+        except (TypeError, ValueError):
+            _v_ok = False
+        if _v_ok:
+            cands.append((dict(a, vendor=ven or "other", integrated=False), "vulkan", "experimental"))
+    if not cands:
+        return None
+    # Prefer discrete over integrated, then larger VRAM
+    return max(cands, key=lambda c: (not c[0].get("integrated"), float(c[0].get("vram_gib") or 0)))
+
+
+def _driver_min_for(eng, facts=None):
+    win = (facts or {}).get("os", "windows" if os.name == "nt" else "linux") == "windows"
+    tbl = DRIVER_MIN_WIN if win else DRIVER_MIN_LINUX
+    return tbl.get(eng)
+
+
+def _cuda_arch_supported(eng, cc, facts=None):
+    """Return True if the CUDA engine kind ('cuda13'/'cuda12') actually ships code for compute capability `cc`.
+    v0.3.0 CUDA 13 binaries compile sm_80/86/89/120 (+ PTX compute_80/86/89/120); Turing (sm_75) and
+    Pascal/Volta (sm_60/61/70) have NO kernel image and must fall back cleanly to Option-1 Vulkan."""
+    try:
+        ccf = float(cc or 0)
+    except (TypeError, ValueError):
+        return False
+    caps = engine_caps(eng, facts) if eng else {}
+    if eng == "cuda12" and not caps:
+        return False
+    arch_lists = [c.get("cuda_archs") for c in caps.values() if isinstance(c, dict) and c.get("cuda_archs")]
+    if arch_lists:
+        return any(arch_ok(al, ccf) for al in arch_lists)
+    if eng == "cuda13":
+        return ccf >= 8.0
+    return False
+
+
+def _nvidia_cuda_runnable(g, eng, facts=None):
+    """Return (True, None) when NVIDIA GPU `g` can execute `eng` natively; otherwise (False, reason)."""
+    if not g or not eng:
+        return False, "cuda_arch_unsupported"
+    if not _cuda_arch_supported(eng, g.get("cc"), facts):
+        return False, "cuda_arch_unsupported"
+    need = _driver_min_for(eng, facts)
+    if need and not driver_ok(g.get("driver", "0"), need):
+        return False, "cuda_driver_old"
+    return True, None
+
+
 def pick_gpu(f):
     """使う GPU と engine．返り値 (gpu の辞書, engine か None, 種類 ok|untested|turing|experimental|too_old|igpu|none)．
-    11/18 W8: 対応する NVIDIA があればそれ（VRAM の大きい物）．NVIDIA が全部対応外のときは，対応する Radeon があればそれ．
-    どちらも無ければ NVIDIA の断り（NVIDIA が無ければ Radeon の断り）"""
+    0.3.0 Priority:
+      - Explicit SYNCSTRATA_BACKEND=vulkan|hip|cuda overrides auto priority.
+      - Auto: 1) NVIDIA sm_80+ with R580+ driver -> CUDA 13,
+              2) AMD ROCm HIP-supported GPU (when hip_runtime_ok!=False) -> HIP,
+              3) Option-1 Vulkan fallback (NVIDIA Turing sm_75 / Pascal sm_61 / Volta / older driver <R580,
+                 Intel Arc/Xe, AMD non-HIP 680M/780M/890M/RDNA1/Vega, or HIP-unavailable AMD) -> vulkan."""
     gpus = f.get("gpus") or []
+    req = requested_backend(f)
+    if req == "vulkan":
+        return _pick_vulkan(f, include_nvidia=True) or (None, None, "none")
+    if req == "cuda":
+        return _pick_nvidia(gpus) if gpus else (None, None, "none")
+    if req == "hip":
+        return _pick_radeon(f) or (None, None, "none")
+
     nv = _pick_nvidia(gpus) if gpus else None
-    if nv and nv[1] and not _too_small(nv[0]):
+    nv_ok, nv_fb_why = _nvidia_cuda_runnable(nv[0], nv[1], f) if (nv and nv[1]) else (False, "cuda_arch_unsupported")
+    if nv and nv_ok and not _too_small(nv[0], nv[1], f):
         return nv
     rd = _pick_radeon(f)
-    if rd and rd[1] and not (nv and nv[1] and _too_small(rd[0])):
-        # 11/22 0.1.5 候補（レビュー R1）: 対応する NVIDIA でも VRAM が最小（約 7.04 GiB）に届かない物（GT 1030・GTX 1650・RTX 3050 6GB など）しか
-        # 無く，対応する Radeon が届くなら Radeon を選ぶ（前は NVIDIA を選んで vram_too_small で止まっていた）．Radeon も届かなければ前と同じ NVIDIA
+    hip_ok = f.get("hip_runtime_ok", True) is not False
+    # APP-P0-04: Always gate HIP routing on _too_small() (unconditionally, not only when nv_ok), so 4 GB Radeon
+    # (e.g. RX 6500 XT / RX 6400) falls through cleanly to Option-1 Vulkan instead of failing with EXIT=8.
+    if rd and rd[1] and hip_ok and not _too_small(rd[0], rd[1], f):
         return rd
+    # Runnable sm_80+ NVIDIA with low VRAM (e.g. RTX 3050 6 GB -> low_vram cuda13-q4_lite) still prefers CUDA 13
+    if nv and nv_ok:
+        return nv
+    # 0.3.0 Option 1 Vulkan fallback: non-CUDA-13 NVIDIA (Turing sm_75, Pascal sm_61, Volta sm_70, <R580 driver,
+    # or NVIDIA adapter when nvidia-smi fails), Intel Arc/Xe, AMD non-HIP / 4 GB Radeon / HIP-unavailable AMD.
+    if _vulkan_available(f):
+        vk = _pick_vulkan(f, include_nvidia=True)
+        if vk:
+            g_vk, e_vk, k_vk = vk
+            if g_vk.get("vendor") == "nvidia":
+                if nv and nv_fb_why:
+                    g_vk = dict(g_vk, fallback_reason=nv_fb_why)
+                elif not nv:
+                    g_vk = dict(g_vk, fallback_reason="nvidia_smi_missing")
+            elif rd and rd[1] and _too_small(rd[0], rd[1], f):
+                g_vk = dict(g_vk, fallback_reason="hip_vram_too_small")
+            elif rd and rd[1] and not hip_ok:
+                g_vk = dict(g_vk, fallback_reason="hip_runtime_missing")
+            return g_vk, e_vk, k_vk
     return nv or rd or (None, None, "none")
 
 
-def _too_small(g):
-    """VRAM が分かっていて最小の席の数に届かない GPU か（分からない物は届くと見る＝前と同じ扱い）"""
+def _too_small(g, eng=None, facts=None):
+    """VRAM が分かっていて最小の席の数に届かない GPU か（分からない物は届くと見る＝前と同じ扱い）．
+    対応する内蔵（Strix Halo）の数は BIOS の割り当てなので，その PC 用の印のあるエンジンなら届くと見る（shared_memory_ok）"""
+    if g.get("integrated") and shared_memory_ok(eng, facts):
+        return False
     try:
         return g.get("vram_gib") is not None and float(g["vram_gib"]) < _min_vram_gib()
     except (TypeError, ValueError):
@@ -384,9 +658,9 @@ def parse_hip_devices(text):
             continue
         if not found:
             continue
-        a = re.match(r"arch\s+(gfx[0-9a-f]+)\s*,\s*([\d.]+)\s*GiB(.*)$", s)
+        a = re.match(r"arch\s+(gfx[0-9a-f]+(?::[^,\s]+)?)\s*,\s*([\d.]+)\s*GiB(.*)$", s, re.I)
         if a and not found[-1]["arch"]:
-            found[-1]["arch"], found[-1]["vram_gb"] = a.group(1), float(a.group(2))
+            found[-1]["arch"], found[-1]["vram_gb"] = _norm_gfx_arch(a.group(1)), float(a.group(2))
             found[-1]["integrated"] = "integrated" in a.group(3)
         elif s.startswith("cannot run:"):
             found[-1]["cannot_run"] = s[len("cannot run:"):].strip()
@@ -405,22 +679,176 @@ def pick_hip_ordinal(devices):
     return max(pool, key=lambda d: (round(d["vram_gb"]), -d["index"]))["index"]
 
 
-def hip_ordinal(engine_exe, lib_dirs=None):
-    """キットの strata-device --list-devices を流して，使う HIP の装置の番号を返す（流せない・出力が読めないときは None）．軽い（GPU の計算はしない）"""
-    probe = os.path.join(os.path.dirname(engine_exe), "strata-device.exe" if os.name == "nt" else "strata-device")
-    if not os.path.isfile(probe):
+def _pe_imported_dlls(exe_path):
+    """Return lowercase static PE import DLL names for a Windows binary, or [] for non-PE/unreadable files."""
+    if os.name != "nt" or not exe_path:
+        return []
+    try:
+        if os.path.getsize(exe_path) < 64:
+            return []
+        with open(exe_path, "rb") as f:
+            data = f.read()
+        if data[:2] != b"MZ":
+            return []
+        e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+        if e_lfanew + 24 > len(data) or data[e_lfanew:e_lfanew + 4] != b"PE\0\0":
+            return []
+        num_sec, = struct.unpack_from("<H", data, e_lfanew + 6)
+        opt_sz, = struct.unpack_from("<H", data, e_lfanew + 20)
+        opt_off = e_lfanew + 24
+        magic, = struct.unpack_from("<H", data, opt_off)
+        dd_off = opt_off + (112 if magic == 0x20B else 96)
+        imp_rva, _ = struct.unpack_from("<II", data, dd_off + 8)
+        if not imp_rva:
+            return []
+        sec_off = opt_off + opt_sz
+        secs = []
+        for i in range(num_sec):
+            o = sec_off + i * 40
+            if o + 40 > len(data):
+                break
+            vsz, vrva, rsz, rptr = struct.unpack_from("<IIII", data, o + 8)
+            secs.append((vrva, max(vsz, rsz), rptr))
+
+        def rva_to_off(rva):
+            for vrva, sz, rptr in secs:
+                if vrva <= rva < vrva + sz:
+                    return rptr + (rva - vrva)
+            return None
+
+        off = rva_to_off(imp_rva)
+        out = []
+        while off is not None and off + 20 <= len(data):
+            _, _, _, name_rva, _ = struct.unpack_from("<IIIII", data, off)
+            if not name_rva:
+                break
+            no = rva_to_off(name_rva)
+            if no is None:
+                break
+            end = data.find(b"\0", no)
+            if end < 0:
+                break
+            out.append(data[no:end].decode("ascii", "replace").lower())
+            off += 20
+        return out
+    except (OSError, struct.error, ValueError):
+        return []
+
+
+def _hip_dll_missing(probe_path, search_dirs):
+    """Pre-check statically imported HIP runtime DLLs (e.g. amdhip64_7.dll) on Windows so launching
+    strata-device.exe on systems without ROCm / amdhip64_7.dll never exits 0xC0000135 or triggers a modal box."""
+    if os.name != "nt":
         return None
+    hip_req = {n.lower() for n in HIP_RUNTIME_BESIDE}
+    imported = [d for d in _pe_imported_dlls(probe_path) if d in hip_req or d.startswith("amdhip64")]
+    if not imported:
+        return None
+    dirs = [d for d in (search_dirs or []) if d and os.path.isdir(d)]
+    sys32 = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+    if os.path.isdir(sys32):
+        dirs.append(sys32)
+    for p in (os.environ.get("PATH") or "").split(os.pathsep):
+        if p and os.path.isdir(p):
+            dirs.append(p)
+    for dll in imported:
+        if not any(os.path.isfile(os.path.join(d, dll)) for d in dirs):
+            return dll
+    return None
+
+
+def _run_no_popup(cmd, **kw):
+    """Run a child process on Windows with SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX so a missing
+    DLL (0xC0000135) or crash never displays a blocking modal dialog in interactive desktop sessions."""
+    if os.name != "nt":
+        return subprocess.run(cmd, **kw)
+    k32 = None
+    prev = None
+    try:
+        k32 = ctypes.windll.kernel32
+        cur = k32.GetErrorMode() if hasattr(k32, "GetErrorMode") else 0
+        prev = k32.SetErrorMode(cur | _SEM_FAILCRITICALERRORS | _SEM_NOGPFAULTERRORBOX)
+    except Exception:
+        k32 = None
+    try:
+        return subprocess.run(cmd, **kw)
+    finally:
+        if k32 is not None and prev is not None:
+            try:
+                k32.SetErrorMode(prev)
+            except Exception:
+                pass
+
+
+def hip_probe(engine_exe, lib_dirs=None):
+    """Run `strata-device --list-devices` once and return (ordinal, arch, devices).
+    Returns (None, None, []) if strata-device is absent, required HIP runtime DLLs (amdhip64_7.dll) are
+    missing, fails, or reports no runnable device."""
+    exe_name = "strata-device.exe" if os.name == "nt" else "strata-device"
+    candidates = []
+    if engine_exe:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(engine_exe)), exe_name))
+    for d in (lib_dirs or []):
+        if d:
+            candidates.append(os.path.join(os.path.abspath(d), exe_name))
+    # 12/30 0.3.0 E1-P1: shape engines (engine-hip-*-q4_lite/bin, engine-hip-*-m5n/bin) may omit strata-device;
+    # search sibling base engine-hip-*/bin directories so Ryzen iGPU + discrete Radeon never falls back to device 0 (iGPU).
+    if engine_exe:
+        eng_dir = os.path.dirname(os.path.abspath(engine_exe))
+        eng_pkg = os.path.dirname(eng_dir)
+        pkg_name = os.path.basename(eng_pkg)
+        parent = os.path.dirname(eng_pkg)
+        m = re.match(r"^(engine-hip-[^-]+(?:-[^-]+)?)-(q4_lite|m5n)$", pkg_name, re.I)
+        if m:
+            candidates.append(os.path.join(parent, m.group(1), "bin", exe_name))
+        try:
+            if os.path.isdir(parent):
+                for name in sorted(os.listdir(parent)):
+                    if name.lower().startswith("engine-hip"):
+                        candidates.append(os.path.join(parent, name, "bin", exe_name))
+                        candidates.append(os.path.join(parent, name, exe_name))
+        except OSError:
+            pass
+    probe = next((p for p in candidates if p and os.path.isfile(p)), None)
+    if not probe:
+        return None, None, []
+    probe_dir = os.path.dirname(probe)
     env = dict(os.environ)
     var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
-    dirs = [d for d in (lib_dirs or []) if os.path.isdir(d)]
+    raw_dirs = [probe_dir] + ([os.path.dirname(os.path.abspath(engine_exe))] if engine_exe else []) + list(lib_dirs or [])
+    dirs, seen_d = [], set()
+    for d in raw_dirs:
+        if d and os.path.isdir(d):
+            k = os.path.normcase(os.path.abspath(d))
+            if k not in seen_d:
+                seen_d.add(k)
+                dirs.append(d)
+    if _hip_dll_missing(probe, dirs):
+        return None, None, []
     if dirs:
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     try:
-        r = subprocess.run([probe, "--list-devices"], capture_output=True, text=True, timeout=60, cwd=os.path.dirname(probe), env=env,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+        r = _run_no_popup([probe, "--list-devices"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=60, cwd=probe_dir, env=env, creationflags=flags)
     except (OSError, subprocess.SubprocessError):
-        return None
-    return pick_hip_ordinal(parse_hip_devices(r.stdout)) if r.returncode == 0 else None
+        return None, None, []
+    devices = parse_hip_devices(r.stdout or "")
+    if r.returncode != 0:
+        return None, None, devices
+    ordinal = pick_hip_ordinal(devices)
+    arch = None
+    if ordinal is not None:
+        for d in devices:
+            if d["index"] == ordinal:
+                arch = _norm_gfx_arch(d.get("arch")) or None
+                break
+    return ordinal, arch, devices
+
+
+def hip_ordinal(engine_exe, lib_dirs=None):
+    """キットの strata-device --list-devices を流して，使う HIP の装置の番号を返す（流せない・出力が読めないときは None）．軽い（GPU の計算はしない）"""
+    return hip_probe(engine_exe, lib_dirs=lib_dirs)[0]
 
 
 def _min_vram_gib():
@@ -428,9 +856,104 @@ def _min_vram_gib():
     return wintune.min_vram_gib()
 
 
+def engine_caps(kind, facts=None):
+    """この種類のエンジンの部品（engine-<種類>・engine-<種類>-<形>）の印
+    {部品: {"cuda_archs": [75, 86, …], "min_vram_gib": 3.8, "shared_memory": true}}．
+    入っている部品はその _pkg/component.json の印（印が無い＝古いエンジンは {}）．入っていない部品は，起動の道具と一緒に配る
+    engine-caps.json（エンジンはモデルと一緒に落とすので，入れる前にも答えが要る）．どちらにも無ければ，その部品は並びに出ない"""
+    if facts and "engine_caps" in facts:      # 試し（SYNC_ENV_OVERRIDE）
+        return facts["engine_caps"] or {}
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def read(p):
+        try:
+            with open(p, encoding="utf-8-sig") as fh:
+                d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    shipped = read(os.path.join(here, "engine-caps.json")).get("engines")
+    out = {k: v for k, v in (shipped if isinstance(shipped, dict) else {}).items()
+           if isinstance(v, dict) and (k == f"engine-{kind}" or k.startswith(f"engine-{kind}-"))}
+    places = [os.path.dirname(here)]
+    try:      # 0.3.0: エンジンの部品は入れた先の外にも移せる（sync_home.engines_places）
+        fn = getattr(sys.modules.get("sync_home"), "engines_places", None)
+        places = list(fn()) if fn else places
+    except Exception:      # noqa: BLE001
+        pass
+    exe = "strata.exe" if os.name == "nt" else "strata"
+    for pl in places:
+        try:
+            names = [n for n in os.listdir(pl) if n == f"engine-{kind}" or n.startswith(f"engine-{kind}-")]
+        except OSError:
+            continue
+        for n in names:
+            if os.path.isfile(os.path.join(pl, n, "bin", exe)):
+                c = read(os.path.join(pl, n, "_pkg", "component.json"))
+                caps_in_pkg = {k: c[k] for k in ("cuda_archs", "min_vram_gib", "shared_memory") if k in c}
+                if caps_in_pkg:
+                    merged = dict(out.get(n) or {})
+                    merged.update(caps_in_pkg)
+                    out[n] = merged
+                else:
+                    out.setdefault(n, {})
+    if kind == "vulkan":
+        vk_root = os.path.join(os.path.dirname(here), "engine", "vulkan")
+        x = ".exe" if os.name == "nt" else ""
+        for part_id, rels in (
+            ("engine-vulkan", (os.path.join("sync", "strata_vulkan" + x), "strata_vulkan" + x)),
+            ("engine-vulkan-q4_lite", (os.path.join("melc", "strata_vulkan" + x), "strata_vulkan" + x)),
+            ("engine-vulkan-m5n", (os.path.join("balt", "strata-m5n-vulkan" + x), "strata-m5n-vulkan" + x)),
+        ):
+            if any(os.path.isfile(os.path.join(vk_root, rel)) for rel in rels):
+                out.setdefault(part_id, {"shared_memory": True})
+    return out
+
+
+def arch_ok(archs, cc):
+    """エンジンに入っている世代（80・86・89・120 など）に，この GPU（compute_cap）で動く物があるか．
+    同じ世代のネイティブ cubin（int(a)//10 == n//10 and a <= n）に加えて，compute_120 PTX を含む
+    CUDA 13 ビルドでは sm_80+（Hopper sm_90 / 将来の sm_121+ を含む）の PTX JIT 前方互換を許し，
+    sm_75 以下の Turing/Pascal/Volta は確実に弾く．"""
+    try:
+        n = int(round(float(cc) * 10))
+        ints = [int(a) for a in (archs or [])]
+        if not ints:
+            return False
+        if any(a // 10 == n // 10 and a <= n for a in ints):
+            return True
+        return max(ints) >= 120 and n >= min(ints)
+    except (TypeError, ValueError):
+        return False
+
+
+def low_vram(kind, g, facts=None):
+    """VRAM が min_vram_gib に届かない GPU で使えるエンジン: {"floor": 要る VRAM の最小（GiB）, "parts": [部品…]}．無ければ None（断る）．
+    CUDA は cuda_archs と min_vram_gib の両方がある部品だけ，Vulkan は min_vram_gib がある部品を許す（Turing/Pascal 6 GB の Vulkan 退避対応）．
+    Radeon HIP の部品には cuda_archs が無いので，今までどおり断る．"""
+    ok = {}
+    for part, c in engine_caps(kind, facts).items():
+        try:
+            v = float(c.get("min_vram_gib") or 0)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if v > 0 and (kind == "vulkan" or arch_ok(c.get("cuda_archs"), g.get("cc"))):
+            ok[part] = v
+    return {"floor": min(ok.values()), "parts": sorted(ok)} if ok else None
+
+
+def shared_memory_ok(kind, facts=None):
+    """PC のメモリを分け合う GPU（対応する内蔵＝Strix Halo）を，専用の割り当てが小さくても通すか．この種類のエンジンの部品が全部，
+    印 shared_memory（true）を持つ時だけ．この GPU では，起動の道具が数える RAM とエンジンが VRAM として取る RAM が同じ物なので，
+    二重に数えない事を本物で確かめたエンジンだけに付ける．印の無い今は，今までどおり断る"""
+    caps = engine_caps(kind, facts) if kind else {}
+    return bool(caps) and all(isinstance(c, dict) and c.get("shared_memory") is True for c in caps.values())
+
+
 def check(facts=None):
     f = facts or probe()
     blockers, warnings = [], []
+    low, shared = None, False      # 12/27: 小さい VRAM の型・PC のメモリを分け合う GPU
     g, eng, kind = pick_gpu(f)
     name = (g or {}).get("name", "")
     if kind == "none":
@@ -450,13 +973,35 @@ def check(facts=None):
         warnings.append({"key": "gpu_untested", "gpu": name})
     elif kind == "experimental":
         warnings.append({"key": "gpu_experimental", "gpu": name})
-    if g and g.get("vendor") == "nvidia" and eng and not driver_ok(g.get("driver", "0"), DRIVER_MIN.get(eng, "0")):
-        blockers.append({"key": "driver_old", "driver": g.get("driver"), "need": DRIVER_MIN[eng]})
+    if g and g.get("vendor") == "nvidia" and eng and str(eng).startswith("cuda"):
+        if not _cuda_arch_supported(eng, g.get("cc"), f):
+            _cc_v = float(g.get("cc") or 0)
+            blockers.append({"key": "gpu_p100" if 6.0 <= _cc_v < 6.1 else "gpu_too_old", "gpu": name})
+        _need_drv = _driver_min_for(eng, f)
+        if _need_drv and not driver_ok(g.get("driver", "0"), _need_drv):
+            blockers.append({"key": "driver_old", "driver": g.get("driver"), "need": _need_drv})
+    elif g and g.get("fallback_reason") == "cuda_driver_old":
+        # APP-P1-04: Non-blocking driver update warning when RTX 30/40/50 falls back to Vulkan on <R580 driver
+        _need_drv = _driver_min_for("cuda13", f)
+        warnings.append({"key": "driver_old", "driver": g.get("driver"), "need": _need_drv, "fallback": "vulkan"})
     if g and eng:
         if g.get("vram_gib") is None:
-            warnings.append({"key": "vram_unknown"})
+            if not g.get("integrated") and g.get("vendor") not in ("nvidia", "amd", "intel"):
+                blockers.append({"key": "vram_too_small", "vram_gib": 0, "need": int(-(-_min_vram_gib() // 1))})
+            else:
+                warnings.append({"key": "vram_unknown"})
         elif float(g["vram_gib"]) < _min_vram_gib():      # 11/18 W7: 席が最小の数に届かない VRAM は，起動を試す前に止める
-            blockers.append({"key": "vram_too_small", "vram_gib": g.get("vram_gib"), "need": int(-(-_min_vram_gib() // 1))})
+            if g.get("integrated") and shared_memory_ok(eng, f):      # 12/27: 量の分からない GPU と同じ設定で起こす（部品に印がある時だけ）
+                shared = True
+                warnings.append({"key": "vram_shared", "vram_gib": g.get("vram_gib")})
+            else:                        # 12/27: 小さい VRAM で動くエンジン（部品の印）があれば通す．無ければ今までどおり断る
+                low = low_vram(eng, g, f)
+                if low and float(g["vram_gib"]) >= low["floor"]:
+                    warnings.append({"key": "vram_small", "vram_gib": g.get("vram_gib")})
+                else:
+                    blockers.append({"key": "vram_too_small", "vram_gib": g.get("vram_gib"),
+                                     "need": int(-(-(low["floor"] if low else _min_vram_gib()) // 1))})
+                    low = None
         elif float(g["vram_gib"]) + 0.5 < VRAM_WARN_GIB:
             warnings.append({"key": "vram_low", "vram_gib": g.get("vram_gib")})
     if not f.get("avx2", True):
@@ -466,15 +1011,29 @@ def check(facts=None):
     ram_x = float(f.get("ram_installed_gib") or f.get("ram_gib") or 0)
     if not ramtier.fits(ram_x, RAM_WARN_GIB):
         warnings.append({"key": "ram_low", "ram_gib": round(float(f["ram_installed_gib"])) if f.get("ram_installed_gib") else f.get("ram_gib")})
-    notes = [] if f.get("avx512", True) else [{"key": "no_avx512"}]
-    return {"ok": not blockers, "blockers": blockers, "warnings": warnings, "notes": notes,
-            "engine": eng, "gpu": {"name": name, "vendor": (g or {}).get("vendor"), "kind": kind,
-                                                              "vram_gib": (g or {}).get("vram_gib"), "engine": eng,
+    if f.get("avx512", True):
+        notes = []
+    elif f.get("avx_vnni", False):
+        notes = [{"key": "avx_vnni_no_avx512"}]
+    else:
+        notes = [{"key": "no_avx512"}]
+    _bk = backend_for_engine(eng)
+    r = {"ok": not blockers, "blockers": blockers, "warnings": warnings, "notes": notes,
+            "engine": eng, "backend": _bk, "gpu": {"name": name, "vendor": (g or {}).get("vendor"), "kind": kind,
+                                                              "vram_gib": (g or {}).get("vram_gib"), "engine": eng, "backend": _bk,
+                                                              "integrated": bool((g or {}).get("integrated")),
                                                               # 11/19 0.1.2: 選んだ NVIDIA の GPU の nvidia-smi の番号．前は返しておらず，
                                                               # sync_launch の「選んだ GPU を先頭に・エンジンをその番号で」が働かず，
                                                               # GPU が 2 枚の PC でいつも 0 番で動いた（4060＋3060 で 3060 を選んでも 4060）
                                                               "index": (g or {}).get("index") if (g or {}).get("vendor") == "nvidia" else None},
             "facts": f}
+    if low:           # 12/27: この 2 つの欄は，当たる PC にだけ付く（ほかの PC の答えは前と同じ）
+        r["gpu"]["low_vram"] = low
+    if g and g.get("fallback_reason"):
+        r["gpu"]["fallback_reason"] = g["fallback_reason"]
+    if shared:
+        r["gpu"].update(vram_gib=None, vram_dedicated_gib=g.get("vram_gib"))
+    return r
 
 
 def cmd_env(argv):

@@ -10,11 +10,28 @@
 
 const Md = (() => {
   const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const ICON_COPY = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M15 9V6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v6A2.5 2.5 0 0 0 6.5 15H9"/></svg>';
+  const copyLabel = () => (typeof tr === "function" ? tr("Copy") : "Copy");
+
+  // Attach a mini one-tap copy button only to paths, URLs, host:port, commands, or longer tokens (>= 10 chars),
+  // leaving short inline tokens (e.g. R10, true, null) uncluttered.
+  function shouldInlineCopy(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return false;
+    return /[\\/:]/.test(s) || s.length >= 10;
+  }
 
   function inline(text) {
     const parts = text.split(/(`[^`\n]+`)/g);
     return parts.map((p) => {
-      if (p.length > 1 && p.startsWith("`") && p.endsWith("`")) return `<code>${esc(p.slice(1, -1))}</code>`;
+      if (p.length > 1 && p.startsWith("`") && p.endsWith("`")) {
+        const raw = p.slice(1, -1);
+        if (shouldInlineCopy(raw)) {
+          const lbl = esc(copyLabel());
+          return `<span class="md-inline-code"><code>${esc(raw)}</code><button class="code-copy-inline" type="button" data-code-copy="inline" aria-label="${lbl}" title="${lbl}">${ICON_COPY}</button></span>`;
+        }
+        return `<code>${esc(raw)}</code>`;
+      }
       let h = esc(p);
       h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
       h = h.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
@@ -56,7 +73,10 @@ const Md = (() => {
         i++;
         while (i < lines.length && !closesFence(lines[i], fence[0])) body.push(lines[i++]);
         i++;
-        out.push(`<pre><code>${esc(body.join("\n"))}</code></pre>`);
+        const lang = fence[1] ? fence[1].split(/\s+/)[0] : "";
+        const langAttr = lang ? ` data-lang="${esc(lang)}"` : "";
+        const lbl = esc(copyLabel());
+        out.push(`<div class="md-codeblock"${langAttr}><button class="code-copy-btn" type="button" data-code-copy="block" aria-label="${lbl}" title="${lbl}">${ICON_COPY}</button><pre><code>${esc(body.join("\n"))}</code></pre></div>`);
         continue;
       }
       const head = line.match(/^(#{1,6})\s+(.*)$/);
@@ -150,8 +170,10 @@ const Md = (() => {
   function stream(el) {
     let cut = 0;    // text[0, cut) は描き終えて el に残してある
     let tailN = 0;  // el の末尾の，書き途中の部分の節の数
+    let lastLen = 0;
     const frag = (html) => { const t = document.createElement("template"); t.innerHTML = html; return t.content; };
     function update(text, full) {
+      lastLen = text ? text.length : 0;
       if (full || cut > text.length || /\r/.test(text)) {
         el.innerHTML = render(text);
         cut = 0;
@@ -179,8 +201,8 @@ const Md = (() => {
       tailN = f.childNodes.length;
       el.append(f);
     }
-    return { update };
+    return { update, tailLen: () => Math.max(0, lastLen - cut) };
   }
 
-  return { render, esc, stream };
+  return { render, esc, stream, shouldInlineCopy };
 })();

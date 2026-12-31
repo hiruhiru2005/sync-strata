@@ -10,7 +10,8 @@ function EmptyView(go) {
       h("div", { class: "hero-text" }, tr("Choose a session")),
       h("div", { class: "muted small" }, tr("Pick one from the list, or start a new one.")),
       h("button", { class: "btn primary", type: "button", onclick: () => go("#/new") }, tr("New session")),
-      keys ? h("div", { class: "muted small key-hint" }, tr("Alt+N: new session · Ctrl/⌘+K: search · Alt+↑↓: previous / next session")) : null));
+      // 0.2.2 #4: the hint names Ctrl/⌘+B too (the empty place is shown on the wide layouts only, where it works)
+      keys ? h("div", { class: "muted small key-hint" }, tr("Alt+N: new session · Ctrl/⌘+K: search · Ctrl/⌘+B: show / hide the list · Alt+↑↓: previous / next session")) : null));
   return { el, destroy() {} };
 }
 
@@ -27,14 +28,19 @@ function SidePanel(go, sessionId, parentId) {
     h("div", { class: "side-body" }, strata, ctx, usage, subs, info));
   const head = (text) => h("div", { class: "side-title" }, text);
 
+  // 0.3.0 Patch Set 28 (P0-3): mount SidePanel Strata row once and update pill + model name in-place (zero 1Hz DOM teardown)
+  const strataPillBtn = h("button", { class: "pill-slot", type: "button", "aria-label": tr("Strata status (the running sessions)"),
+    onclick: () => openStatusSheet(go) });
+  const strataModelEl = h("span", { class: "muted small hidden" });
+  strata.replaceChildren(head("Strata"),
+    h("div", { class: "side-row" }, strataPillBtn, strataModelEl),
+    h("button", { class: "btn ghost slim side-btn", type: "button", onclick: () => openStrataSheet() }, tr("Start / stop Strata")));
   function renderStrata() {
     const st = Store.S.strata;
-    // 0.2.0 ③: the same sheet as the list's pill (the running and waiting chats, then the Strata sheet's button)
-    const pill = h("button", { class: "pill-slot", type: "button", "aria-label": tr("Strata status (the running sessions)"),
-      onclick: () => openStatusSheet(go) }, strataPill());
-    strata.replaceChildren(head("Strata"),
-      h("div", { class: "side-row" }, pill, st && st.online && st.model ? h("span", { class: "muted small" }, strataPresetName(st.model, st.model_row)) : null),   // 12/04 エンジン 3（Melc）: 行の名前
-      h("button", { class: "btn ghost slim side-btn", type: "button", onclick: () => openStrataSheet() }, tr("Start / stop Strata")));
+    updateStrataPill(strataPillBtn);
+    const mtext = st && st.online && st.model ? strataPresetName(st.model, st.model_row) : "";
+    strataModelEl.classList.toggle("hidden", !mtext);
+    if (strataModelEl.textContent !== mtext) strataModelEl.textContent = mtext;
   }
 
   function renderCtx() {
@@ -83,11 +89,18 @@ function SidePanel(go, sessionId, parentId) {
   // 0.2.0 ⑪: the token totals (a main chat: the total, itself and its subagents; a subagent: its own).  Read every 5 s while the
   // page is shown (the relay adds to them when a request ends)
   let usageSeq = 0;
+  let lastUsageSig = null;
   function renderUsage() {
     usage.classList.toggle("hidden", !sessionId);
     if (!sessionId) return;
     const mine = ++usageSeq;
-    usageView(sessionId).then((els) => { if (mine === usageSeq) usage.replaceChildren(h("div", { class: "side-title" }, tr("Token totals")), h("div", { class: "usage" }, ...els)); });
+    usageView(sessionId).then((els) => {
+      if (mine !== usageSeq) return;
+      const sig = els.map((e) => (e && e.textContent) || "").join("\n");
+      if (sig === lastUsageSig) return;
+      lastUsageSig = sig;
+      usage.replaceChildren(h("div", { class: "side-title" }, tr("Token totals")), h("div", { class: "usage" }, ...els));
+    });
   }
   const usageTimer = setInterval(() => { if (!document.hidden) renderUsage(); }, 5000);
 
@@ -133,6 +146,8 @@ function openSettingsSheet() {
       h("div", { class: "set-group" }, h("div", { class: "set-label muted small" }, tr("Keyboard shortcuts")),
         h("table", { class: "set-keys" }, h("tbody", {}, [
           ["Ctrl/⌘+K", tr("Search sessions")],
+          ["Ctrl/⌘+B", tr("Show / hide the session list")],   // 0.2.2 #4
+          ["Ctrl/⌘+V", tr("Attach copied images or files")],   // 0.2.2 #16
           ["Alt+N", tr("New session")],
           ["Alt+↑ / Alt+↓", tr("Previous / next session")],
           ["↑ / ↓", tr("Move in the list, or in the command suggestions")],
@@ -144,6 +159,42 @@ function openSettingsSheet() {
   sh = openSheet([h("div", { class: "sheet-title" }, tr("Settings")), body]);
 }
 
+// 0.2.2 #4 (12/16 engine 3; the author's request and choices 12/16 01:5x): open and close the session list on the wide
+// layouts (tablet and PC) with a button at the very top left of the page, as Claude Code does (the icon is drawn here: a
+// rounded square with a line on its left; the same shape open and closed, the author 02:1x), and with Ctrl/⌘+B.
+// The list starts open every time (not remembered).  The phone layout shows one screen at a time and has no button.
+// app.js replaces #app's children and class on every layout change, so a MutationObserver puts the button and the
+// class back (only #app's own children and class are watched; the changes here do not call it again).
+const ListToggle = (() => {
+  let root = null, btn = null, hidden = false;
+  const SVG = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9.5" y1="4" x2="9.5" y2="20"/></svg>';
+  const wideNow = () => !!root && root.classList.contains("wide");
+  function apply() {
+    if (!root) return;
+    const on = wideNow();
+    root.classList.toggle("list-hidden", on && hidden);
+    if (!btn) {
+      btn = h("button", { class: "icon-btn list-toggle", type: "button", onclick: () => toggle() });
+      btn.innerHTML = SVG;
+    }
+    btn.hidden = !on;
+    btn.classList.toggle("closed", hidden);
+    const label = tr(hidden ? "Show the session list" : "Hide the session list");
+    if (btn.title !== label) { btn.title = label; btn.setAttribute("aria-label", label); }
+    btn.setAttribute("aria-expanded", hidden ? "false" : "true");
+    if (btn.parentNode !== root) root.append(btn);
+  }
+  function toggle() { hidden = !hidden; apply(); }
+  function install() {
+    root = document.getElementById("app");
+    if (!root) return;
+    new MutationObserver(apply).observe(root, { childList: true, attributes: true, attributeFilter: ["class"] });
+    apply();
+  }
+  return { install, toggle, available: wideNow };
+})();
+
 // Shortcuts for the whole page (all widths: an iPad or a phone with a keyboard gets them too).
 const Keys = (() => {
   // the sessions in the list's order (pinned first, then newest), for Alt+↑↓
@@ -152,6 +203,7 @@ const Keys = (() => {
     return [...pinned, ...rest].map((s) => s.sessionId);
   }
   function install(go) {
+    ListToggle.install();   // 0.2.2 #4
     document.addEventListener("keydown", (e) => {
       if (e.defaultPrevented || e.isComposing || sheetOpen() || document.querySelector(".img-large")) return;
       const mod = e.ctrlKey || e.metaKey;
@@ -163,6 +215,8 @@ const Keys = (() => {
         setTimeout(() => document.dispatchEvent(new CustomEvent("dsh:search")), listShown ? 0 : 400);
         return;
       }
+      // 0.2.2 #4: Ctrl/⌘+B opens and closes the session list on the wide layouts (e.code: the key's place, as Alt+N)
+      if (mod && !e.altKey && !e.shiftKey && e.code === "KeyB" && ListToggle.available()) { e.preventDefault(); ListToggle.toggle(); return; }
       // e.code: Alt+N types a character on a Mac keyboard, so the key's place is used, not its character
       if (e.altKey && !mod && !e.shiftKey && e.code === "KeyN") { e.preventDefault(); go("#/new"); return; }
       if (e.altKey && !mod && !e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {

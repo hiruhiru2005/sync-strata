@@ -64,7 +64,8 @@ const StageLive = (() => {
   // reading: the same position this long (its last answer since it was measured): the engine reads in chunks longer than the relay's second
   // (12/03: by time, not by the answers counted - an answer asked just before the relay's tick is the one before and is not counted)
   const STALL_MS = 1500;
-  const RATE_MS = 600;      // reading: the tok/s moves to a new value in this long
+  const RATE_MS = 200;      // reading / generating: the tok/s moves to a new value in this long (12/26: 600 when it came once a second)
+  const STREAM_LIVE_MS = 350;   // brief SSE burst grace so the counter glides smoothly between chunk bursts
   const FRESH_MS = 300;     // a measurement this much before the answer began still counts as its own (the clocks' and the trips' slack)
   const FRAME_MS = typeof SyncFps !== "undefined" ? SyncFps.fxMs : 15;
   const lags = [];          // (Date.now() at the arrival - st.at) of the last 20 answers: for a device whose clock is not the relay's
@@ -92,7 +93,9 @@ const StageLive = (() => {
     const now = performance.now();
     const wall = Date.now();
     let wait = 0;
-    if (st && st.online && typeof st.at === "number") {
+    if (st && st.online && typeof st.age_ms === "number" && Number.isFinite(st.age_ms)) {
+      wait = Math.max(0, Math.min(st.age_ms, 10000));
+    } else if (st && st.online && typeof st.at === "number") {
       const raw = wall - st.at;
       lags.push(raw);
       if (lags.length > 20) lags.shift();
@@ -100,7 +103,8 @@ const StageLive = (() => {
     }
     snapTm = now - wait;
     if (st && st.online && st.chat && st.stage && typeof st.stage_tokens === "number"
-        && (!meas || meas.at !== st.at || meas.chat !== st.chat || meas.stage !== st.stage)) {
+        && (!meas || meas.at !== st.at || meas.chat !== st.chat || meas.stage !== st.stage)
+        && !(meas && meas.at > st.at && meas.at - st.at < 5000)) {   // 12/26: not an older look that came later
       const same = !!meas && meas.chat === st.chat && meas.stage === st.stage;
       if (same && st.stage_tokens < meas.tok) runSeq++;
       const rate = typeof st.stage_tok_s === "number" && st.stage_tok_s > 0 ? st.stage_tok_s : null;
@@ -149,8 +153,25 @@ const StageLive = (() => {
         }
         meas = m;
       } else {
-        meas = { chat: st.chat, stage: st.stage, tok: st.stage_tokens, rate, total, tm: now - wait, at: st.at, run: runSeq,
-          pace: rate || (typeof st.tok_s === "number" && st.tok_s > 0 ? st.tok_s : null) };
+        const tm = now - wait;
+        const prevGen = same && meas.run === runSeq ? meas : null;
+        const hint = hints.get(st.chat);
+        // 12/26 engine 3 (the owner: not the number shown at the end): the tok/s shown is the whole reply's mean (thinking and writing: tok_mean),
+        // as the line under the finished message; the count moves at the stage's own pace.  An older relay: the stage's mean, as before
+        const mean = typeof st.tok_mean === "number" && st.tok_mean > 0 ? st.tok_mean : null;
+        const pace = rate || (typeof st.tok_s === "number" && st.tok_s > 0 ? st.tok_s : (prevGen ? prevGen.pace : null));
+        const m = { chat: st.chat, stage: st.stage, tok: st.stage_tokens, rate: mean || rate || (prevGen ? prevGen.rate : null),
+          total, tm, at: st.at, run: runSeq, pace, glide: null, rateFrom: null,
+          advancing: !!(prevGen && st.stage_tokens > prevGen.tok),
+          hintN: hint && hint.phase === st.stage ? hint.n : null };
+        if (prevGen) {
+          const shownNow = genAt(prevGen, now, hint);
+          const lineNow = genLine(m, now, hint);
+          m.glide = glideOf(shownNow - lineNow, m.pace, now);
+          const r0 = rateAt(prevGen, now);
+          if (r0 != null && m.rate != null && r0 !== m.rate) m.rateFrom = { v: r0, t0: now };
+        }
+        meas = m;
       }
     }
     memo = new Map();
@@ -190,6 +211,28 @@ const StageLive = (() => {
     }
     return m.total ? Math.min(v, m.total) : v;
   }
+  function genLine(m, t, hint) {
+    // thinking / writing: smooth 60fps progression while SSE chunks arrive (with brief burst grace)
+    // or while server-side stage_tokens is actively advancing (e.g. buffered tool-call tokens).
+    let upto = t;
+    if (hint && hint.phase === m.stage && !m.advancing) {
+      upto = Math.min(t, Math.max(hint.last + STREAM_LIVE_MS, m.tm));
+    }
+    let v = m.tok + (m.pace ? m.pace * Math.min(CAP_S, Math.max(0, (upto - m.tm) / 1000)) : 0);
+    if (!m.pace && hint && hint.phase === m.stage && m.hintN != null) {
+      v = Math.max(v, m.tok + Math.max(0, hint.n - m.hintN));
+    }
+    return m.total ? Math.min(v, m.total) : v;
+  }
+  function genAt(m, t, hint) {
+    let v = genLine(m, t, hint);
+    const g = m.glide;
+    if (g) {
+      const u = (t - g.t0) / g.ms;
+      if (u < 1) v += g.off * (1 - Math.max(0, u)) ** 2;
+    }
+    return m.total ? Math.min(v, m.total) : v;
+  }
   function rateAt(m, t) {
     const f = m.rateFrom;
     if (!f || m.rate == null) return m.rate;
@@ -215,11 +258,30 @@ const StageLive = (() => {
       if (snapTm >= hint.ended + 100 || performance.now() - hint.ended > 5000) { hints.delete(chat); shown.delete(chat); notify(); return s; }
       return hint.top;
     }
-    // the open chat: of the relay only a reading measured after this answer began (thinking and writing come by the stream first)
-    if (s !== "reading" || !ownTime(snapTm, hint)) s = null;
-    if (hint.phase) s = hint.phase;                   // the answer's own stream, once it has begun
+    // 0.3.0-beta.2 Patch Set 13: prevent stale previous-turn (or premature) relay "writing" from latching
+    // hint.top="writing" while reasoning-delta is streaming (which mismatched meas.stage==="thinking" -> blank "書き込み中").
+    const freshPoll = typeof st.at === "number" ? st.at !== hint.startAt : true;
+    const afterBegin = snapTm > hint.t0;
+    const afterLastChunk = !hint.last || snapTm >= hint.last;
+    if (hint.relayWriting && hint.phase !== "writing" && s === "thinking" && freshPoll && (afterBegin || hint.seeded)) {
+      hint.relayWriting = false;
+      hint.top = "thinking";
+      notify();
+    }
+    let relayStage = null;
+    if (s === "reading" && ownTime(snapTm, hint)) {
+      relayStage = "reading";
+    } else if (s === "writing" && hint.top && ORDER[s] > ORDER[hint.top] && freshPoll && afterBegin && afterLastChunk) {
+      relayStage = "writing";
+    }
+    s = relayStage;
+    if (hint.phase && (!s || ORDER[hint.phase] >= ORDER[s])) s = hint.phase;
     if (hint.top && (!s || ORDER[s] < ORDER[hint.top])) s = hint.top;   // never back within one answer
-    if (s && s !== hint.top) { hint.top = s; notify(); }
+    if (s && s !== hint.top) {
+      hint.relayWriting = (s === "writing" && hint.phase !== "writing");
+      hint.top = s;
+      notify();
+    }
     return s;
   }
 
@@ -235,15 +297,12 @@ const StageLive = (() => {
     if (stage) {
       const st = Store.S.strata;
       const hint = hints.get(chat);
-      const m = meas && meas.chat === chat && meas.stage === stage && ownTime(meas.tm, hint) ? meas : null;
+      const m = meas && meas.chat === chat && meas.stage === stage && (ownTime(meas.tm, hint) || (hint && hint.seeded)) ? meas : null;
       let tok = null;
       if (m && stage === "reading") {
         tok = readingAt(m, t);                        // 12/02 案 B: the chunks' line (above)
       } else if (m) {
-        // thinking / writing on the open chat: only as far as its stream has come (the frame the last piece arrived in)
-        const upto = hint && hint.phase === stage ? Math.min(t, Math.max(hint.last, m.tm)) : t;
-        tok = m.tok + (m.pace ? m.pace * Math.min(CAP_S, Math.max(0, (upto - m.tm) / 1000)) : 0);
-        if (m.total) tok = Math.min(tok, m.total);
+        tok = genAt(m, t, hint);
       } else if (hint && hint.phase === stage) {
         tok = hint.n;                                 // the relay has not seen this stage yet: the stream's own count
       }
@@ -259,7 +318,7 @@ const StageLive = (() => {
         if (m && m.total && tok != null) pct = Math.min(tok >= m.total ? 100 : 99, Math.floor((100 * tok) / m.total));
         else if (st && st.chat === chat && st.read_pct != null) pct = Math.floor(st.read_pct);
       }
-      v = { stage, tok, rate: m ? (stage === "reading" ? rateAt(m, t) : m.rate) : null, pct };
+      v = { stage, tok, rate: m ? rateAt(m, t) : null, pct };
     }
     memo.set(chat, { t, v });
     return v;
@@ -274,9 +333,12 @@ const StageLive = (() => {
     return { label: v.stage === "thinking" ? tr("Thinking") : tr("Writing"), nums: [tok, rate].filter(Boolean).join(" ") };
   }
 
-  // the open chat's answer: begin(attempt) when it starts, chunk(kind, count) for each piece ("reasoning" | "text" | "tool"), end
-  function begin(chat, attempt) {
-    hints.set(chat, { attempt, t0: performance.now(), phase: null, n: 0, last: 0, top: null });
+  // the open chat's answer: begin(attempt, opts) when it starts, chunk(kind, count) for each piece ("reasoning" | "text" | "tool"), end
+  function begin(chat, attempt, opts) {
+    const st = Store.S.strata;
+    const startAt = st && st.online && typeof st.at === "number" ? st.at : null;
+    hints.set(chat, { attempt, t0: performance.now(), startAt, seeded: !!(opts && opts.seeded),
+      relayWriting: false, phase: null, n: 0, last: 0, top: null });
     shown.delete(chat);
     memo = new Map();
     notify();
@@ -286,6 +348,12 @@ const StageLive = (() => {
     const hint = hints.get(chat);
     if (!hint) return;
     const phase = kind === "reasoning" ? "thinking" : "writing";
+    if (phase === "thinking" && hint.relayWriting && hint.phase !== "writing") {
+      hint.relayWriting = false;
+      hint.top = "thinking";
+      notify();
+    }
+    if (phase === "writing") hint.relayWriting = false;
     if (!hint.phase || ORDER[phase] > ORDER[hint.phase]) { hint.phase = phase; hint.n = 0; notify(); }
     if (hint.phase === phase) { hint.n += count; hint.last = performance.now(); }
     memo = new Map();
@@ -306,9 +374,13 @@ const StageLive = (() => {
 
   // a text that follows the numbers: fn(t) -> the text; set only when it changes
   function bind(node, fn) {
+    unbind(node);
     binds.add({ node, fn, born: performance.now() });
     kick();
     return node;
+  }
+  function unbind(node) {
+    for (const b of binds) if (b.node === node) binds.delete(b);
   }
   function moving() {
     const st = Store.S.strata;
@@ -338,13 +410,14 @@ const StageLive = (() => {
     if (binds.size && (moving() || !did)) raf = requestAnimationFrame(frame);
   }
 
-  Store.on((topic) => { if (topic === "strata") onStrata(); });
+  Store.on((topic) => { if (topic === "strata" || topic === "strata-live") onStrata(); });   // 12/26: strata-live
   document.addEventListener("visibilitychange", () => { if (!document.hidden) kick(); });
-  return { stageOf, view, parts, begin, chunk, end, bind, _test: { hints, get meas() { return meas; }, binds } };
+  return { stageOf, view, parts, begin, chunk, end, bind, unbind, _test: { hints, get meas() { return meas; }, binds } };
 })();
 
 // 0.2.0（11/27 本人の頼み ④⑤）: the stage line "読み込み中 〇% 〇tok 〇tok/s" / "考え中 〇tok 〇tok/s" / "書き込み中 〇tok 〇tok/s".
 // tok/s is the mean since the stage began (the relay's stage_tok_s; reading: the tokens newly read / s), not the moment's.
+// 12/26: thinking and writing show the whole reply's mean so far (tok_mean), so that it ends as the number under the message.
 // null when the relay is older (no stage fields) or Strata works for no known chat.  12/02: the stage and numbers of StageLive (above).
 // {label: "考え中", nums: "1,234tok 57tok/s"} (the chat screen puts them in two places), or null
 function stageParts(st) {
@@ -356,10 +429,10 @@ function stageText(st) {
   return p ? `${p.label} ${p.nums}`.trim() : null;
 }
 
-function strataPill() {
+function strataPillState() {
   const st = Store.S.strata;
   // 11/16: until the first state arrives (Store.S.strata is still empty) show no pill: "stopped" here was wrong when Strata was running
-  if (!st) return h("span", { class: "pill hidden", "aria-hidden": "true" });
+  if (!st) return { hidden: true, cls: "hidden", text: "", moving: false };
   let cls = "off";
   let text = tr("Strata stopped");
   const stage = stageText(st);
@@ -391,9 +464,63 @@ function strataPill() {
       text = tr("Strata idle");
     }
   }
-  const label = h("span", { class: "pill-text" }, text);
-  if (moving) StageLive.bind(label, () => stageText(Store.S.strata) || text);
-  return h("span", { class: `pill ${cls}` }, h("span", { class: "dot" }), label);
+  return { hidden: false, cls, text, moving };
+}
+
+function strataPill() {
+  const ps = strataPillState();
+  if (ps.hidden) return h("span", { class: "pill hidden", "aria-hidden": "true" });
+  const dot = h("span", { class: "dot" });
+  if (ps.cls === "busy" && typeof Fx !== "undefined" && Fx.phase) Fx.phase(dot, 1200);
+  const label = h("span", { class: "pill-text" }, ps.text);
+  if (ps.moving) StageLive.bind(label, () => stageText(Store.S.strata) || ps.text);
+  return h("span", { class: `pill ${ps.cls}` }, dot, label);
+}
+
+// 0.3.0 Patch Set 28 (P0-3): update a mounted Strata pill in-place without destroying/recreating .dot every 1s
+function updateStrataPill(slot) {
+  if (!slot) return;
+  const ps = strataPillState();
+  let cur = slot._pill;
+  if (!cur || cur.pill.parentNode !== slot) {
+    const dot = h("span", { class: "dot" });
+    const label = h("span", { class: "pill-text" });
+    const pill = h("span", { class: "pill" }, dot, label);
+    cur = { pill, dot, label, cls: null, hidden: null, moving: false, fallback: "" };
+    slot._pill = cur;
+    slot.replaceChildren(pill);
+  }
+  if (ps.hidden) {
+    if (cur.hidden !== true) {
+      cur.hidden = true;
+      cur.cls = "hidden";
+      cur.pill.className = "pill hidden";
+      cur.pill.setAttribute("aria-hidden", "true");
+      if (cur.moving) { cur.moving = false; StageLive.unbind(cur.label); }
+    }
+    return;
+  }
+  if (cur.hidden !== false) {
+    cur.hidden = false;
+    if (cur.pill.removeAttribute) cur.pill.removeAttribute("aria-hidden");
+  }
+  if (cur.cls !== ps.cls) {
+    cur.cls = ps.cls;
+    cur.pill.className = `pill ${ps.cls}`;
+    if (ps.cls === "busy" && typeof Fx !== "undefined" && Fx.phase) Fx.phase(cur.dot, 1200);
+  }
+  cur.fallback = ps.text;
+  if (ps.moving && !cur.moving) {
+    cur.moving = true;
+    if (cur.label.textContent !== ps.text) cur.label.textContent = ps.text;
+    StageLive.bind(cur.label, () => stageText(Store.S.strata) || cur.fallback);
+  } else if (!ps.moving && cur.moving) {
+    cur.moving = false;
+    StageLive.unbind(cur.label);
+    if (cur.label.textContent !== ps.text) cur.label.textContent = ps.text;
+  } else if (!ps.moving) {
+    if (cur.label.textContent !== ps.text) cur.label.textContent = ps.text;
+  }
 }
 
 // The tokens thought so far, for the "考え中" line of one session. Strata reports only the request it is working on,
@@ -593,10 +720,23 @@ function stopText(s) {
 const PillFloat = (() => {
   let el = null;
   const phone = () => document.documentElement.dataset.layout === "phone";
+  // 12/27 engine 3 (a new chat on a phone: the pill lay over the workspace's name): the line under the title is filled a moment after
+  // the chat opens (the store's sessions / workspaces), the header grows and the pill's room moves down.  The header on the screen now is
+  // watched for its size - the browser reports a change of size only, so nothing is measured while it stays the same (P0-3)
+  let bar = null;
+  const sizes = typeof ResizeObserver === "function" ? new ResizeObserver(() => follow()) : null;
+  function watch(scr) {
+    const b = scr ? scr.querySelector(".topbar") : null;
+    if (!sizes || b === bar) return;
+    if (bar) sizes.unobserve(bar);
+    bar = b;
+    if (bar) sizes.observe(bar);
+  }
   function anchor() {
     const app = document.getElementById("app");
     const screens = app ? [...app.children].filter((x) => x.classList.contains("screen")) : [];
     const scr = screens[screens.length - 1];      // the screen coming in is appended last
+    watch(scr);
     if (!scr) return null;
     const base = scr.getBoundingClientRect();     // (the slide only moves it sideways: the place inside it is the final place)
     if (scr.classList.contains("list") && !scr.classList.contains("searching")) {
@@ -613,27 +753,32 @@ const PillFloat = (() => {
     }
     return null;
   }
-  function draw() { if (el) el.replaceChildren(strataPill()); }
+  function draw() { if (el) updateStrataPill(el); }
+  let lastPos = "";
   function place(animate) {
     const root = document.documentElement;
     if (!phone() || !Store.S.strata) {
-      if (el) { el.remove(); el = null; }
+      if (el) { el.remove(); el = null; lastPos = ""; }
+      watch(null);
       root.classList.remove("pill-float-on");
       return;
     }
+    let created = false;
     if (!el) {
       el = h("button", { class: "pill-float", type: "button", "aria-label": tr("Strata status (the running sessions)"),
         onclick: () => openStatusSheet((x) => (window.dshRoute ? dshRoute.go(x) : (location.hash = x))) });
       document.body.append(el);
       animate = false;
+      created = true;
     }
     root.classList.add("pill-float-on");
-    draw();
+    if (created) draw();
     const a = anchor();
     el.classList.toggle("animate", !!animate && !reducedMotion());
-    if (!a) { el.classList.add("away"); return; }
+    if (!a) { el.classList.add("away"); lastPos = ""; return; }
     el.classList.remove("away");
-    el.style.transform = `translate(${Math.round(a.x)}px, ${Math.round(a.y)}px)`;
+    const pos = `translate(${Math.round(a.x)}px, ${Math.round(a.y)}px)`;
+    if (pos !== lastPos) { lastPos = pos; el.style.transform = pos; }
   }
   const later = (animate) => requestAnimationFrame(() => place(animate));   // after app.js has put the new screen in
   window.addEventListener("hashchange", () => later(true));
@@ -642,18 +787,22 @@ const PillFloat = (() => {
   document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest(".icon-btn, .searchbar")) setTimeout(() => later(true), 40); }, true);
   // what is above the list's pill can come and go (the "connecting" banner, a reload of the list): follow its place - but never in the
   // middle of a slide (two screens on stage), where the glide is already on its way to the right place
-  let pending = 0;
+  // (12/27: a change in the middle of a slide is followed when the slide has ended - at most 0.52 s, app.js route)
+  let pending = 0, after = 0;
   const follow = () => {
     if (!el || pending) return;
     pending = requestAnimationFrame(() => {
       pending = 0;
       const app = document.getElementById("app");
-      if (app && [...app.children].filter((x) => x.classList.contains("screen")).length === 1) place(false);
+      const n = app ? [...app.children].filter((x) => x.classList.contains("screen")).length : 0;
+      if (n === 1) place(false);
+      else if (n > 1 && !after) after = setTimeout(() => { after = 0; follow(); }, 180);
     });
   };
+  // 0.3.0 Patch Set 28 (P0-3): update pill in-place on strata, and only re-measure anchor on conn banner changes (no 1Hz getBoundingClientRect)
   Store.on((topic) => {
     if (topic === "strata") { if (!el) later(false); else draw(); }
-    follow();
+    else if (topic === "conn") follow();
   });
   window.addEventListener("load", () => later(false));
   return { place: later };
@@ -728,10 +877,9 @@ function strataPresetName(model, row) {
   let name = model || "";
   // 11/16 夜 本人: Sync-XS だけ「qwen3.8-flash-next-sync-xs」と長い小文字で出ていた（前は sync-m・sync-s だけを見ていた）．
   // 名乗りの最後の「sync-<名前>」から，ほかの物と同じ「Sync-XS」の形に（config.js の strataPresets に名前があればそれ）
-  const pm = /sync-([a-z]+)$/i.exec(model || "");
-  if (pm) name = STRATA_PRESETS["sync" + pm[1].toLowerCase()] || `Sync-${pm[1].toUpperCase()}`;
-  // 12/04 エンジン 3（Melc．管理の決め 17:27 の B の 4）: 「sync-<名前>」で終わらない名乗り（Melc-L は melc-l）は，中継が一覧の行の
-  // match で見分けた行（/m/strata の model_row）の名前．Sync は上のまま
+  const pm = /^.*(?<!v2-)sync-([a-z]+)$/i.exec(model || "");
+  if (row && row.name && /-v2-/i.test(model || "")) name = row.name;
+  else if (pm) name = STRATA_PRESETS["sync" + pm[1].toLowerCase()] || `Sync-${pm[1].toUpperCase()}`;
   else if (row && row.name) name = row.name;
   const run = Models.list && Models.list.running;
   return run && run.r ? `${name} · R${run.r}` : name;
@@ -826,6 +974,34 @@ async function loadModels() {
   }
 }
 
+// 12/19 engine 3 (0.3.0 P2c; the owner 12/19 10:33 and 10:52): removing a model from the PC. The relay asks the launcher what would go: the
+// model, the shared parts only it used and the engine nobody needs any more (ticked; a tick can be taken off) - or why it cannot go now.
+// The panel opens inside the row of the Strata sheet (no second sheet). Offered only where the relay removes: with the launcher behind it,
+// and on the PC's own screen.
+const fmtSize = (b) => (b >= 0.1 * GIB ? fmtGiB(b) : `${I18n.num(Math.max(1, Math.round((b || 0) / 1e6)))} MB`);
+const REMOVE_WHY = {
+  running: "It is in use. It can be deleted after Strata stops.",
+  busy: "A download or a check is in progress.",
+  needed: "Another model uses it.",
+  open: "Another program has its files open.",
+  link: "It is in a place the app does not manage.",
+  unmanaged: "It is in a place the app does not manage.",
+  moving: "The data is being moved.",
+};
+const canRemove = (L) => !!(L && L.can_remove && (!L.remove_pc_only || L.pc));
+async function removeFetch(method, q) {
+  let r;
+  try {
+    r = await fetch(`/m/models/${method === "GET" ? "remove-plan" : "remove"}?${q}`, { method, headers: { "x-dsh-mobile": "1" }, credentials: "same-origin", cache: "no-store" });
+  } catch {
+    throw new Error(tr("Cannot reach the PC"));
+  }
+  let body = {};
+  try { body = await r.json(); } catch { /* not JSON */ }
+  if (!r.ok && !body.error && !body.kind) throw new Error(tr("Failed (HTTP {0})", [r.status]));
+  return body;
+}
+
 // A conversation running, or Strata working, gets a warning first (stopping ends that work with an error).
 async function confirmStop(title, okLabel) {
   const running = [...Store.S.sessions.values()].filter((s) => s.running).length;
@@ -909,10 +1085,190 @@ const SeatShort = {
   has(text) { return /seat_short/.test(String(text || "")); },
   el() {
     return h("div", { class: "seat-short" },
-      h("div", { class: "seat-short-text" }, tr("The GPU memory was not enough to start this model. A lighter model (Sync-XS) is likely to start.")),
+      h("div", { class: "seat-short-text" }, tr("The GPU memory was not enough to start this model. A lighter model is likely to start.")),
       h("button", { class: "btn slim", type: "button", onclick: () => openStrataSheet({ light: true }) }, tr("Choose a lighter model")));
   },
 };
+
+
+// Data-driven model family grouping, tier sorting, legacy separation, and per-family PC spec recommendation.
+// Supports v2 catalog metadata (families[], family, base_model, tier, legacy) with full fallback for legacy 6-model JSON.
+const ModelFamilies = (() => {
+  const RAM_TIERS = [8, 16, 24, 32, 48, 64, 96, 128, 192, 256];
+  const TIER_ORDER = { XS: 10, S: 20, M: 30, L: 40, XL: 50 };
+  const BASE_ORDER = { "Qwen3.8-Flash-Next": 0, "Qwen4-35B-A3B": 1, "Mistral-5-Nano": 2 };
+  const V2_META = {
+    "sync-v2": { id: "sync-v2", name: "Sync v2", base_model: "Qwen3.8-Flash-Next", order: 0 },
+    "melc-v2": { id: "melc-v2", name: "Melc v2", base_model: "Qwen4-35B-A3B", order: 1 },
+    "balt-v2": { id: "balt-v2", name: "Balt v2", base_model: "Mistral-5-Nano", order: 2 },
+  };
+  const V1_META = {
+    sync: { id: "sync", name: "Sync", base_model: "Qwen3.8-Flash-Next", order: 0 },
+    melc: { id: "melc", name: "Melc", base_model: "Qwen4-35B-A3B", order: 1 },
+    balt: { id: "balt", name: "Balt", base_model: "Mistral-5-Nano", order: 2 },
+  };
+
+  function ramTierMin(need) {
+    const n = Number(need) || 0;
+    if (n <= 0) return 0;
+    const lower = RAM_TIERS.filter((t) => t < n);
+    return lower.length ? lower[lower.length - 1] + 1 : n / 2 + 1;
+  }
+
+  function specOf(L, sp) {
+    const ram = Number(sp && sp.ram_gib != null ? sp.ram_gib : (L && L.ram_gib != null ? L.ram_gib : 0));
+    const vraw = sp && sp.vram_gib != null ? sp.vram_gib : (L && L.vram_gib != null ? L.vram_gib : null);
+    const vram = vraw != null && Number(vraw) > 0 ? Number(vraw) : null;
+    return { ram_gib: Number.isFinite(ram) ? ram : 0, vram_gib: vram };
+  }
+
+  function fitInfo(m, spec) {
+    if (!m) return { fits: true, ramShort: false, vramShort: false, short: null };
+    const hasSpec = spec && Number(spec.ram_gib) > 0;
+    if (hasSpec && (m.fits_ram_gib || m.fits_vram_gib)) {
+      const ram = Number(spec.ram_gib);
+      const vram = spec.vram_gib != null && Number(spec.vram_gib) > 0 ? Number(spec.vram_gib) : null;
+      const ramShort = !!m.fits_ram_gib && ram < ramTierMin(m.fits_ram_gib);
+      const vramShort = vram != null && !!m.fits_vram_gib && vram + 0.5 < m.fits_vram_gib
+        && !(m.vram_waived_ram_gib && ram >= ramTierMin(m.vram_waived_ram_gib));
+      return { fits: !ramShort && !vramShort, ramShort, vramShort, short: ramShort ? "ram" : vramShort ? "vram" : null };
+    }
+    const ramShort = m.short === "ram";
+    const vramShort = m.short === "vram";
+    const fits = typeof m.fits === "boolean" ? m.fits : (!ramShort && !vramShort);
+    return { fits, ramShort, vramShort, short: m.short || (ramShort ? "ram" : vramShort ? "vram" : null) };
+  }
+
+  function inferTier(m) {
+    if (m && typeof m.tier === "string" && m.tier.trim()) return m.tier.trim().toUpperCase();
+    const id = String((m && m.id) || "");
+    const hit = /-(xs|s|m|l|xl)$/i.exec(id);
+    return hit ? hit[1].toUpperCase() : "";
+  }
+
+  function tierRank(m) {
+    const t = inferTier(m);
+    return TIER_ORDER[t] != null ? TIER_ORDER[t] : 99;
+  }
+
+  function inferFamilyId(m) {
+    if (m && typeof m.family === "string" && m.family.trim()) return m.family.trim();
+    const id = String((m && m.id) || "").toLowerCase();
+    if (id.startsWith("sync-v2")) return "sync-v2";
+    if (id.startsWith("melc-v2")) return "melc-v2";
+    if (id.startsWith("balt-v2")) return "balt-v2";
+    if (id.startsWith("sync-")) return "sync";
+    if (id.startsWith("melc-") || (m && m.shape === "q4_lite")) return "melc";
+    if (id.startsWith("balt-") || (m && m.shape === "m5n")) return "balt";
+    return "other";
+  }
+
+  function inferBaseModel(m, famId, famMap) {
+    if (m && typeof m.base_model === "string" && m.base_model.trim()) return m.base_model.trim();
+    const fm = famMap.get(famId);
+    if (fm && fm.base_model) return fm.base_model;
+    if (V2_META[famId]) return V2_META[famId].base_model;
+    if (V1_META[famId]) return V1_META[famId].base_model;
+    if (m && typeof m.base_name === "string" && m.base_name.trim()) return m.base_name.trim().replace(/-Preview$/i, "");
+    return famId;
+  }
+
+  function inferFamilyName(famId, famMap) {
+    const fm = famMap.get(famId);
+    if (fm && fm.name) return fm.name;
+    if (V2_META[famId]) return V2_META[famId].name;
+    if (V1_META[famId]) return V1_META[famId].name;
+    return famId;
+  }
+
+  function isLegacyModel(m, hasV2) {
+    if (m && typeof m.legacy === "boolean") return m.legacy;
+    if (!hasV2) return false;
+    const id = String((m && m.id) || "").toLowerCase();
+    return /^(sync-(xs|s|m|l)|melc-l)$/.test(id);
+  }
+
+  function sortModels(ms) {
+    return ms.slice().sort((a, b) => {
+      const ta = tierRank(a), tb = tierRank(b);
+      if (ta !== tb) return ta - tb;
+      const ea = Number(a.experts_gib) || Number(a.fits_ram_gib) || 0;
+      const eb = Number(b.experts_gib) || Number(b.fits_ram_gib) || 0;
+      if (ea !== eb) return ea - eb;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+  }
+
+  function classify(L) {
+    const list = (L && Array.isArray(L.models)) ? L.models : [];
+    const famDefs = (L && Array.isArray(L.families)) ? L.families : [];
+    const famMap = new Map();
+    famDefs.forEach((f, idx) => {
+      if (f && f.id) famMap.set(f.id, { id: f.id, name: f.name || f.id, base_model: f.base_model || "", order: idx });
+    });
+    const hasV2 = famDefs.some((f) => f && /-v2$/i.test(String(f.id || "")))
+      || list.some((m) => m && (!m.legacy && (/-v2$/i.test(String(m.family || "")) || /-v2-/i.test(String(m.id || "")))));
+
+    const byFam = new Map();
+    const legacy = [];
+    for (const m of list) {
+      if (!m) continue;
+      if (isLegacyModel(m, hasV2)) {
+        legacy.push(m);
+        continue;
+      }
+      const fid = inferFamilyId(m);
+      if (!byFam.has(fid)) {
+        const meta = famMap.get(fid) || V2_META[fid] || V1_META[fid];
+        const base = inferBaseModel(m, fid, famMap);
+        const order = meta && typeof meta.order === "number"
+          ? meta.order
+          : (BASE_ORDER[base] != null ? BASE_ORDER[base] : 100);
+        byFam.set(fid, { id: fid, name: inferFamilyName(fid, famMap), base_model: base, order, models: [] });
+      }
+      byFam.get(fid).models.push(m);
+    }
+
+    const families = [...byFam.values()]
+      .map((f) => ({ ...f, models: sortModels(f.models) }))
+      .sort((a, b) => (a.order !== b.order ? a.order - b.order : a.name.localeCompare(b.name)));
+
+    legacy.sort((a, b) => {
+      const fa = inferFamilyId(a), fb = inferFamilyId(b);
+      const oa = V1_META[fa] ? V1_META[fa].order : 50;
+      const ob = V1_META[fb] ? V1_META[fb].order : 50;
+      if (oa !== ob) return oa - ob;
+      const ta = tierRank(a), tb = tierRank(b);
+      return ta !== tb ? ta - tb : String(a.id || "").localeCompare(String(b.id || ""));
+    });
+
+    return { families, legacy, hasV2 };
+  }
+
+  function recommendInFamily(models, spec) {
+    const cand = (models || []).filter((m) => m && !m.pending && m.recommend !== false && m.blocked !== "vram");   // 12/27: a pack being tested is picked by name only; blocked: cannot run on this GPU
+    if (!cand.length) return null;
+    const scored = cand.map((m) => ({
+      m,
+      fit: fitInfo(m, spec),
+      ram: Number(m.fits_ram_gib) || 0,
+      exp: Number(m.experts_gib) || 0,
+      tr: tierRank(m),
+    }));
+    const fitting = scored.filter((x) => x.fit.fits);
+    let pick;
+    if (fitting.length) {
+      fitting.sort((a, b) => (b.ram - a.ram) || (b.exp - a.exp) || (b.tr - a.tr));
+      pick = fitting[0];
+    } else {
+      scored.sort((a, b) => (a.ram - b.ram) || (a.exp - b.exp) || (a.tr - b.tr));
+      pick = scored[0];
+    }
+    return { id: pick.m.id, model: pick.m, fits: pick.fit.fits, fit: pick.fit };
+  }
+
+  return { RAM_TIERS, ramTierMin, specOf, fitInfo, inferTier, tierRank, inferFamilyId, classify, recommendInFamily };
+})();
 
 function openStrataSheet(opts) {
   let wantLight = !!(opts && opts.light);   // 11/17 係 W6: from the seat_short notice: the lightest model is chosen first
@@ -932,28 +1288,112 @@ function openStrataSheet(opts) {
   let picked = false; // the user chose here: polling no longer moves the choice
   let rPicked = false; // 12/08 (audit 8a): the user pressed an R here: a model change keeps it; else the R follows that model's recommendation
   let shownKey = "";
+  let groupsInit = false;
+  let userToggledAcc = false;
+  let initRunModel = null;
+  const openGroups = new Set();
+  let legacyOpen = false;
   const prog = new Map(); // id -> {fill, text}: the progress line, updated in place between redraws
+  // 12/19 engine 3 (0.3.0 P2c): the removal panel. rmv = what is being asked: {key: a model id or "*unused", unused, plan, error, keep: the
+  // ids whose tick was taken off, busy}. One at a time.
+  let rmv = null;
+  const rmvQuery = () => (rmv.unused ? "unused=1" : `id=${encodeURIComponent(rmv.key)}`);
+  const redraw = () => { shownKey = ""; render(); };
+  async function openRemove(what) {
+    const mine = rmv = { key: what.unused ? "*unused" : what.id, unused: !!what.unused, plan: null, error: null, keep: new Set(), busy: false };
+    redraw();
+    try {
+      const b = await removeFetch("GET", rmvQuery());
+      if (rmv !== mine) return;
+      if (b.ok && b.plan) rmv.plan = b.plan; else rmv.error = b.error || tr("Could not check what can be deleted.");
+    } catch (e) {
+      if (rmv !== mine) return;
+      rmv.error = e.message;
+    }
+    redraw();
+  }
+  function closeRemove() { rmv = null; redraw(); }
+  async function doRemove(shown) {   // shown: the ids of the rows of the panel
+    if (!rmv || rmv.busy) return;
+    const mine = rmv;
+    const keep = shown.filter((id) => rmv.keep.has(id));
+    const going = shown.filter((id) => !rmv.keep.has(id));   // what this press removes, as shown: the launcher holds its new plan against it
+    if (rmv.unused && !going.length) { toast(tr("There is nothing to delete.")); return; }   // every tick was taken off
+    rmv.busy = true;
+    redraw();
+    try {
+      const r = await removeFetch("POST", `${rmvQuery()}&expect=${encodeURIComponent(going.join(","))}` + (keep.length ? `&keep=${encodeURIComponent(keep.join(","))}` : ""));
+      if (r.kind === "changed" && r.plan && rmv === mine) {   // something changed while the panel was open: nothing was removed; show the new plan
+        toast(tr("The contents changed. Please check again."));
+        rmv.plan = r.plan;
+        rmv.busy = false;
+        await loadModels();
+        redraw();
+        return;
+      }
+      if (!r.ok) throw new Error(r.error || (r.kind === "blocked" ? tr("Cannot be deleted now") : r.kind === "changed" ? tr("The contents changed. Please check again.") : tr("Could not delete some files.")));
+      toast(r.freed_bytes > 0 ? tr("Deleted. {0} freed.", [fmtSize(r.freed_bytes)]) : tr("Deleted."));
+    } catch (e) { toast(e.message); }
+    rmv = null;
+    await loadModels();
+    redraw();
+  }
+  function removePanel() {
+    const out = [];
+    const acts = [];
+    if (rmv.error) out.push(h("div", { class: "msel-note fit-warn" }, rmv.error));
+    else if (!rmv.plan) out.push(h("div", { class: "msel-note" }, tr("Checking what can be deleted…")));
+    else {
+      const p = rmv.plan;
+      const rows = [...p.items, ...p.engines.map((e) => ({ id: e.id, name: tr("Engine ({0})", [e.id]), why: "unused", bytes: e.bytes, blockers: [] }))];
+      const blocked = !p.ok || rows.some((r) => r.blockers.length);
+      if (!rows.length) out.push(h("div", { class: "msel-note" }, tr("There is nothing to delete.")));
+      else {
+        if (blocked) out.push(h("div", { class: "msel-note fit-warn" }, tr("Cannot be deleted now")));
+        const optional = rows.filter((r) => r.why === "unused");
+        for (const r of rows) {
+          // a part or an engine that only becomes unused: ticked, and the tick can be taken off (it then stays on the PC)
+          const cb = r.why === "unused" && !blocked ? h("input", {
+            type: "checkbox", checked: !rmv.keep.has(r.id), disabled: rmv.busy,
+            onchange: (e) => { if (!rmv) return; if (e.target.checked) rmv.keep.delete(r.id); else rmv.keep.add(r.id); },
+          }) : null;
+          out.push(h(cb ? "label" : "div", { class: "msel-note" }, cb, cb ? " " : null, `${r.name} · ${fmtSize(r.bytes)}`));
+          for (const b of r.blockers) out.push(h("div", { class: "msel-note fit-warn" }, tr(REMOVE_WHY[b] || REMOVE_WHY.unmanaged)));
+        }
+        if (!blocked) {
+          if (optional.length && !rmv.unused) out.push(h("div", { class: "msel-note" }, tr("No other model uses these. Unticked items are kept.")));
+          out.push(h("div", { class: "msel-note" }, tr("Deleted files do not go to the Recycle Bin. You can download them again.")));
+          acts.push(h("button", { class: "btn slim danger", type: "button", disabled: rmv.busy, onclick: (e) => { e.stopPropagation(); doRemove(rows.map((r) => r.id)); } }, tr("Delete")));
+        }
+      }
+    }
+    acts.push(h("button", { class: "btn slim ghost", type: "button", disabled: rmv.busy, onclick: (e) => { e.stopPropagation(); closeRemove(); } }, tr("Cancel")));
+    return h("div", { class: "rm-panel" }, out, h("div", { class: "model-acts" }, acts));
+  }
   let closed = false;
   let timer = null;
 
   function defaultSel() {
     const L = Models.list;
-    const ms = ((L && L.models) || []).filter((x) => !x.pending);   // 11/15: 準備中のモデルは選ばない
-    if (wantLight && ms.length) {   // 11/17 係 W6: the lightest model (the smallest experts) first
-      // 12/04 エンジン 3（Melc．管理の決め 17:27 の B の 5）: 「軽いモデル」は Sync の大きさの段から（形の違う Melc-L は専門家が小さくても
-      // 別の物なので勧めない）．Sync が 1 つも無い一覧だけ全部から
-      const light = ms.filter((x) => !x.shape);
-      const lm = (light.length ? light : ms).slice().sort((a, b) => (a.experts_gib || 0) - (b.experts_gib || 0))[0];
-      return { model: lm.id, r: lm.default_r || Spec.rec(lm) || 7 };   // 12/08: Spec.rec - Melc's own recommended R for a shape row
+    const ms = ((L && L.models) || []).filter((x) => !x.pending);
+    const listed = ms.filter((x) => x.recommend !== false);   // 12/27: a pack being tested is never the page's own choice while there is another
+    const own = listed.length ? listed : ms;
+    const active = own.filter((x) => !x.legacy);
+    const pool = active.length ? active : own;
+    if (wantLight && pool.length) {
+      const light = pool.filter((x) => !x.shape);
+      const lm = (light.length ? light : pool).slice().sort((a, b) => (a.experts_gib || 0) - (b.experts_gib || 0))[0];
+      return { model: lm.id, r: lm.default_r || Spec.rec(lm) || 7 };
     }
     const ok = (id) => { const m = ms.find((x) => x.id === id); return m && m.local.complete ? m : null; };
     const run = L && L.running;
-    const m = (run && ms.find((x) => x.id === run.model)) || (L && L.choice && ok(L.choice.model)) || ms.find((x) => x.recommended && x.local.complete)
-      || ms.find((x) => x.local.complete) || ms.find((x) => x.recommended) || ms[0];
+    const m = (run && ms.find((x) => x.id === run.model)) || (L && L.choice && ok(L.choice.model))
+      || pool.find((x) => x.recommended && x.local.complete) || pool.find((x) => x.local.complete)
+      || own.find((x) => x.local.complete) || ms.find((x) => x.local.complete) || pool.find((x) => x.recommended) || pool[0] || ms[0];
     if (!m) return null;
-    const rec = Spec.rec(m);   // 11/15: 決めていなければ，この PC に勧める R（12/08: Melc は Melc の勧め．Spec.rec）
+    const rec = Spec.rec(m);
     const r = run && run.model === m.id && run.r ? run.r : L.choice && L.choice.model === m.id && L.choice.r ? L.choice.r : rec || m.default_r || 7;
-    return { model: m.id, r: SHOWN_R.includes(r) ? r : rec || 7 };
+    return { model: m.id, r: SHOWN_R.includes(r) && !(Spec.v && Spec.v.tail_skip_off) ? r : rec || 7 };   // 12/27: tail_skip_off: R10 only (composer.js shownR)
   }
 
 
@@ -966,20 +1406,23 @@ function openStrataSheet(opts) {
     };
   }
 
-  function modelItem(m) {
+  function modelItem(m, itemOpts) {
     const L = Models.list;
-    if (m.pending) {   // 11/15 本人: Sync-XS も一覧に．pack がまだ無い間は「準備中」で，選べない
+    const isLegacy = !!(itemOpts && itemOpts.legacy);
+    const isRec = !isLegacy && (itemOpts && typeof itemOpts.recommended === "boolean" ? itemOpts.recommended : !!m.recommended);
+    const desc = modelDesc(m);
+    if (m.pending) {
       return h("div", { class: "msel-item strata-model pending", "aria-disabled": "true" },
         h("div", { class: "msel-text" },
           h("div", { class: "msel-name" }, m.name, h("span", { class: "model-tags" }, [h("span", { class: "mini model-tag" }, tr("Coming soon"))])),
-          h("div", { class: "msel-note" }, modelDesc(m))));
+          desc ? h("div", { class: "msel-note" }, desc) : null));
     }
     const d = m.download;
     const on = sel && sel.model === m.id;
     const tags = [];
-    if (m.recommended) tags.push(h("span", { class: "mini model-tag rec" }, tr("Recommended")));
+    if (isRec) tags.push(h("span", { class: "mini model-tag rec" }, tr("Recommended")));
     if (m.running) tags.push(h("span", { class: "mini model-tag" }, tr("Running")));
-    const lines = [h("div", { class: "msel-note" }, modelDesc(m))];
+    const lines = desc ? [h("div", { class: "msel-note" }, desc)] : [];
     const loc = m.local;
     let have = loc.complete
       ? tr("Downloaded · {0}", [fmtGiB(loc.total_bytes)]) + (loc.verified ? tr(" · files checked") : "")
@@ -988,6 +1431,7 @@ function openStrataSheet(opts) {
     lines.push(h("div", { class: "msel-note" }, have));
     lines.push(h("div", { class: `msel-note${m.fits ? "" : " fit-warn"}` }, m.fits
       ? tr("Runs fine on this PC", [I18n.num(Math.round(m.experts_gib * 10) / 10)])
+      : m.blocked === "vram" ? tr("This PC's GPU cannot run it. It needs {0} GB of VRAM or more.", [m.vram_need_gb])   // 12/27 (0.3.0): low-VRAM cards only
       // 0.2.1 #12 (12/13 engine 3; engine 1's nit of 12/12): the recommended row when no size fits is the fastest here even when its
       // VRAM is short - the row said "slow" under the heading "{1} runs fastest on this PC."
       : m.recommended && m.short === "vram" ? tr("This PC does not have enough VRAM for it, but it is still the fastest model here.")
@@ -1032,7 +1476,9 @@ function openStrataSheet(opts) {
         await modelsPost("download", m.id);
         if (wait) toast(tr("Added to the list. It starts after the others."));
       });
-      if (!loc.complete) {
+      if (!loc.complete && m.blocked === "vram") {
+        // 12/27 (0.3.0): it cannot run here, so there is no download to press (a partial one can still be deleted below)
+      } else if (!loc.complete) {
         const resume = loc.have_bytes + loc.partial_bytes > 0;
         acts.push(h("button", { class: "btn slim primary", type: "button", onclick: press },
           resume ? tr("Resume the download") : tr("Download ({0})", [fmtGiB(loc.total_bytes - loc.have_bytes + (m.shared_bytes || 0))])));
@@ -1045,16 +1491,20 @@ function openStrataSheet(opts) {
         }
         if (!loc.verified && !m.running) acts.push(h("button", { class: "btn slim ghost", type: "button", disabled: busyOther, onclick: act(() => modelsPost("verify", m.id)) }, tr("Check the files")));
       }
+      // 12/19 (0.3.0 P2c): something of this model is on the PC and it does not run: it can be removed (the panel opens in this row)
+      if (canRemove(L) && !m.running && loc.have_bytes + loc.partial_bytes > 0 && !(rmv && rmv.key === m.id)) {
+        acts.push(h("button", { class: "btn slim ghost", type: "button", onclick: (e) => { e.stopPropagation(); openRemove({ id: m.id }); } }, tr("Delete from this PC")));
+      }
     }
     const item = h("div", {
       class: `msel-item strata-model${on ? " current" : ""}`, role: "radio", tabindex: "0", "aria-checked": on ? "true" : "false",
       // 12/08 (audit 8a): a Sync R4 carried over to Melc (recommended R10) started Melc at R4: the R follows the model unless pressed
-      onclick: (e) => { if (e.target.closest("button")) return; sel = { model: m.id, r: rPicked && sel ? sel.r : Spec.rec(m) || m.default_r || 7 }; picked = true; render(); },
+      onclick: (e) => { if (e.target.closest("button, .rm-panel")) return; sel = { model: m.id, r: rPicked && sel ? sel.r : Spec.rec(m) || m.default_r || 7 }; picked = true; render(); },
       onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); e.currentTarget.click(); } },
     },
     h("div", { class: "msel-text" },
       h("div", { class: "msel-name" }, m.name, tags.length ? h("span", { class: "model-tags" }, tags) : null),
-      lines, acts.length ? h("div", { class: "model-acts" }, acts) : null),
+      lines, acts.length ? h("div", { class: "model-acts" }, acts) : null, rmv && rmv.key === m.id ? removePanel() : null),
     on ? h("span", { class: "msel-check", html: ICONS.check }) : null);
     return item;
   }
@@ -1067,10 +1517,34 @@ function openStrataSheet(opts) {
     why.classList.toggle("hidden", !show);
     if (!show) return;
     if (!sel || !picked) sel = defaultSel();
-    const key = JSON.stringify([sel, Spec.v && Spec.v.recommended_r, Spec.v && Spec.v.recommended_r_melc, L.active, L.ram_gib, L.running, L.models.map((m) => [m.id, m.local.complete, m.local.verified, m.local.have_bytes + m.local.partial_bytes > 0,
-      m.download && m.download.state, m.download && m.download.mode, m.download && m.download.error, m.running, m.recommended, m.fits, m.short, m.shared_missing,
-      m.shared_pending, m.shared_bytes]), (L.queue || []).map((q) => [q.id, q.active]),
-    (L.shared || []).map((x) => [x.id, x.local.complete, x.download && x.download.state, x.download && x.download.error])]);
+    const grouped = ModelFamilies.classify(L);
+    const spec = ModelFamilies.specOf(L, Spec.v);
+    const liveRunModel = (L.models.find((m) => m.running) || {}).id || (L.running && L.running.model) || null;
+    if (!groupsInit || (!userToggledAcc && liveRunModel && liveRunModel !== initRunModel)) {
+      groupsInit = true;
+      initRunModel = liveRunModel;
+      openGroups.clear();
+      legacyOpen = false;
+      const openForId = (targetId) => {
+        if (!targetId) return false;
+        const hitFam = grouped.families.find((f) => f.models.some((m) => m.id === targetId));
+        if (hitFam) { openGroups.add(hitFam.id); return true; }
+        if (grouped.legacy.some((m) => m.id === targetId)) { legacyOpen = true; return true; }
+        return false;
+      };
+      const dlM = L.models.find((m) => dlActive(m) || queueOf(m.id));
+      // 0.3.0-beta.2: initially open ONLY the single group containing the active/running model
+      // (or active download, or selected/first family when stopped); keep all other pulldowns closed.
+      if (!openForId(liveRunModel) && !openForId(dlM && dlM.id) && !openForId(sel && sel.model) && grouped.families.length) {
+        openGroups.add(grouped.families[0].id);
+      }
+    }
+    const key = JSON.stringify([sel, [...openGroups].sort(), legacyOpen, rmv && rmv.key, rmv && rmv.busy, !!(rmv && rmv.plan), rmv && rmv.error,
+      Spec.v && Spec.v.recommended_r, Spec.v && Spec.v.recommended_r_melc, L.active, L.ram_gib, L.vram_gib, L.running, canRemove(L), L.unused,
+      L.models.map((m) => [m.id, m.local.complete, m.local.verified, m.local.have_bytes + m.local.partial_bytes > 0,
+        m.download && m.download.state, m.download && m.download.mode, m.download && m.download.error, m.running, m.recommended, m.fits, m.short, m.shared_missing,
+        m.shared_pending, m.shared_bytes]), (L.queue || []).map((q) => [q.id, q.active]),
+      (L.shared || []).map((x) => [x.id, x.local.complete, x.download && x.download.state, x.download && x.download.error])]);
     if (key === shownKey) {
       for (const m of L.models) {
         const p = prog.get(m.id);
@@ -1084,17 +1558,79 @@ function openStrataSheet(opts) {
     }
     shownKey = key;
     prog.clear();
-    const sharedEl = sharedRow(L, act(() => stopSharedParts()), (fill, text) => prog.set("shared", { fill, text }));   // 11/17 W1
-    listBox.replaceChildren(h("div", { class: "set-label muted small" }, tr("Model")), h("div", { class: "msel-group" }, L.models.map(modelItem)),
-      ...(sharedEl ? [h("div", { class: "msel-group" }, sharedEl)] : []));
-    const rec = L.models.find((m) => m.recommended);
-    if (rec) {
-      // 12/04（Melc．B の 5）: 比べるのは Sync の大きさの段だけ（おすすめも中継が Sync から選ぶ）
-      const bigger = L.models.filter((m) => !m.shape && !m.fits && (m.experts_gib || 0) > (rec.experts_gib || 0)).map((m) => m.name);
-      // 12/12 (the person 10:4x through the manager): no size fits: the relay recommends the smallest body (shape rows too), the fastest here
+    const sharedEl = sharedRow(L, act(() => stopSharedParts()), (fill, text) => prog.set("shared", { fill, text }));
+    const open = !!(rmv && rmv.unused);
+    const unusedEl = canRemove(L) && ((L.unused && L.unused.count) || open) ? h("div", { class: "msel-item strata-model" }, h("div", { class: "msel-text" },
+      h("div", { class: "msel-name" }, tr("Unused data")),
+      h("div", { class: "msel-note" }, tr("No model on this PC uses it · {0}", [fmtSize((L.unused && L.unused.bytes) || 0)])),
+      open ? removePanel() : h("div", { class: "model-acts" }, h("button", { class: "btn slim ghost", type: "button", onclick: () => openRemove({ unused: true }) }, tr("Delete…"))))) : null;
+
+    const accEls = grouped.families.map((fam) => {
+      const expanded = openGroups.has(fam.id);
+      const recFam = ModelFamilies.recommendInFamily(fam.models, spec);
+      const famInstalled = fam.models.filter((m) => m.local && m.local.complete).length;
+      const famTotal = fam.models.length;
+      const famTags = [];
+      if (fam.models.some((m) => m.running)) famTags.push(h("span", { class: "mini model-tag rec" }, tr("Running")));
+      else if (fam.models.some((m) => dlActive(m) || queueOf(m.id))) famTags.push(h("span", { class: "mini model-tag" }, tr("Downloading…")));
+      const countBadge = h("span", { class: "mini model-acc-count" },
+        famInstalled > 0 ? tr("Installed {0} / {1}", [famInstalled, famTotal]) : trp("{0} model", "{0} models", famTotal));
+      const head = h("button", {
+        class: `model-acc-head${expanded ? " open" : ""}`, type: "button",
+        "data-family": fam.id, "aria-expanded": expanded ? "true" : "false",
+        onclick: () => { userToggledAcc = true; if (openGroups.has(fam.id)) openGroups.delete(fam.id); else openGroups.add(fam.id); render(); },
+      },
+      h("div", { class: "model-acc-title" },
+        h("div", { class: "msel-name" }, fam.name, famTags.length ? h("span", { class: "model-tags" }, famTags) : null),
+        h("div", { class: "msel-note muted" }, fam.base_model)),
+      h("div", { class: "model-acc-meta" },
+        countBadge,
+        h("span", { class: `model-acc-chev${expanded ? " open" : ""}`, "aria-hidden": "true" }, expanded ? "▾" : "▸")));
+      const items = expanded ? h("div", { class: "model-acc-body" }, fam.models.map((m) => modelItem(m, { recommended: !!recFam && recFam.id === m.id, legacy: false }))) : null;
+      return h("div", { class: `msel-group model-acc${expanded ? " open" : ""}`, "data-family": fam.id }, head, items);
+    });
+
+    let legacyEl = null;
+    if (grouped.legacy.length) {
+      const legInstalled = grouped.legacy.filter((m) => m.local && m.local.complete).length;
+      const legTotal = grouped.legacy.length;
+      const legTags = [h("span", { class: "mini model-tag model-tag-legacy" }, tr("Legacy"))];
+      if (grouped.legacy.some((m) => m.running)) legTags.unshift(h("span", { class: "mini model-tag rec" }, tr("Running")));
+      const legCountBadge = h("span", { class: "mini model-acc-count" },
+        legInstalled > 0 ? tr("Installed {0} / {1}", [legInstalled, legTotal]) : trp("{0} model", "{0} models", legTotal));
+      const legHead = h("button", {
+        class: `model-acc-head model-legacy-head${legacyOpen ? " open" : ""}`, type: "button",
+        "data-legacy-toggle": "1", "aria-expanded": legacyOpen ? "true" : "false",
+        onclick: () => { userToggledAcc = true; legacyOpen = !legacyOpen; render(); },
+      },
+      h("div", { class: "model-acc-title" },
+        h("div", { class: "msel-name" }, tr("Legacy models"), h("span", { class: "model-tags" }, legTags)),
+        h("div", { class: "msel-note muted" }, trp("{0} model", "{0} models", legTotal))),
+      h("div", { class: "model-acc-meta" },
+        legCountBadge,
+        h("span", { class: `model-acc-chev${legacyOpen ? " open" : ""}`, "aria-hidden": "true" }, legacyOpen ? "▾" : "▸")));
+      const legBody = legacyOpen ? h("div", { class: "model-acc-body" }, grouped.legacy.map((m) => modelItem(m, { recommended: false, legacy: true }))) : null;
+      legacyEl = h("div", { class: `msel-group model-acc model-legacy${legacyOpen ? " open" : ""}`, "data-legacy": "1" }, legHead, legBody);
+    }
+
+    listBox.replaceChildren(
+      h("div", { class: "set-label muted small" }, tr("Model")),
+      ...accEls,
+      ...(sharedEl ? [h("div", { class: "msel-group" }, sharedEl)] : []),
+      ...(unusedEl ? [h("div", { class: "msel-group" }, unusedEl)] : []),
+      ...(legacyEl ? [legacyEl] : []),
+    );
+    const activeNonLegacy = L.models.filter((m) => !m.legacy);
+    const rec = activeNonLegacy.find((m) => m.recommended) || L.models.find((m) => m.recommended);
+    if (rec && !grouped.hasV2) {
+      const bigger = activeNonLegacy.filter((m) => !m.shape && !m.fits && (m.experts_gib || 0) > (rec.experts_gib || 0)).map((m) => m.name);
       why.textContent = !rec.fits ? tr("{1} runs fastest on this PC.", [I18n.num(L.ram_gib), rec.name])
         : bigger.length ? tr("{1} is recommended for this PC.", [I18n.num(L.ram_gib), rec.name, bigger.join(", ")])
           : tr("{1} also runs well on this PC.", [I18n.num(L.ram_gib), rec.name]);
+      why.classList.remove("hidden");
+    } else {
+      why.textContent = "";
+      why.classList.add("hidden");
     }
     const choice = (r, label) => h("button", {
       class: `chip${sel.r === r ? " on" : ""}`, type: "button", "aria-pressed": sel.r === r ? "true" : "false",
@@ -1103,7 +1639,7 @@ function openStrataSheet(opts) {
     const selM = L.models.find((m) => sel && m.id === sel.model);   // 12/08: the chosen model (a Melc row has a shape)
     rBox.replaceChildren(h("div", { class: "set-label muted small" }, tr("Tail skip at start")),
       // 11/15 本人: R4・R7・R10 の 3 択と推奨の印．起動時の tail skip は API を別のソフトから使うときだけ効く
-      h("div", { class: "set-choices" }, [4, 7, 10].map((r) => choice(r, Spec.v && Spec.rec(selM) === r ? `${rLabel(r)} · ${tr("Recommended for this PC")}` : rLabel(r)))),
+      h("div", { class: "set-choices" }, SHOWN_R.filter((r) => r === 10 || !(Spec.v && Spec.v.tail_skip_off)).map((r) => choice(r, Spec.v && Spec.rec(selM) === r ? `${rLabel(r)} · ${tr("Recommended for this PC")}` : rLabel(r)))),
       Spec.v ? h("div", { class: "set-note muted small" }, Spec.reason(selM)) : null,
       h("div", { class: "set-note muted small strata-r-note" }, tr("Applies only when another program uses the API.")));
   }
@@ -1126,8 +1662,10 @@ function openStrataSheet(opts) {
       // 終わりの行は ramsqueeze.run の why（追い出しました／ほとんどありませんでした）か detail（失敗・off）や，次の段（PC の調べ・RAM の枠）．未確認: 実機の行の並び
       const tail = job.tail || [];
       let sq = -1;
-      for (let i = tail.length - 1; i >= 0; i--) if (/RAM を追い出しています/.test(tail[i])) { sq = i; break; }
-      const sqDone = sq >= 0 && tail.slice(sq + 1).some((x) => /追い出しました|追い出せる分|追い出しに失敗|追い出しません|RAM の枠|エンジンを起こ/.test(x));
+      // 12/18（段 2 の総点検の F1．エンジン 3）: 0.2.1 から起動器の文は「メモリを空けています。」（段 1 と，0.2.2 の段 2 の前）．前の文も残す．
+      // 終わりは前の文に加えて，段 1 の後の「PC を調べています」，段 2 の後の「〜で起動します。」「メモリを X GiB 空けました。」，起動の止まり
+      for (let i = tail.length - 1; i >= 0; i--) if (/RAM を追い出しています|メモリを空けています/.test(tail[i])) { sq = i; break; }
+      const sqDone = sq >= 0 && tail.slice(sq + 1).some((x) => /追い出しました|追い出せる分|追い出しに失敗|追い出しません|RAM の枠|エンジンを起こ|PC を調べています|で起動します|空けました|起動できません|使えません/.test(x));
       const step = working && job.kind === "start" && sq >= 0 && !sqDone ? [tr("Pushing out other apps' memory.")] : [];
       logBox.textContent = [head, ...step, ...tail].join("\n");
       logBox.classList.remove("hidden");
@@ -1136,7 +1674,7 @@ function openStrataSheet(opts) {
     }
     const online = !!(st && st.online);
     seatBox.classList.toggle("hidden", !SeatShort.noted());
-    if (SeatShort.noted() && !seatBox.firstChild) seatBox.replaceChildren(h("div", { class: "seat-short-text" }, tr("The GPU memory was not enough to start this model. A lighter model (Sync-XS) is likely to start.")));
+    if (SeatShort.noted() && !seatBox.firstChild) seatBox.replaceChildren(h("div", { class: "seat-short-text" }, tr("The GPU memory was not enough to start this model. A lighter model is likely to start.")));
     const ram = DSH_CONFIG.strataRamGiB;
     const L = Models.list;
     if (L && L.models) {
@@ -1174,7 +1712,7 @@ function openStrataSheet(opts) {
     const label = m ? `${m.name} R${sel.r}` : "";
     const run0 = L.running;
     const same = online && run0 && run0.model === sel.model && (!run0.r || run0.r === sel.r);
-    const ready = !!m && m.local.complete && !dlActive(m) && !(m.shared_missing && m.shared_missing.length);
+    const ready = !!m && m.local.complete && !dlActive(m) && !(m.shared_missing && m.shared_missing.length) && m.blocked !== "vram";
     btn.disabled = working || !st || (!same && !ready);
     btn2.disabled = working || !st;
     if (working) {
@@ -1200,10 +1738,15 @@ function openStrataSheet(opts) {
       btn.onclick = () => run(() => startStrata(m.preset, { model: m.id, r: sel.r, name: label, restart: true }));
       btn2.onclick = () => run(() => stopStrata());
     }
+    const runM = run0 && modelOf(run0.model);
+    const stopRam = runM && runM.experts_gib ? Math.round(runM.experts_gib) : ram;
     note.textContent = online
-      ? (ram ? tr("Stopping frees about {0} GiB of RAM.", [ram]) : tr("Stopping frees RAM."))
+      ? (stopRam ? tr("Stopping frees about {0} GiB of RAM.", [stopRam]) : tr("Stopping frees RAM."))
         + (same ? "" : tr(" Switching takes 1–2 minutes."))
       : tr("Starting takes 1–2 minutes, and the PC is slow meanwhile.");
+    if (L && L.vision_available === false && L.backend === "vulkan") {
+      note.textContent += `\n${tr("Image reading is not available with the Vulkan backend on this PC (text chat works normally).")}`;
+    }
     if (m && !m.local.complete) note.textContent += tr(" {0} is not downloaded.", [m.name]);
     if (m && m.short === "ram" && m.fits_ram_gib) note.textContent += `
 ${m.recommended ? tr("This PC reads part of it from the SSD, but it is still the fastest model here.")   // 12/12: the recommended row when no size fits
@@ -1243,10 +1786,24 @@ ${m.recommended ? tr("This PC reads part of it from the SSD, but it is still the
 // A message is matched to Strata's record of its request by the output tokens (dsh's usage.outputTokens is Strata's
 // output_tokens) and the time it ended (the event's time; Strata's start + duration). Lookups are batched; one for a
 // message that just ended is retried for a while, since the relay may not have seen its request yet.
+// 12/26 engine 3 (the owner: about 2 s until the numbers came): asked at once and with fresh=1 (the relay asks Strata then); not found: again
+// after 100, 200, 400 and 800 ms, then every 3 s as before.  A new message does not wait for an older one's 3 s.
 const Speeds = (() => {
   const rows = new Map(); // Strata's request id -> {id, end, out, tps, first, dur, ...}
+  const RECENT_MS = 90000;
+  const RETRY_MS = [100, 200, 400, 800];
+  const TRIES = 12;       // the last about 25 s after the message
   let wanted = [];
   let timer = null;
+  let due = 0;
+
+  function arm(ms) {      // the sooner of what is set and this
+    const at = Date.now() + ms;
+    if (timer && due <= at) return;
+    if (timer) clearTimeout(timer);
+    due = at;
+    timer = setTimeout(run, ms);
+  }
 
   function find(w) {
     let best = null;
@@ -1268,9 +1825,11 @@ const Speeds = (() => {
     // 10/31: the prefill speed too (prompt tokens read ÷ the time they took), when the relay kept them (rows from
     // 10/31 18:50 on). A read of a few tokens says little about the speed, so below 64 only the count is shown.
     let pre = "";
-    if (r.read != null && r.pms) {
-      pre = r.read >= 64 ? tr("prefill {0} tok/s ({1} tokens) · ", [fmtN(Math.round(r.read / (r.pms / 1000))), fmtN(r.read)])
-        : tr("prefill {0} tokens · ", [fmtN(r.read)]);
+    const read = r.read != null ? r.read
+      : (r.prompt != null && r.reused != null && r.finish !== "cancel" ? Math.max(0, r.prompt - r.reused) : null);
+    if (read != null && r.pms) {
+      pre = read >= 64 ? tr("prefill {0} tok/s ({1} tokens) · ", [fmtN(Math.round(read / (r.pms / 1000))), fmtN(read)])
+        : tr("prefill {0} tokens · ", [fmtN(read)]);
     }
     el.textContent = `${pre}${pre ? "decode " : ""}${tr("{0} tok/s · {1} tokens", [tps.toFixed(1), fmtN(r.out)])}`;
     el.classList.remove("hidden");
@@ -1284,24 +1843,30 @@ const Speeds = (() => {
     if (!need.length) return;
     const from = Math.min(...need.map((w) => w.at)) - 60000;
     const to = Math.max(...need.map((w) => w.at)) + 60000;
+    const fresh = need.some((w) => Date.now() - w.at < RECENT_MS) ? "&fresh=1" : "";
     try {
-      const r = await (await fetch(`/m/strata/requests?from=${from}&to=${to}`, { cache: "no-store" })).json();
+      const r = await (await fetch(`/m/strata/requests?from=${from}&to=${to}${fresh}`, { cache: "no-store" })).json();
       for (const x of r.items || []) rows.set(x.id, x);
     } catch { /* the relay is away: the recent ones are asked again below */ }
+    let next = null;
     for (const w of need) {
-      w.placed = true;
+      if (w.el.isConnected || w.tries >= RETRY_MS.length) w.placed = true;   // 12/26: the first looks may come before the line is on the page
       const r = find(w);
       if (r) fill(w.el, r);
-      else if (Date.now() - w.at < 90000 && w.tries++ < 8) wanted.push(w);
+      else if (Date.now() - w.at < RECENT_MS && w.tries++ < TRIES) {
+        wanted.push(w);
+        const ms = RETRY_MS[w.tries - 1] ?? 3000;
+        next = next == null ? ms : Math.min(next, ms);
+      }
     }
-    if (wanted.length && !timer) timer = setTimeout(run, 3000);
+    if (next != null) arm(next);
   }
 
   return {
     // el: an empty, hidden line under the message; it is filled when the request is found.
     request(el, out, at) {
       wanted.push({ el, out, at, tries: 0, placed: false });
-      if (!timer) timer = setTimeout(run, 50);
+      arm(Date.now() - at < RECENT_MS ? 0 : 50);
     },
   };
 })();

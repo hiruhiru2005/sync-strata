@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "release": "0.3.0",
+  "note": "Pre-install engine capability table read by sync_env.engine_caps() before on-demand engine components are downloaded.",
+  "engines": {
+    "engine-cuda13": {
+      "cuda_archs": [80, 86, 89, 120]
+    },
+    "engine-cuda13-q4_lite": {
+      "cuda_archs": [80, 86, 89, 120],
+      "min_vram_gib": 3.8
+    },
+    "engine-cuda13-m5n": {
+      "cuda_archs": [80, 86, 89, 120]
+    },
+    "engine-hip-rx9070": {
+      "shared_memory": false
+    },
+    "engine-hip-rx9070-q4_lite": {
+      "shared_memory": false
+    },
+    "engine-hip-rx9070-m5n": {
+      "shared_memory": false
+    },
+    "engine-hip-rdna3": {
+      "shared_memory": true
+    },
+    "engine-hip-rdna3-q4_lite": {
+      "shared_memory": true
+    },
+    "engine-hip-rdna3-m5n": {
+      "shared_memory": true
+    },
+    "engine-hip-rdna2": {
+      "shared_memory": false
+    },
+    "engine-hip-rdna2-q4_lite": {
+      "shared_memory": false
+    },
+    "engine-hip-rdna2-m5n": {
+      "shared_memory": false
+    },
+    "engine-vulkan": {
+      "shared_memory": true
+    },
+    "engine-vulkan-q4_lite": {
+      "shared_memory": true,
+      "min_vram_gib": 3.8
+    },
+    "engine-vulkan-m5n": {
+      "shared_memory": true
+    }
+  }
+}

@@ -93,6 +93,17 @@ RULES = [
     (r"（--api-key か環境変数 STRATA_API_KEY でも渡せます）", r"(It can also be given with --api-key or the STRATA_API_KEY environment variable)"),
     (r"設定に誤りがあります：(.+)", r"A setting is wrong: \1"),
     (r"この PC では使えません。(.+)", r"This PC cannot be used. \1"),
+    (r"(.+) には VRAM (\d+) GB 以上の GPU が必要です（この PC は (\d+) GB）。", r"\1 needs a GPU with \2 GB of VRAM or more (this PC has \3 GB)."),
+    (r"この PC の GPU で動くモデルが、まだ入っていません。会話の画面から、小さいモデルをダウンロードしてください。",
+     r"No model that runs on this PC's GPU is installed yet. Download a small model from the chat screen."),
+    (r"GPU のメモリが足りません。GPU を使うほかのアプリを閉じてから、もう一度起動してください。",
+     r"Not enough GPU memory. Close other apps that use the GPU, then start again."),
+    (r"GPU のメモリの空きが少ないため、この起動では Tail-Skip（R4・R7）が効きません。GPU を使うほかのアプリを閉じて起動し直すと使えます。",
+     r"GPU memory is short, so Tail-Skip (R4 and R7) has no effect this time. Close other apps that use the GPU and start again to use it."),
+    (r"前の起動で GPU のメモリが足りなかったため、この起動では Tail-Skip（R4・R7）が効きません。GPU のメモリに余裕があれば、次の起動から使えます。",
+     r"GPU memory was short at the last start, so Tail-Skip (R4 and R7) has no effect this time. It works from the next start if there is room."),
+    (r"長い文脈（100 万トークン）は、この PC の VRAM では使えません。普通の長さで起動します。",
+     r"Long context (1M tokens) does not fit this PC's VRAM. Starting with the normal length."),
     (r"モデルがまだ入っていません。", r"No model is installed yet."),
     (r"必要な部品がまだ入っていません。", r"Some required parts are not installed yet."),
     (r"（モデル: (.+)，足りない共通の部品: (.+)）", r"(models: \1; missing shared parts: \2)"),
@@ -118,6 +129,8 @@ RULES = [
      r"No room for the chat cache. Switching to another chat and back takes time to read again."),
     (r"GPU のメモリが足りないため、いつもより遅くなります。", r"Not enough GPU memory, so it is slower than usual."),
     (r"起動が遅くなりそうなため、起動し直します（(\d+)/(\d+) 回目）。", r"It looks like a slow start, so starting again (try \1 of \2)."),
+    (r"API の鍵が変わったため、会話の中継・画面の中継・dsh を起動し直します。", r"The API key changed, so the chat proxy, the chat screen relay and dsh are started again."),   # 0.2.2 #5
+    (r"新しい API の鍵は、エンジンを起動し直した後に効きます。", r"The new API key takes effect after the engine is started again."),   # 0.2.2 #5
     (r"起動できませんでした（(\d+)/(\d+) 回目）。GPU のメモリが空くのを待っています…", r"Could not start (try \1 of \2). Waiting for GPU memory to free up..."),
     (r"設定を調整して、もう一度起動します。", r"Adjusting the settings and starting again."),
     (r"会話の窓口（serve）が起動の途中で止まりました。設定を変えても直らないため、やり直しません。", r"The chat server (serve) stopped while starting. Changing the settings will not fix this, so it is not retried."),
@@ -215,6 +228,15 @@ RULES = [
     (r"起動時の tail skip は R(\d+)(?:（省かない）)?（.*）．API を別のソフトから使うときだけ効く.*", r"Tail skip at start: R\1 (matters only when another program uses the API; dsh chats follow the per-chat model)"),
     (r"ほかのアプリの RAM を追い出しています（10〜30 秒ほど．アプリは閉じません）\.\.\.", r"Pushing other apps' RAM out to disk (10-30 s; no app is closed)..."),
     (r"ほかのアプリの RAM は追い出していません（設定 ram_squeeze が off）", r"Other apps' RAM was not pushed out (setting ram_squeeze is off)"),
+    # 0.2.2 段 2 の安全版（12/17 本人 13:07 の決め: 英語訳を足す．ramsqueeze.run_stage2_safe の why）．止めた訳（\1）は PHRASES の頭の 3 組で英語にする
+    (r"前の起動でメモリを強く空ける処理（段 2）を途中で止めたので，今回は流しません", r"Stage 2 of freeing memory was stopped partway at an earlier start, so it is not run this time"),
+    (r"さらに " + N + r" GiB を追い出しました（段 2．空き RAM " + N + r" → " + N + r" GiB）", r"Pushed out \1 GiB more (stage 2; free RAM \2 -> \3 GiB)"),
+    (r"メモリを強く空ける処理（段 2）は，(.+?)ので途中で止めました．次からの起動では流しません", r"Stage 2 of freeing memory was stopped partway because \1. It will not run from the next start"),
+    (r"さらに " + N + r" GiB を追い出しました（段 2．空き RAM " + N + r" → " + N + r" GiB）．メモリを強く空ける処理（段 2）は，(.+?)ので途中で止めました．次からの起動では流しません",
+     r"Pushed out \1 GiB more (stage 2; free RAM \2 -> \3 GiB). Stage 2 of freeing memory was stopped partway because \4. It will not run from the next start"),
+    # 12/18（段 2 の総点検の F4）: sync doctor の行
+    (r"前の起動で，メモリを強く空ける処理（段 2）を途中で止めたので，今は流していません．もう一度試すには，(.+) を消してから起動し直してください",
+     r"Stage 2 of freeing memory was stopped partway at an earlier start, so it is not run now. To try it again, delete \1 and start the app again"),
     (r"1 窓 " + N + r" ms = GPU の待ち " + N + r" \+ CPU 側 " + N + r"（計画 " + N + r"・量子化 " + N + r"・SSD の待ち " + N + r"・専門家 " + N + r"）\s*\+ 下書き " + N + r" \+ ほか " + N + r"．1 窓で " + N + r" トークン（下書きの当たり " + N + r"%）→ " + N + r" tok/s．",
      r"1 window \1 ms = GPU wait \2 + CPU side \3 (plan \4, quantize \5, SSD wait \6, experts \7) + draft \8 + other \9. \10 tokens per window (draft hit \11%) -> \12 tok/s."),
     (r"API: (\S+)   モデル名: (\S+)", r"API: \1   model name: \2"),
@@ -245,7 +267,10 @@ RULES = [
     (r"Windows のメモリの上限（コミット）が足りないため、会話を預ける場所を空けて、もう一度起動します。",   # 11/18 E1
      r"The Windows commit limit is short, so starting again with room kept for parked conversations."),
     (r"VRAM が少ないので、予約を " + N + r" MiB にしました。", r"VRAM is small, so the reserve is now \1 MiB."),
+    (r"下書きの部品（DMTP-5）が無いので、標準の下書きで起動します。", r"The DMTP-5 drafter is not on this PC, so the standard drafter is used."),   # 12/27
     (r"文脈の長さが前回の (\d+) から (\d+) に変わっています。", r"The context length changed from \1 (last time) to \2."),
+    (r"メモリの余裕が少ないので、会話のキャッシュは SSD に置きます。", r"Memory is tight, so the conversation cache is kept on the SSD."),   # 12/27
+    (r"設定どおり、会話のキャッシュは SSD に置きます。", r"The conversation cache is kept on the SSD, as set."),   # 12/27
     (r"エンジンの警告: コミットの上限に近づいています。ページファイルを大きくしてください。", r"Engine warning: close to the commit limit. Please enlarge the page file."),
     (r"エンジンの警告: GPU のメモリの空きがありません。VRAM の予約を増やすと安定します。", r"Engine warning: no GPU memory is free. A larger VRAM reserve is more stable."),
     (r"メモリの枠は " + N + r" GiB を頼みましたが、エンジンは " + N + r" GiB しか取れませんでした。", r"Asked for a \1 GiB memory budget, but the engine got only \2 GiB."),
@@ -293,7 +318,7 @@ RULES = [
     # sync.py
     (r"止まっています（sync up で起こす）", r"Stopped (start with: sync up)"),
     # 0.2.1 #5: the three long-context refusals (the start's lines and sync status)
-    (r"長い文脈（100 万トークン）は Melc-L だけです。このモデルは普通の長さで起動します。", r"Long context (1M tokens) is for Melc-L only. This model starts with the normal length."),
+    (r"長い文脈（100 万トークン）は Melc-L(?:・Balt)? だけです。このモデルは普通の長さで起動します。", r"Long context (1M tokens) is for Melc-L / Balt only. This model starts with the normal length."),
     (r"長い文脈（100 万トークン）には RAM が (\d+) GB 以上要ります（この PC は ([\d.]+) GB）。普通の長さで起動します。",
      r"Long context (1M tokens) needs \1 GB of RAM or more (this PC has \2 GB). It starts with the normal length."),
     (r"長い文脈（100 万トークン）に要る RAM と VRAM を取れないので、普通の長さで起動します。", r"Not enough RAM and VRAM for long context (1M tokens), so it starts with the normal length."),
@@ -374,7 +399,9 @@ RULES = [
     (r"この起動だけの旗: (.+)", r"Flags for this start only, not applied (a running engine or session relay keeps its own: sync down --engine / --dsh, then sync up again; --api-only starts no relay): \1"),
     (r"このエンジンは言語混在防止を持っていないので、その設定は効きません。", r"This engine has no script guard, so that setting has no effect."),
 ]
-PHRASES = [(r"遅い起動（GPU の席 (\S+) 個）", r"Slow start (\1 GPU slots)"), (r"起動に失敗", "Start failed"), (r"もう一度やり直します。", "Trying again."),
+PHRASES = [(r"Windows の核のページが RAM から外れかけた", "Windows kernel pages were starting to leave RAM"),     # 0.2.2 段 2 の安全版の止めた訳（上の RULES の \1）
+           (r"20 秒で終わらなかった", "it did not finish in 20 s"), (r"見張りが読めなくなった", "its watch could no longer be read"),
+           (r"遅い起動（GPU の席 (\S+) 個）", r"Slow start (\1 GPU slots)"), (r"起動に失敗", "Start failed"), (r"もう一度やり直します。", "Trying again."),
            (r"GPU のメモリが空くのを待ちます。", "Waiting for GPU memory to free up."), (r"VRAM の予約を (\d+) MiB から (\d+) MiB に", r"VRAM reserve \1 MiB -> \2 MiB"),
            # 11/23 P1（汎用の行より前）．文の頭（「. 」の後＝やり直しの行の 2 文目）は大文字
            (r"\. メモリの枠を ([\d.]+) GiB から ([\d.]+) GiB に（この PC で GPU から読める固定の上限、約 ([\d.]+) GiB に合わせます）",

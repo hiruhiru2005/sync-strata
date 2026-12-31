@@ -137,7 +137,9 @@ def listen_ports():
         for f in ("/proc/net/tcp", "/proc/net/tcp6"):
             if not os.path.exists(f):
                 continue
-            for line in open(f).read().splitlines()[1:]:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()[1:]
+            for line in lines:
                 p = line.split()
                 if len(p) > 3 and p[3] == "0A":          # LISTEN
                     out.add(int(p[1].rsplit(":", 1)[1], 16))
@@ -157,9 +159,10 @@ def mem_gib():
         ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
         return m.total / 1024 ** 3, m.avail / 1024 ** 3
     kv = {}
-    for line in open("/proc/meminfo"):
-        k, _, v = line.partition(":")
-        kv[k] = int(v.split()[0]) * 1024
+    with open("/proc/meminfo", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            k, _, v = line.partition(":")
+            kv[k] = int(v.split()[0]) * 1024
     return kv.get("MemTotal", 0) / 1024 ** 3, kv.get("MemAvailable", kv.get("MemFree", 0)) / 1024 ** 3
 
 
@@ -183,19 +186,22 @@ def installed_mem_gib():
         try:
             out = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
                                   "(Get-CimInstance Win32_PhysicalMemory | Measure-Object Capacity -Sum).Sum"],
-                                 capture_output=True, text=True, timeout=30, creationflags=0x08000000).stdout.strip()
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                 timeout=30, creationflags=0x08000000).stdout.strip()
             return round(int(out) / 1024 ** 3, 1) if out.isdigit() and int(out) > 0 else None
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return None
     base = "/sys/devices/system/memory"
     try:
-        bs = int(open(os.path.join(base, "block_size_bytes")).read().strip(), 16)
+        with open(os.path.join(base, "block_size_bytes"), encoding="utf-8", errors="replace") as fh:
+            bs = int(fh.read().strip(), 16)
         n = 0
         for d in os.listdir(base):
             if d.startswith("memory") and d[6:].isdigit():
                 try:
-                    if open(os.path.join(base, d, "online")).read().strip() != "1":
-                        continue
+                    with open(os.path.join(base, d, "online"), encoding="utf-8", errors="replace") as fh:
+                        if fh.read().strip() != "1":
+                            continue
                 except OSError:
                     pass
                 n += 1
@@ -210,10 +216,77 @@ def cpu_flags():
         k32 = ctypes.windll.kernel32
         return bool(k32.IsProcessorFeaturePresent(40)), bool(k32.IsProcessorFeaturePresent(41))
     try:
-        fl = next((l.split(":", 1)[1].split() for l in open("/proc/cpuinfo") if l.startswith("flags")), [])
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+            fl = next((l.split(":", 1)[1].split() for l in fh if l.startswith("flags")), [])
     except OSError:
         fl = []
     return "avx2" in fl, "avx512f" in fl
+
+
+# 12/30 0.3.0 (Intel Core Ultra 7 155U / Meteor Lake polish):
+# Windows IsProcessorFeaturePresent() has no PF_AVX_VNNI constant, so detect VEX AVX-VNNI safely without
+# allocating executable memory (zero AV/HVCI/CFG risk):
+# - Linux: exact kernel-reported "avx_vnni" flag in /proc/cpuinfo.
+# - Windows: require OS AVX2 support (PF_AVX2_INSTRUCTIONS_AVAILABLE=40) plus known Intel Family 6 / AMD Zen 5+ models.
+_INTEL_AVXVNNI_MODELS = frozenset({
+    0x8F,  # Sapphire Rapids
+    0x97, 0x9A, 0xBE,  # Alder Lake / Alder Lake-N
+    0xAD, 0xAE, 0xAF,  # Granite Rapids / Sierra Forest
+    0xAA, 0xAC,  # Meteor Lake (e.g. Core Ultra 7 155U = Family 6 Model 170)
+    0xB5, 0xBD, 0xC5, 0xC6,  # Arrow Lake / Lunar Lake
+    0xB7, 0xBA, 0xBF,  # Raptor Lake / Raptor Lake Refresh
+    0xCC, 0xD5,  # Panther Lake / Wildcat Lake
+    0xCF,  # Emerald Rapids
+    0xDD,  # Clearwater Forest
+})
+
+
+def _avx_vnni_from_cpu_id(vendor, identifier):
+    """Pure helper: classify AVX-VNNI support from Windows registry VendorIdentifier + Identifier."""
+    import re
+    v = str(vendor or "").strip()
+    ident = str(identifier or "").strip()
+    m = re.search(r"Family\s+(\d+)\s+Model\s+(\d+)", ident, re.I)
+    if not m:
+        return False
+    fam, model = int(m.group(1)), int(m.group(2))
+    if v == "GenuineIntel" and fam == 6:
+        return model in _INTEL_AVXVNNI_MODELS
+    if v == "AuthenticAMD" and fam >= 26:  # Zen 5+ (Family 0x1A)
+        return True
+    return False
+
+
+def cpu_avx_vnni():
+    """Return True when the CPU supports VEX AVX-VNNI (vpdpbusd without AVX-512)."""
+    ov = (os.environ.get("SYNC_CPU_AVXVNNI") or "").strip().lower()
+    if ov in ("1", "true", "yes"):
+        return True
+    if ov in ("0", "false", "no"):
+        return False
+    if IS_WIN:
+        try:
+            if not bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40)):
+                return False
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                vendor = winreg.QueryValueEx(k, "VendorIdentifier")[0]
+                ident = winreg.QueryValueEx(k, "Identifier")[0]
+            return _avx_vnni_from_cpu_id(vendor, ident)
+        except Exception:
+            return False
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+            fl = next((l.split(":", 1)[1].split() for l in fh if l.startswith("flags")), [])
+    except OSError:
+        fl = []
+    return "avx_vnni" in fl
+
+
+def cpu_flags_ext():
+    """(AVX2, AVX-512F, AVX-VNNI) — backwards-compatible companion to cpu_flags()."""
+    avx2, avx512 = cpu_flags()
+    return avx2, avx512, cpu_avx_vnni()
 
 
 _SID = []
@@ -251,7 +324,7 @@ def rw_ok(p):
         if os.path.isdir(p):
             os.listdir(p)
             t = os.path.join(p, f".rw-check-{os.getpid()}")
-            with open(t, "w") as f:
+            with open(t, "w", encoding="utf-8") as f:
                 f.write("x")
             os.remove(t)
         else:

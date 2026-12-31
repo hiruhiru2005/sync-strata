@@ -138,6 +138,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 .bottom { flex: none; padding: 6px 12px calc(8px + env(safe-area-inset-bottom)); }
 .composer { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 10px 8px 16px; transition: border-color 0.2s; }
 .composer:focus-within { border-color: rgba(236, 211, 163, 0.35); }
+.composer.drop-on { border-color: var(--accent); border-style: dashed; }   /* 0.2.2 #16: files are over the box */
 .composer textarea { width: 100%; resize: none; border: 0; outline: 0; background: transparent; font-size: 15px; line-height: 1.5; max-height: 150px; padding: 0 4px 0 0; }
 .composer textarea::placeholder { color: var(--muted); }
 .composer-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
@@ -147,9 +148,10 @@ button:disabled { opacity: 0.45; cursor: default; }
 .archived-bar { display: flex; align-items: center; gap: 10px; padding: 11px 12px 11px 16px; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--line); font-size: 12.5px; color: var(--muted); animation: rise-in 0.25s var(--ease) both; }
 
 /* --- chat --- */
-.transcript { flex: 1; overflow-y: auto; padding: 4px 16px 12px; overscroll-behavior: contain; }
+.transcript { flex: 1; overflow-y: auto; overflow-x: hidden; min-width: 0; padding: 4px 16px 12px; overscroll-behavior: contain; }
+.log, .asks, .pending-sends { min-width: 0; max-width: 100%; }
 .older { display: block; margin: 6px auto 12px; padding: 7px 14px; border-radius: 999px; background: var(--panel); color: var(--muted); font-size: 12.5px; }
-.msg { margin: 12px 0; line-height: 1.65; font-size: 14.5px; word-wrap: break-word; overflow-wrap: anywhere; }
+.msg { margin: 12px 0; line-height: 1.65; font-size: 14.5px; word-wrap: break-word; overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
 .msg.user { display: flex; justify-content: flex-end; align-items: flex-end; gap: 6px; }
 .msg.user .bubble { background: #ecd3a3; color: #14171d; border-radius: 18px 18px 5px 18px; padding: 9px 13px; max-width: 86%; white-space: pre-wrap; }
 /* 12/02（本人の頼み 4．LINE の形）: the bubble and the pictures under it in one column; the time just left of it, at its bottom */
@@ -171,20 +173,37 @@ button:disabled { opacity: 0.45; cursor: default; }
 .md li { margin: 2px 0; }
 .md li.d1 { margin-left: 1.2em; } .md li.d2 { margin-left: 2.4em; } .md li.d3 { margin-left: 3.6em; }
 .md ol > li.b { list-style-type: disc; }  /* 11/16: 番号の一覧の中の「-」の子の項目は点で（番号は <li value> で数える） */
-.md code { background: var(--panel-2); border-radius: 6px; padding: 1px 5px; font-size: 0.88em; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
-.md pre { background: #0d1016; border: 1px solid var(--line); border-radius: 12px; padding: 11px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
-.md pre code { background: none; padding: 0; font-size: inherit; }
+.md code { background: var(--panel-2); border-radius: 6px; padding: 1px 5px; font-size: 0.88em; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
+.md pre { background: #0d1016; border: 1px solid var(--line); border-radius: 12px; padding: 11px; max-width: 100%; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; font-size: 12px; line-height: 1.5; }
+.md pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+/* One-tap copy buttons for Markdown code blocks and copyable inline code (paths, URLs, commands) */
+.md-codeblock { position: relative; margin: 0 0 8px; max-width: 100%; min-width: 0; }
+.md-codeblock pre { margin: 0; padding-right: 40px; }
+.code-copy-btn { position: absolute; top: 6px; right: 6px; z-index: 2; width: 28px; height: 28px; padding: 5px; border-radius: 8px; background: rgba(24, 28, 36, 0.86); border: 1px solid var(--line); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; -webkit-user-select: none; user-select: none; transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease; }
+.code-copy-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.code-copy-btn:active { background: var(--panel-2); color: var(--text); }
+.code-copy-btn.copied { color: var(--ok); border-color: var(--ok); }
+.md-inline-code { display: inline; overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone; background: var(--panel-2); border-radius: 6px; padding: 1px 3px 1px 5px; }
+.md-inline-code code { background: none; border-radius: 0; padding: 0; overflow-wrap: anywhere; }
+.code-copy-inline { flex: none; width: 20px; height: 20px; padding: 3px; border-radius: 5px; color: var(--muted); opacity: 0.78; display: inline-flex; align-items: center; justify-content: center; vertical-align: -3px; margin-left: 2px; cursor: pointer; -webkit-user-select: none; user-select: none; transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease; }
+.code-copy-inline svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.code-copy-inline:active { opacity: 1; color: var(--text); background: rgba(255, 255, 255, 0.08); }
+.code-copy-inline.copied { opacity: 1; color: var(--ok); }
+@media (hover: hover) {
+  .code-copy-btn:hover { color: var(--text); background: var(--panel-2); }
+  .code-copy-inline:hover { opacity: 1; color: var(--text); background: rgba(255, 255, 255, 0.08); }
+}
 .md blockquote { margin: 0 0 8px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
 .md a { color: var(--accent); }
 .md hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
-.md .table { overflow-x: auto; margin: 0 0 8px; }
+.md .table { max-width: 100%; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 0 0 8px; }
 .md table { border-collapse: collapse; font-size: 12.5px; }
 .md th, .md td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
 .reasoning, .tool { margin: 4px 0; font-size: 12.5px; }
 .reasoning summary, .tool summary { list-style: none; cursor: pointer; padding: 5px 0; }
 .reasoning summary::-webkit-details-marker, .tool summary::-webkit-details-marker { display: none; }
 .reasoning-body { white-space: pre-wrap; color: var(--muted); font-size: 12.5px; line-height: 1.6; padding: 4px 0 8px 12px; border-left: 2px solid var(--line); }
-.tool summary { display: flex; align-items: center; gap: 7px; color: var(--muted); }
+.tool summary { display: flex; align-items: center; gap: 7px; color: var(--muted); overflow: hidden; min-width: 0; max-width: 100%; }
 .tool-name { color: var(--text); font-weight: 600; flex: none; }
 .tool-arg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
 .tool-status { flex: none; font-size: 12px; }
@@ -294,9 +313,10 @@ details[open] > .tool-body, details[open] > .reasoning-body { animation: rise-in
 .ctx-ring .ctx-arc { stroke: var(--accent); stroke-width: 3; stroke-linecap: round; transition: stroke-dasharray 0.5s var(--ease); }
 .ctx-meter.warn .ctx-arc { stroke: var(--warn); }
 .ctx-meter.bad .ctx-arc { stroke: var(--bad); }
-/* 11/17: busy arc is an HTML .spinner laid over the ring (an SVG circle with a CSS rotation ran slow/reversed on an iPhone) */
+/* 11/17 + 0.3.0 Patch Set 28 (P0-3): busy arc is a static SVG inside an HTML .spinner wrapper rotated via pure transform (zero conic-gradient mask re-rasterization on iOS/iPadOS WebKit) */
 .icon-btn.ctx-meter { position: relative; }
-.ctx-meter .ctx-spin { display: none; position: absolute; left: 50%; top: 50%; width: 32px; height: 32px; margin: -16px 0 0 -16px; box-sizing: border-box; border: 1.6px solid transparent; border-top-color: var(--accent); opacity: 0.85; pointer-events: none; -webkit-mask-image: conic-gradient(from -13deg, #000 0deg 26deg, transparent 26deg); mask-image: conic-gradient(from -13deg, #000 0deg 26deg, transparent 26deg); }
+.ctx-meter .ctx-spin { display: none; position: absolute; left: 50%; top: 50%; width: 32px; height: 32px; margin: -16px 0 0 -16px; box-sizing: border-box; border: 0; border-radius: 0; opacity: 0.85; pointer-events: none; }
+.ctx-meter .ctx-spin-svg { display: block; width: 100%; height: 100%; fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; }
 .ctx-meter.busy .ctx-spin { display: block; }
 .ctx-ring .ctx-num { font-size: 8.6px; font-weight: 700; fill: var(--text); stroke: none; font-family: inherit; letter-spacing: -0.2px; }
 .ctx-meter.none .ctx-num { fill: var(--muted); }
@@ -373,7 +393,7 @@ details[open] > .tool-body, details[open] > .reasoning-body { animation: rise-in
 .screen.new .topbar, .screen.archived .topbar { padding-top: 12px; }
 
 /* 会話：上の帯だけ（元のアプリの .chat-header・.hdr-name・.hdr-status の値．すりガラスと下の線） */
-.screen.chat .topbar { background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); border-bottom: 1px solid var(--line); padding: 8px 12px 12px 4px; }
+.screen.chat .topbar { background: rgba(17, 19, 24, 0.92); -webkit-backdrop-filter: none; backdrop-filter: none; border-bottom: 1px solid var(--line); padding: 8px 12px 12px 4px; }
 .topbar-center { text-align: left; padding-left: 4px; }
 .topbar-center .topbar-title { font-size: 17px; line-height: 1.3; text-align: left; }
 .topbar-sub { font-size: 11px; margin-top: 2px; }
@@ -433,7 +453,7 @@ details[open] > .tool-body, details[open] > .reasoning-body { animation: rise-in
    ほかのアプリとそろえる）．画面の全部を止めて，例外だけ戻す: 部分コピー中のメッセージ，文字を打つ所．
    リンクと写真の上の端末のメニューは残す（止めるのは文字の選択だけ）．PC のマウスでなぞる選択はそのまま */
 @media (hover: none) and (pointer: coarse) {
-  body, body * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   a, a *, img { -webkit-touch-callout: default; }
   input, textarea, [contenteditable], [contenteditable] * { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
   .copyable.partial-target, .copyable.partial-target * { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
@@ -568,11 +588,11 @@ html[data-text="auto"][data-layout="tablet"], html[data-text="auto"][data-layout
 #app.wide { display: grid; grid-template-columns: 320px minmax(0, 1fr);
   background: linear-gradient(var(--bg-mask), var(--bg-mask)), var(--bg-photo) center / cover no-repeat var(--bg); }
 #app.layout-desktop { grid-template-columns: 340px minmax(0, 1fr) 320px; }
-.pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; contain: layout style; }
 .pane + .pane { border-left: 1px solid var(--line); }
 #app.wide .screen { background: transparent; }
 #app.wide .pane-main .screen { background: rgba(14, 16, 21, 0.52); }   /* with the mask on #app: the chat's darker 0.72 */
-#app.wide .pane-side { background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); }
+#app.wide .pane-side { background: rgba(17, 19, 24, 0.92); -webkit-backdrop-filter: none; backdrop-filter: none; }
 #app.wide .fab { position: absolute; }
 #app.wide .jump { position: absolute; }
 #app.wide .pane-main .screen.chat:not(.sub) .back-btn, #app.wide .pane-main .screen.new .back-btn { display: none; }
@@ -653,7 +673,7 @@ html[data-layout="tablet"] .sheet-grip, html[data-layout="desktop"] .sheet-grip 
 }
 
 /* 11/14: スクロールバーを暗い画面に合わせる（iPad・PC の幅で一覧の右に白い帯が出ていた．Firefox と新しい Chrome・Safari は上の 2 行，古い WebKit は下の 3 行） */
-* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, .22) transparent; }
+.transcript, .list-body, .side-body, .sheet, .md pre, .md .table, .job-log, .tool-body pre, .live-think-box[open] > .reasoning-body, .cmd-suggest, .upd-notes, .uninstall-list { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, .22) transparent; }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .22); border-radius: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -723,10 +743,15 @@ html.fx-hidden .spinner, html.fx-hidden .pill.busy .dot, html.fx-hidden .att-img
       できあがったメッセージは，画面の外にある間は描かない（content-visibility: auto．高さは一度描いた値を覚える）．
    2) PC では背景のぼかし（backdrop-filter）をやめる: 会話が流れるたびに後ろの写真ごとぼかし直す重い処理．ほぼ不透明の色で代える．
    3) 飾りの動きは fx.js（PC は約 60fps の時計で transform・opacity だけを書き換える．CSS のアニメーションは PC では止める）． */
+/* 0.3.0 Patch Set 28 (P0-1, P0-2): replace content-visibility: auto with contain: layout style (eliminates Safari 18+
+   WebKit scrollHeight recalc stalls), disable backdrop-filter globally (matches PC without CABackdropLayer thrash),
+   and give iOS/iPadOS WebKit an opaque chat backing store so .transcript scrolls without alpha-blending over --bg-photo. */
 .msg.assistant.live { contain: layout style; }
-.log > .msg.assistant:not(.live) { content-visibility: auto; contain-intrinsic-size: auto 120px; }
-@media (hover: hover) and (pointer: fine) {
-  .screen.chat .topbar, #app.wide .pane-side { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(17, 19, 24, 0.9); }
+.log > .msg.assistant:not(.live) { contain: layout style; }
+.screen.chat .topbar, #app.wide .pane-side { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(17, 19, 24, 0.92); }
+@supports (-webkit-touch-callout: none) {
+  .screen.chat, #app.wide .pane-main .screen.chat { background: var(--bg); }
+  .screen.chat .transcript { background: var(--bg); }
 }
 
 /* --- 11/17 係 W5: the memory box in the Strata sheet (mem-view.js). Sync-Strata = accent, other apps = steel blue, free = the empty part of the bar.
@@ -819,3 +844,83 @@ html.pill-float-on .screen.chat .chat-pill-slot { display: block; height: 29px; 
 .sheet-note.stop-note { color: var(--warn); word-break: normal; overflow-wrap: anywhere; margin: 8px 0 10px; }
 /* 11/27: the status sheet's rows box (kept out of the layout: the rows sit in the sheet as before) */
 .status-rows { display: contents; }
+
+/* 0.2.2 #4 (wide.js ListToggle): the session list's open / close button at the very top left (tablet and PC); it stays
+   there while the list is closed.  The list's top bar, and while closed the session's, make room for it. */
+#app > .list-toggle { position: fixed; top: calc(14px + env(safe-area-inset-top)); left: calc(8px + env(safe-area-inset-left)); z-index: 40;
+  color: var(--muted); background: transparent; border: 0; border-radius: 8px; cursor: pointer; }
+#app > .list-toggle[hidden] { display: none; }
+#app > .list-toggle:hover, #app > .list-toggle:focus-visible { color: var(--text); background: var(--line); }
+#app.wide .pane-list .screen.list .topbar { padding-left: 50px; }
+#app.wide.list-hidden { grid-template-columns: minmax(0, 1fr); }
+#app.layout-desktop.list-hidden { grid-template-columns: minmax(0, 1fr) 320px; }
+#app.wide.list-hidden > .pane-list { display: none; }
+/* stronger than "#app.wide .pane-main .screen.chat:not(.sub) .topbar { padding-left: 12px }" above */
+#app.wide.list-hidden .pane-main .topbar, #app.wide.list-hidden .pane-main .screen.chat:not(.sub) .topbar { padding-left: 54px; }
+
+/* 0.3.0-beta.2 model picker: refined pulldown accordions, quiet legacy drawer, and 2-step first-run guide */
+.strata-models { display: flex; flex-direction: column; gap: 8px; }
+.model-acc { gap: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--panel); transition: border-color 0.18s ease, box-shadow 0.18s ease; }
+.model-acc.open { border-color: rgba(236, 211, 163, 0.42); box-shadow: 0 3px 12px rgba(0, 0, 0, 0.24); }
+.model-acc-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 50px; text-align: left; padding: 12px 14px; background: rgba(255, 255, 255, 0.075); border: 0; border-bottom: 1px solid transparent; cursor: pointer; user-select: none; transition: background 0.15s ease, border-color 0.15s ease; }
+.model-acc-head.open { background: rgba(255, 255, 255, 0.10); border-bottom-color: var(--line); }
+.model-acc-head:active { background: rgba(255, 255, 255, 0.15); }
+.model-acc-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.model-acc-title { flex: 1; min-width: 0; }
+.model-acc-meta { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.model-acc-count { padding: 2px 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); border: 1px solid var(--line); color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.model-acc.open .model-acc-count { color: var(--text); border-color: rgba(236, 211, 163, 0.30); }
+.model-acc-chev { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 8px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--line); color: var(--muted); font-size: 13px; line-height: 1; transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.18s ease; }
+.model-acc-chev.open { background: rgba(236, 211, 163, 0.15); border-color: rgba(236, 211, 163, 0.45); color: var(--accent); }
+.model-acc-body { display: flex; flex-direction: column; gap: 0; padding: 4px 0; background: rgba(0, 0, 0, 0.18); border-left: 2px solid rgba(236, 211, 163, 0.32); }
+.model-acc-body .strata-model { padding-left: 18px; border-top: 1px solid rgba(255, 255, 255, 0.06); }
+.model-acc-body .strata-model:first-child { border-top: 0; }
+.model-legacy { margin-top: 4px; opacity: 0.90; border-style: dashed; }
+.model-legacy.open { opacity: 1; border-style: solid; }
+.model-legacy .model-acc-head { background: rgba(255, 255, 255, 0.04); }
+.model-tag-legacy { opacity: 0.85; }
+.guide-step-head { display: flex; align-items: center; margin-bottom: 4px; }
+.guide-step-head:empty { display: none; }
+.guide-back { display: inline-flex; align-items: center; gap: 6px; padding-left: 8px; }
+.guide-back-ico { display: inline-flex; width: 16px; height: 16px; }
+.guide-base-card { align-items: center; }
+.ram-note { opacity: 0.78; }
+@media (hover: hover) {
+  .model-acc-head:hover { background: rgba(255, 255, 255, 0.125); }
+  .model-acc-head:hover .model-acc-chev { color: var(--text); border-color: rgba(255, 255, 255, 0.22); }
+}
+
+/* 0.3.0-beta.2 Strata Settings: clean card hierarchy, 2-column alignment, and progressive Danger Zone uninstall */
+.set-body { display: flex; flex-direction: column; gap: 12px; margin-top: 10px; }
+.set-card { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; border-radius: 14px; background: rgba(255, 255, 255, 0.038); border: 1px solid var(--line); }
+.set-card-title { font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--accent); padding-bottom: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.07); }
+.set-card > .set-group { margin: 0; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.06); }
+.set-card > .set-card-title + .set-group, .set-card > .set-group:first-child { padding-top: 0; border-top: 0; }
+.set-card .set-group .set-group { margin: 0; padding: 0; border: 0; }
+.set-card .set-label { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.set-card .set-note { margin-top: 4px; line-height: 1.55; }
+.set-row-head { display: flex; flex-direction: column; gap: 8px; }
+@media (min-width: 520px) {
+  .set-row-head { flex-direction: row; align-items: center; justify-content: space-between; gap: 16px; }
+  .set-row-head .set-label { flex: 0 1 42%; min-width: 0; }
+  .set-row-head .set-choices { flex: 1 1 58%; justify-content: flex-end; }
+}
+.set-card.set-danger { border-color: rgba(201, 74, 66, 0.35); background: rgba(201, 74, 66, 0.05); }
+.set-card.set-danger.hidden { display: none; }
+.set-danger-title { color: var(--bad); border-bottom-color: rgba(201, 74, 66, 0.22); }
+.set-danger-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.set-danger-info { flex: 1 1 220px; min-width: 0; }
+.btn.danger-outline { background: transparent; color: var(--bad); border: 1px solid rgba(201, 74, 66, 0.55); }
+.btn.danger-outline:hover { background: rgba(201, 74, 66, 0.14); }
+.uninstall-panel { display: flex; flex-direction: column; gap: 10px; }
+.uninstall-warn-box { padding: 12px 14px; border-radius: 12px; background: rgba(201, 74, 66, 0.13); border: 1px solid rgba(201, 74, 66, 0.55); border-left-width: 4px; display: flex; flex-direction: column; gap: 6px; }
+.uninstall-warn-title { font-size: 13.5px; font-weight: 700; color: var(--bad); }
+.uninstall-sizes { display: flex; flex-wrap: wrap; gap: 8px 16px; font-variant-numeric: tabular-nums; }
+.uninstall-size-rm { font-weight: 700; color: var(--text); }
+.uninstall-list { display: flex; flex-direction: column; gap: 2px; max-height: 140px; overflow-y: auto; padding: 6px 8px; border-radius: 8px; background: rgba(0, 0, 0, 0.22); font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; color: var(--muted); word-break: break-all; }
+
+/* 0.3.0-beta.5.5 (E2-B55-2): prevent non-.msg chat children from overflowing .transcript on mobile */
+.tool-group, .tool, .tool-body { min-width: 0; max-width: 100%; }
+.reasoning, .reasoning-body, .marker, .ask, .ask-tool, .ask-detail, .q-text, .option, .option-desc, .tool-label, .live-stage-text {
+  overflow-wrap: anywhere; word-wrap: break-word; min-width: 0;
+}

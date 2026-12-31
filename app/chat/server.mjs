@@ -250,12 +250,15 @@ function recordRequests(list) {
   let lines = "";
   for (const q of list || []) {
     if (!q || !q.id || reqs.has(q.id) || q.time == null) continue;
+    // Fallback for engines whose DONE line omits field 14 (prompt_read): use prompt_tokens - reused when not cancelled
+    const read = q.prompt_read ?? (q.prompt_tokens != null && q.reused != null && q.finish !== "cancel"
+      ? Math.max(0, q.prompt_tokens - q.reused) : null);
     const row = {
       id: q.id, end: Math.round((q.time + (q.duration_s || 0)) * 1000), out: q.output_tokens ?? null,
       tps: q.decode_tok_s ?? null, first: q.first_engine_token_s ?? null, dur: q.duration_s ?? null,
       prompt: q.prompt_tokens ?? null, reused: q.reused ?? null, finish: q.finish ?? null,
       // 10/31: the prompt tokens actually read (not reused) and the time they took, for the prefill speed on the page
-      read: q.prompt_read ?? null, pms: q.prompt_ms ?? null,
+      read, pms: q.prompt_ms ?? null,
     };
     reqs.set(row.id, row);
     lines += JSON.stringify(row) + "\n";
@@ -319,6 +322,50 @@ function lastStop() {
   } catch { return null; }
 }
 
+// 12/26 engine 3 (the manager 21:47; the owner: the live tok/s moved once a second and was not the number shown at the end): the fields that
+// move while a reply is read or written.  GET /m/strata/live gives them alone; Strata is asked then (serve's small answer, /metrics?live=1),
+// at most once in LIVE_MIN_MS however many pages look - nothing is asked when no page looks.  tok_mean: the whole reply's mean (thinking and
+// writing), the same thing as the final number.  Two answers are ordered by the time serve measured them (live.at).
+// SYNC_LIVE_MS: how often a page asks (default 250; 0: not at all, once a second as before).
+const LIVE_EVERY_MS = (() => { const v = Number(process.env.SYNC_LIVE_MS ?? 250); return !Number.isFinite(v) ? 250 : v <= 0 ? 0 : Math.max(100, Math.min(1000, v)); })();
+const LIVE_MIN_MS = Math.max(0, LIVE_EVERY_MS - 50);
+let liveNow = null;   // the newest {at, ...}
+let liveRun = null;
+let liveAsked = 0;
+function noteLive(live, chat) {
+  const at = typeof live.at === "number" ? Math.round(live.at * 1000) : Date.now();
+  if (liveNow && at < liveNow.at && liveNow.at - at < 5000) return liveNow;   // an older look that came back later
+  liveNow = { at, state: live.state, phase: live.phase, tok_s: live.tok_s, generated: live.generated, prompt_read: live.prompt_read,
+    prompt_total: live.prompt_total, chat, stage: chat ? live.stage ?? null : null, stage_tokens: chat ? live.stage_tokens ?? null : null,
+    stage_tok_s: chat ? live.stage_tok_s ?? null : null, stage_s: chat ? live.stage_s ?? null : null,
+    read_pct: chat ? live.read_pct ?? null : null, tok_mean: chat ? live.tok_s_mean ?? null : null };
+  return liveNow;
+}
+function pullLive() {
+  if (liveRun) return liveRun;
+  if (liveNow && Date.now() - liveAsked < LIVE_MIN_MS) return Promise.resolve(true);
+  liveAsked = Date.now();
+  liveRun = (async () => {
+    try {
+      const [r, cur] = await Promise.all([fetch(`${STRATA}/metrics?live=1`, { headers: STRATA_AUTH, signal: AbortSignal.timeout(1500) }), proxyCurrent()]);
+      if (!r.ok) return false;
+      const m = await r.json();
+      if (!snapshot.online) return false;
+      Object.assign(snapshot, noteLive(m.live || {}, (cur && cur.chat) || null));
+      recordRequests(m.requests);
+      return true;
+    } catch { return false; }
+  })().finally(() => { liveRun = null; });
+  return liveRun;
+}
+async function strataLive(res) {
+  lastAsked = Date.now();
+  if (!LIVE_EVERY_MS) return sendJson(res, { online: false, every: 0 });
+  const ok = snapshot.online && await pullLive();
+  if (!ok || !liveNow) return sendJson(res, { online: false, every: LIVE_EVERY_MS });
+  sendJson(res, { online: true, every: LIVE_EVERY_MS, ...liveNow, age_ms: Math.max(0, Date.now() - liveNow.at) });
+}
+
 async function pollStrata() {
   pollRestartNote();
   try {
@@ -333,6 +380,13 @@ async function pollStrata() {
       images: !!(m.engine && m.engine.images), model: (m.engine && m.engine.model) || null, at: Date.now(),
     };
     snapshot.model_row = rowView(snapshot.model, false);   // 12/04 engine 3 (Melc): the running model's row (see rowView)
+    // 0.2.2 #16 (12/16 engine 3, agreed with engine 1): the picture reader's limit in tokens (0 = none), the side of one token in
+    // px and "cpu" or "gpu", which serve gives only when it has its own reader (Melc's tower or mtmd).  The page shrinks a
+    // picture to that area (attach.js), so a raised limit needs no change of the page.
+    const eng = m.engine || {};
+    if (Number.isFinite(eng.image_max_tokens) && eng.image_max_tokens >= 0) snapshot.image_max_tokens = eng.image_max_tokens;
+    if (Number.isFinite(eng.image_token_px) && eng.image_token_px > 0) snapshot.image_token_px = eng.image_token_px;
+    if (eng.image_reader === "cpu" || eng.image_reader === "gpu") snapshot.image_reader = eng.image_reader;
     // 11/27 (0.2.0, engine 2; the chat page's 4, 5, 9, 10, agreed with engine 3): the dsh chat Strata works for now (the
     // proxy's request in flight) and the request's stage with its mean since the stage began (server.py).  With no chat
     // known the stage fields stay null: the page shows them on the chat they belong to only.
@@ -341,7 +395,17 @@ async function pollStrata() {
     Object.assign(snapshot, { chat, waiting: (cur && Array.isArray(cur.waiting) ? cur.waiting : []),
       stage: chat ? live.stage ?? null : null, stage_tokens: chat ? live.stage_tokens ?? null : null,
       stage_tok_s: chat ? live.stage_tok_s ?? null : null, stage_s: chat ? live.stage_s ?? null : null,
-      read_pct: chat ? live.read_pct ?? null : null, placement: placementOf(m.placement) });   // 11/27 (engine 2): 12
+      read_pct: chat ? live.read_pct ?? null : null, placement: placementOf(m.placement),   // 11/27 (engine 2): 12
+      // 12/15 (draft-cvec-cache-1215 (b), engine 3): the proxy's "the chat in flight is read again from the start" ({why, tokens, images})
+      reread: chat && cur && cur.reread && typeof cur.reread === "object" ? cur.reread : null });
+    Object.assign(snapshot, noteLive(live, chat));   // 12/26: the same fields by the newest look (and tok_mean)
+    // 0.2.2 #16 part 3 (12/16 engine 3; the author's decision 10:0x, agreed with engine 1 10:15): serve's live.image_read while it
+    // reads a picture of the turn on the CPU reader ({on: "cpu", why, n, of}; null on the GPU or when it reads none).  For the
+    // chat in flight only, as reread: the page shows one line.  Only "cpu", the four whys and whole numbers pass.
+    const ir = live.image_read;
+    snapshot.image_read = chat && ir && typeof ir === "object" && ir.on === "cpu" ? {
+      on: "cpu", why: ["cpu_only", "no_room", "gpu_failed", "not_started"].includes(ir.why) ? ir.why : null,
+      n: Number.isInteger(ir.n) && ir.n > 0 ? ir.n : null, of: Number.isInteger(ir.of) && ir.of > 0 ? ir.of : null } : null;
     recordRequests(m.requests);
     wasOnline = true;
   } catch {
@@ -365,7 +429,12 @@ function rowView(model, byId) {
   if (rowMemo.key !== key) {
     const ms = readCatalog().models || [];
     const m = byId ? ms.find((x) => x.id === model) : ms.find((x) => { try { return x.match && new RegExp(x.match, "i").test(model); } catch { return false; } });
-    rowMemo = { key, row: m ? { id: m.id, name: m.name || m.id, base_name: m.base_name || null, shape: m.shape || null } : null };
+    // 12/18 engine 3 (Balt-M): the efforts the row offers and their names (null: dsh's list and names, as before)
+    rowMemo = { key, row: m ? { id: m.id, name: m.name || m.id, base_name: m.base_name || null, shape: m.shape || null,
+                                efforts: Array.isArray(m.efforts) ? m.efforts : null,
+                                effort_labels: m.effort_labels && typeof m.effort_labels === "object" ? m.effort_labels : null,
+                                effort_fallback: typeof m.effort_fallback === "string" ? m.effort_fallback : null,   // c
+                                r_rule: m.r_rule || null } : null };   // 12/19: the recommended R's rule (Spec.rec)
   }
   return rowMemo.row;
 }
@@ -397,14 +466,37 @@ async function proxyCurrent() {
 }
 
 function strataStatus(res) {
-  const idle = Date.now() - lastAsked >= 30000;
-  lastAsked = Date.now();
+  const now = Date.now();
+  const idle = now - lastAsked >= 30000;
+  lastAsked = now;
   if (idle) wakeStrata();
-  sendJson(res, { ...snapshot, restart_note: restartNote, last_stop: lastStop(), job: jobView() });   // 11/27 P5: last_stop
+  const age_ms = typeof snapshot.at === "number" ? Math.max(0, now - snapshot.at) : 0;
+  const vis = visionInfoOf(currentSpec());
+  sendJson(res, { ...snapshot, ...vis, age_ms, restart_note: restartNote, last_stop: lastStop(), job: jobView() });   // 11/27 P5: last_stop
 }
 
-// ?from=&to= (ms): the rows that ended in that window, at most 3000.
-function strataRequests(res, url) {
+// 12/26 engine 3 (the manager 21:47): the speed line under a reply that just ended.  Strata has the request's row before the reply's last event,
+// but this relay learned of it at its next look (once a second), and the page asked again only 3 s later.  With fresh=1 Strata is asked
+// now; requests that come together share one look, and two looks are FRESH_MIN_MS apart.  (live=1: the small answer; an older serve gives all)
+const FRESH_MIN_MS = 100;
+let freshRun = null;
+let freshAt = 0;
+function pullRequests() {
+  if (!freshRun) freshRun = (async () => {
+    const wait = FRESH_MIN_MS - (Date.now() - freshAt);
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    freshAt = Date.now();
+    try {
+      const r = await fetch(`${STRATA}/metrics?live=1`, { headers: STRATA_AUTH, signal: AbortSignal.timeout(1500) });
+      if (r.ok) recordRequests((await r.json()).requests);
+    } catch { /* Strata is away: the page asks again */ }
+  })().finally(() => { freshRun = null; });
+  return freshRun;
+}
+
+// ?from=&to= (ms): the rows that ended in that window, at most 3000.  &fresh=1: Strata is asked first (12/26)
+async function strataRequests(res, url) {
+  if (url.searchParams.get("fresh") === "1" && snapshot.online) await pullRequests();
   const from = Number(url.searchParams.get("from")) || 0;
   const to = Number(url.searchParams.get("to")) || Date.now() + 60000;
   const items = [...reqs.values()].filter((r) => r.end >= from && r.end <= to).slice(-3000);
@@ -662,6 +754,8 @@ async function strataControl(req, res, action) {
   if (action === "guard") return sendJson(res, { ok: true, ...(await unityGuard()) });
   if (busy) return sendJson(res, { ok: false, error: job.kind === "start" ? "起動の途中です" : "終了の途中です" });
   if (action === "start") {
+    if (removeBusy) return sendJson(res, { ok: false, error: "削除の途中です" });   // 12/19 (P2c)
+    { const mw = moveWhy("start"); if (mw) return sendJson(res, { ok: false, kind: mw, error: MOVE_TEXT[mw] }); }   // 12/19 (P3c; lock table row 1 and section 5)
     // 11/15: ?model=<id in models.json>&r=4..7 (tail skip of this start; none = the model's own setting) and restart=1
     // (when Strata runs: stop it, then start the chosen one, in one job). The 11/9 ?preset=syncm|syncs still works.
     const q = new URL(req.url, "http://x").searchParams;
@@ -768,6 +862,8 @@ async function chatPurgeRoute(req, res, url) {
   if (!Purge || !home) return sendJson(res, { ok: false, error: "この中継は会話を消せません（起動の道具から起こされていません）" }, 404);
   if (!(await dshLoggedIn(req))) return sendJson(res, { ok: false, error: "dsh にログインしていません" }, 403);
   logAccess(req, res);
+  // 12/19 (P3c; row 14 and section 5): the chat's cache is in the folder that is being moved - and after a move this relay still holds the old folder
+  { const mw = moveWhy("purge"); if (mw) return sendJson(res, { ok: false, kind: mw, error: MOVE_TEXT[mw] }, 409); }
   if (purging) return sendJson(res, { ok: false, error: "ほかの会話を消している途中です" }, 409);
   purging = true;
   try {
@@ -842,7 +938,7 @@ const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
 
 let catalogErrorSaid = "";   // 11/27 engine 3 (0.2.0): the page says only "モデルの一覧を読み取れませんでした。"; the reason goes to this log, once
 function readCatalog() {
-  try { catalogErrorSaid = ""; return JSON.parse(fs.readFileSync(MODELS_CATALOG, "utf8").replace(/^﻿/, "")); } catch (e) {
+  try { catalogErrorSaid = ""; return withEngines(JSON.parse(fs.readFileSync(MODELS_CATALOG, "utf8").replace(/^﻿/, ""))); } catch (e) {   // 12/19 (P1c): + the engine parts
     const why = String(e.message || e);
     if (why !== catalogErrorSaid) { catalogErrorSaid = why; console.error(`[relay] the model list could not be read (${MODELS_CATALOG}): ${why}`); }
     return { models: [], error: why };
@@ -859,20 +955,46 @@ const itemById = (cat, id) => [...(cat.models || []), ...(cat.shared || [])].fin
 // shape (the Sync rows: their needs, and for a row without needs the parts no row names) - every part in a list from before needs,
 // as before.  The launcher counts the same (sync_home.parts_of; engine 2's review 18:05, 2).
 function partsOf(cat, m) {
-  const shared = cat.shared || [];
-  if (m && Array.isArray(m.needs)) { const want = new Set(m.needs); return shared.filter((s) => want.has(s.id)); }
-  if (m && m.shape) return [];   // a shape row without needs: no part (the launcher's pick_parts; partsMissing refuses its start)
+  // Match the model's GPU engine by explicit engine_shape (v2) or shape (v1), honoring optional engine_kinds constraint.
+  const eshape = m ? (m.engine_shape || m.shape || "flash_next") : null;
+  const eng = m ? (cat.shared || []).filter((s) => s.engine && s.shape === eshape
+    && (!(Array.isArray(m.engine_kinds) && m.engine_kinds.length) || !s.kind || m.engine_kinds.includes(s.kind))) : [];
+  const shared = (cat.shared || []).filter((s) => !s.engine);
+  if (m && Array.isArray(m.needs)) { const want = new Set(m.needs); return [...shared.filter((s) => want.has(s.id)), ...eng]; }
+  if (m && m.shape) return eng;   // a shape row without needs: no part of the list (the launcher's pick_parts; partsMissing refuses its start)
   const named = new Set((cat.models || []).flatMap((x) => (Array.isArray(x.needs) ? x.needs : [])));
   const loose = shared.filter((s) => !named.has(s.id)).map((s) => s.id);
   const ids = new Set((cat.models || []).length ? [] : loose);
   for (const x of cat.models || []) if (!x.shape) for (const id of (Array.isArray(x.needs) ? x.needs : loose)) ids.add(id);
-  return shared.filter((s) => ids.has(s.id));
+  return [...shared.filter((s) => ids.has(s.id)), ...eng];
 }
 // the model's parts a start needs that are not here (their names): those not "optional" (the picture part is optional: without it
 // the model starts and reads no pictures)
 // (a shape row with no needs - a list error - cannot start: the launcher stops it, done 7; "needs" says why here first)
-const partsMissing = (cat, m) => (m && m.shape && !(Array.isArray(m.needs) && m.needs.length) ? ["needs"]
-  : partsOf(cat, m).filter((s) => !s.optional && !localState(s).complete).map((s) => s.name));
+// 12/19 (item-m5n-needs): a shape row whose pack holds all it needs says self_contained: true (Balt) and needs no part
+// 0.3.0 (Patch Set 27): Tier 2 pack-local + Tier 4 pack-sibling satisfaction aligns relay UI with sync_home.part_satisfied_for()
+function partSatisfied(cat, m, s) {
+  if (localState(s).complete) return true;
+  if (!s.engine && m && m.local_dir && Array.isArray(s.files) && s.files.length) {
+    if (localState({ ...s, local_dir: m.local_dir }).complete) return true;
+    const parent = path.dirname(path.resolve(String(m.local_dir)));
+    const fams = Array.isArray(cat && cat.families)
+      ? cat.families
+      : (cat && cat.families && typeof cat.families === "object"
+          ? Object.entries(cat.families).map(([id, v]) => ({ id, ...(v && typeof v === "object" ? v : {}) }))
+          : []);
+    const fam = m.family || s.family || null;
+    const famObj = fam ? fams.find((f) => f && f.id === fam) : null;
+    const rels = [s.local_dir_rel, famObj && famObj.shared_dir, fam ? `${fam}-shared` : null]
+      .filter((r) => typeof r === "string" && r && r !== "." && !path.isAbsolute(r) && !/^[A-Za-z]:/.test(r));
+    for (const rel of new Set(rels)) {
+      if (localState({ ...s, local_dir: path.join(parent, rel) }).complete) return true;
+    }
+  }
+  return false;
+}
+const partsMissing = (cat, m) => (m && m.shape && !(Array.isArray(m.needs) && m.needs.length) && m.self_contained !== true ? ["needs"]
+  : partsOf(cat, m).filter((s) => !s.optional && !partSatisfied(cat, m, s)).map((s) => s.name));
 // 12/04 (item 2): "pending" = listed, not ready (Melc-L and its parts until their files are written in): the page greys it out
 // (準備中) and the relay now refuses to download or start it too, whatever a page or a script sends
 const pendingError = (m) => (m && m.pending ? `${m.name} は準備中です（まだ使えません）` : null);
@@ -889,7 +1011,7 @@ function freeBytes(dir) {
 function sharedState(cat) {
   return (cat.shared || []).map((x) => ({
     id: x.id, name: x.name, optional: !!x.optional, local: localState(x), download: dlView(x.id),
-    downloadable: !!(x.hf && x.hf.repo), free_bytes: freeBytes(x.local_dir),
+    downloadable: !!(x.engine || (x.hf && x.hf.repo)), engine: !!x.engine, free_bytes: freeBytes(x.local_dir),   // 12/19 (P1c): engine parts
   }));
 }
 const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8").replace(/^﻿/, "")); } catch { return null; } };
@@ -899,20 +1021,30 @@ const sameDir = (a, b) => path.resolve(String(a || "")).toLowerCase() === path.r
 // .incomplete files, from which a resumed download goes on). "verified": the last check (model_dl.py) passed and no
 // file changed since (size and modification time as recorded then).
 function localState(m) {
+  if (m.engine) return engineLocal(m);   // 12/19 (P1c): an engine part has no files of its own here
   let have = 0;
   let whole = 0;
+  let total = 0;
+  let partial = 0;
   const files = m.files || [];
   for (const f of files) {
+    const want = Number(f.bytes) || 0;
+    let doneFile = false;
     try {
-      if (fs.statSync(path.join(m.local_dir, f.path)).size === f.bytes) { have += f.bytes; whole++; }
-    } catch { /* not there */ }
+      const sz = fs.statSync(path.join(m.local_dir, f.path)).size;
+      if (want > 0 ? sz === want : (!!m.optional && sz > 0)) {
+        have += sz;
+        whole++;
+        total += want > 0 ? want : sz;
+        doneFile = true;
+      } else {
+        total += want;
+      }
+    } catch {
+      total += want;
+    }
+    if (!doneFile) partial += partialBytes(m, f);
   }
-  let partial = 0;
-  const inc = path.join(m.local_dir, ".cache", "huggingface", "download");
-  try {
-    for (const n of fs.readdirSync(inc)) if (n.endsWith(".incomplete")) partial += fs.statSync(path.join(inc, n)).size;
-  } catch { /* none */ }
-  const total = files.reduce((s, f) => s + f.bytes, 0);
   return { complete: files.length > 0 && whole === files.length, have_bytes: have, partial_bytes: partial, total_bytes: total, verified: verifiedOk(m) };
 }
 
@@ -967,6 +1099,7 @@ function configFor(m, r, base) {
 // RAM 48 GB or more with VRAM 12 GB or more; R4 otherwise (a PC like 本人's: RTX 3080 12 GB, RAM 32 GB, 8 cores 16 threads).
 // DSH_SPEC_OVERRIDE (JSON, only for trying the page) replaces the measured numbers.
 let specCache = null;
+const APP_ROOT = process.env.DSH_APP_ROOT || path.resolve(HERE, "..");
 function nvidiaSmi() {
   return new Promise((resolve) => execFile("nvidia-smi", ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], { windowsHide: true, timeout: 8000 },
     (err, out) => {
@@ -979,8 +1112,8 @@ function nvidiaSmi() {
 }
 // pack copy (11/22, 0.1.5 candidate, features p-multi-gpu-ui): on a PC where the launcher starts the engine on a Radeon while an old
 // NVIDIA drives the display (RX 9060 XT + GTX 970), the spec is that Radeon's, as the launcher sees it (sync.py engine-gpu).  Null on
-// every other PC, and then nvidia-smi as before: an NVIDIA-only PC's /m/spec and model advice stay byte for byte the same.
-// The answer does not change while the relay lives: asked once, callers at the same time share the one ask, a failed ask is asked again.
+// every other PC, and then launcher env (sync.py env --json: covers Intel Arc/Xe, AMD, NVIDIA without nvidia-smi, and Vulkan backend)
+// and nvidia-smi fallback.
 let engineAmdP = null;
 function engineAmd() {
   if (!LAUNCHER) return Promise.resolve(null);
@@ -994,19 +1127,142 @@ function engineAmd() {
   }
   return engineAmdP;
 }
-async function specView() {
-  if (!specCache || Date.now() - specCache.at > 10 * 60000) {
-    const g = (await engineAmd()) || (await nvidiaSmi()) || { gpu: null, vram_gib: 0 };
-    const cpus = os.cpus() || [];
-    specCache = { at: Date.now(), ram_gib: Math.round((os.totalmem() / GIB) * 10) / 10, vram_gib: g.vram_gib, gpu: g.gpu,
-      cpu: cpus[0] ? cpus[0].model.trim() : null, threads: cpus.length };
+let envCache = { at: 0, data: null, pending: null };
+function launcherEnv(force = false) {
+  if (!LAUNCHER) return Promise.resolve(null);
+  if (!force && envCache.data && Date.now() - envCache.at < 10 * 60000) return Promise.resolve(envCache.data);
+  if (!envCache.pending) {
+    envCache.pending = launcher(["env", "--json"], 20000).then((r) => {
+      const d = lastJsonLine(r.out);
+      if (d && typeof d === "object" && ("gpu" in d || "blockers" in d || "ok" in d)) {
+        envCache.data = d;
+        envCache.at = Date.now();
+        return d;
+      }
+      return null;
+    }).catch(() => null).finally(() => { envCache.pending = null; });
   }
-  let sp = { ...specCache };
-  try { if (process.env.DSH_SPEC_OVERRIDE) sp = { ...sp, ...JSON.parse(process.env.DSH_SPEC_OVERRIDE) }; } catch { /* ignore */ }
-  const high = sp.vram_gib + 0.5 >= 16 || (sp.ram_gib >= ramTierMin(48) && sp.vram_gib + 0.5 >= 12);   // 11/27: the tier rule (33 GiB)
+  return envCache.pending;
+}
+function gpuFromLauncherEnv(d) {
+  const g = d && d.gpu && typeof d.gpu === "object" ? d.gpu : null;
+  if (!g) return null;
+  const name = typeof g.name === "string" && g.name.trim() ? g.name.trim() : null;
+  const hasVram = g.vram_gib != null && Number.isFinite(Number(g.vram_gib));
+  const hasDed = g.vram_dedicated_gib != null && Number.isFinite(Number(g.vram_dedicated_gib));
+  const integrated = !!g.integrated;
+  const sharedMemory = !hasVram && (hasDed || integrated);
+  const vramGib = hasVram ? Math.round(Number(g.vram_gib) * 10) / 10 : 0;
+  const vramDedGib = hasDed ? Math.round(Number(g.vram_dedicated_gib) * 10) / 10 : null;
+  const engine = d.engine || g.engine || null;
+  const backend = d.backend || g.backend
+    || (engine === "vulkan" ? "vulkan" : engine && String(engine).startsWith("hip") ? "hip" : engine && String(engine).startsWith("cuda") ? "cuda" : null);
+  if (!name && !hasVram && !backend) return null;
+  return { gpu: name, vendor: g.vendor || null, vram_gib: vramGib, vram_dedicated_gib: vramDedGib, integrated, shared_memory: sharedMemory, engine, backend };
+}
+function vulkanVisionExeExists() {
+  const exe = process.platform === "win32" ? "strata-vision.exe" : "strata-vision";
+  const cands = [
+    path.join(APP_ROOT, "engine", "bin", exe),
+    path.join(APP_ROOT, "engine", "vulkan", exe),
+    path.join(APP_ROOT, "engine", "vulkan", "sync", exe),
+    path.join(APP_ROOT, "engine", "vulkan", "melc", exe),
+    path.join(APP_ROOT, "engine", "vulkan", "balt", exe),
+  ];
+  return cands.some((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
+}
+function currentSpec() {
+  const base = specCache ? { ...specCache } : {
+    ram_gib: Math.round((os.totalmem() / GIB) * 10) / 10, vram_gib: 0, gpu: null,
+    vendor: null, vram_dedicated_gib: null, integrated: false, shared_memory: false, engine: null, backend: null,
+    cpu: ((os.cpus() || [])[0] || {}).model?.trim() || null, threads: (os.cpus() || []).length,
+  };
+  try { if (process.env.DSH_SPEC_OVERRIDE) Object.assign(base, JSON.parse(process.env.DSH_SPEC_OVERRIDE)); } catch { /* ignore */ }
+  return base;
+}
+function visionInfoOf(sp) {
+  const backend = (sp && (sp.backend || (sp.engine === "vulkan" ? "vulkan" : null))) || null;
+  if (sp && typeof sp.vision_available === "boolean") {
+    return {
+      backend,
+      vision_available: sp.vision_available,
+      vision_unavailable_reason: sp.vision_available ? null : (sp.vision_unavailable_reason || (backend === "vulkan" ? "vulkan_no_vision" : "no_vision")),
+    };
+  }
+  if (backend === "vulkan") {
+    const ok = vulkanVisionExeExists();
+    return { backend, vision_available: ok, vision_unavailable_reason: ok ? null : "vulkan_no_vision" };
+  }
+  return { backend, vision_available: true, vision_unavailable_reason: null };
+}
+let specInitP = null;
+async function specView() {
+  if (!process.env.DSH_SPEC_OVERRIDE && (!specCache || Date.now() - specCache.at > 10 * 60000)) {
+    const amd = await engineAmd();
+    const envGpu = gpuFromLauncherEnv(await launcherEnv());
+    let g;
+    if (amd) {
+      g = {
+        gpu: amd.gpu, vram_gib: (envGpu && envGpu.shared_memory) ? 0 : amd.vram_gib,
+        vendor: (envGpu && envGpu.vendor) || "amd",
+        vram_dedicated_gib: envGpu ? envGpu.vram_dedicated_gib : null,
+        integrated: !!(envGpu && envGpu.integrated),
+        shared_memory: !!(envGpu && envGpu.shared_memory),
+        engine: (envGpu && envGpu.engine) || null,
+        backend: (envGpu && envGpu.backend) || "hip",
+      };
+    } else if (envGpu) {
+      g = envGpu;
+    } else {
+      const nv = await nvidiaSmi();
+      g = nv
+        ? { gpu: nv.gpu, vram_gib: nv.vram_gib, vendor: "nvidia", vram_dedicated_gib: null, integrated: false, shared_memory: false, engine: null, backend: "cuda" }
+        : { gpu: null, vram_gib: 0, vendor: null, vram_dedicated_gib: null, integrated: false, shared_memory: false, engine: null, backend: null };
+    }
+    const cpus = os.cpus() || [];
+    specCache = {
+      at: Date.now(), ram_gib: Math.round((os.totalmem() / GIB) * 10) / 10,
+      vram_gib: g.vram_gib, gpu: g.gpu, vendor: g.vendor, vram_dedicated_gib: g.vram_dedicated_gib,
+      integrated: !!g.integrated, shared_memory: !!g.shared_memory, engine: g.engine, backend: g.backend,
+      cpu: cpus[0] ? cpus[0].model.trim() : null, threads: cpus.length,
+    };
+  }
+  const sp = currentSpec();
+  const vis = visionInfoOf(sp);
+  const extra = {
+    ...(sp.vendor ? { vendor: sp.vendor } : {}),
+    ...(sp.integrated ? { integrated: true } : {}),
+    ...(sp.shared_memory ? { shared_memory: true } : {}),
+    ...(sp.vram_dedicated_gib != null ? { vram_dedicated_gib: sp.vram_dedicated_gib } : {}),
+    ...vis,
+  };
+  const rSync = syncR(sp);   // 12/19 engine 3 (the owner's decision, via the manager 09:07): Sync and Balt, three steps (R4 / R7 / R10)
   const rMelc = melcR(sp);   // 12/08 engine 3: the recommended R of a model with a shape (Melc); Sync's recommended_r as before
-  return { ok: true, ram_gib: sp.ram_gib, vram_gib: sp.vram_gib, gpu: sp.gpu, cpu: sp.cpu, threads: sp.threads, recommended_r: high ? 7 : 4,
-    recommended_r_melc: rMelc, basis: "fallback", reason: { vram_gib: sp.vram_gib, ram_gib: sp.ram_gib, r: high ? 7 : 4, r_melc: rMelc } };
+  if (isLowVram(sp.vram_gib)) {   // 12/27 engine 3 (0.3.0): a low-VRAM card.  The same as the launcher's sync_home.spec
+    return { ok: true, low_vram: true, ...(sp.vram_gib < NOSEAT_VRAM_GIB ? { tail_skip_off: true } : {}), ram_gib: sp.ram_gib, vram_gib: sp.vram_gib,
+      gpu: sp.gpu, cpu: sp.cpu, threads: sp.threads, ...extra, recommended_r: 10, recommended_r_melc: 10, basis: "low_vram",
+      reason: { vram_gib: sp.vram_gib, ram_gib: sp.ram_gib, r: 10, r_melc: 10 } };
+  }
+  return { ok: true, ram_gib: sp.ram_gib, vram_gib: sp.vram_gib, gpu: sp.gpu, cpu: sp.cpu, threads: sp.threads, ...extra, recommended_r: rSync,
+    recommended_r_melc: rMelc, basis: "fallback", reason: { vram_gib: sp.vram_gib, ram_gib: sp.ram_gib, r: rSync, r_melc: rMelc } };
+}
+// 12/19 engine 3 (the owner's decision of 12/19, via the manager 09:07): the recommended R of Sync and Balt.  RAM under the 32 GB tier or
+// VRAM under 12 GB -> R4; the 32 GB tier and VRAM 12 GB or more -> R7; RAM at SYNC_R10_RAM_GIB_MIN or above too -> R10.  Counted as
+// melcR below: RAM by its tier (ramTierMin(32) = 25 GiB), VRAM with 0.5 GiB to spare.  The same rule as the
+// launcher's sync_home.sync_r.  (Before: R7 for VRAM 16 GB+ or the 48 GB tier with VRAM 12 GB+, else R4.)
+// where R10 starts (GiB of RAM seen): one constant, the same number as the launcher's SYNC_R10_RAM_GIB (40: the owner, 12/19 09:22)
+// d: null turns the R10 step off (R7 from the 32 GB tier up), as the launcher's None
+// e (the owner, 12/19 09:45): off (null) for now; 40 when R10's long-conversation slowdown is fixed or cleared - with the launcher's 40.0
+const SYNC_R10_RAM_GIB_MIN = null;
+// 12/27 engine 3 (0.3.0): the low-VRAM kind, the same two lines as the launcher's wintune.py (test_lowvram.py checks they agree).
+// OLD_MIN: what every model needed before (VRAM_ENGINE_GIB 6.1 + the 256 MiB reserve + 461 slots of 1.54 MiB, about 7.04).  A card at or
+// above it is answered exactly as before.  NOSEAT: under it (4 GB cards) no expert is kept in VRAM, so the tail skip stays off
+const OLD_MIN_VRAM_GIB = 6.1 + 256 / 1024 + (461 * 1.54) / 1024;
+const NOSEAT_VRAM_GIB = 5.5;
+const isLowVram = (v) => Number(v) > 0 && Number(v) < OLD_MIN_VRAM_GIB;
+function syncR(sp) {
+  if (!(sp.ram_gib >= ramTierMin(32)) || !(sp.vram_gib + 0.5 >= 12)) return 4;
+  return SYNC_R10_RAM_GIB_MIN != null && sp.ram_gib >= SYNC_R10_RAM_GIB_MIN ? 10 : 7;
 }
 // 12/08 engine 3 (the person's rule of 12/06 07:41, via the manager): Melc's recommended R from the PC.  RAM 32 GB or more and VRAM
 // 12 GB or more -> R10; RAM 32 GB or more and VRAM 8-12 GB -> R7; RAM under 32 GB or VRAM under 8 GB -> R4.  Counted as recommended_r:
@@ -1029,7 +1285,9 @@ function dlStatus(id) {
   if (DL_ACTIVE.has(s.state) && !alive && Date.now() / 1000 - (s.updated_at || 0) > 20) return { ...s, state: "interrupted" };
   return s;
 }
-const activeDownload = (cat) => [...(cat.models || []), ...(cat.shared || [])].map((m) => m.id).find((id) => { const s = dlStatus(id); return s && DL_ACTIVE.has(s.state); }) || null;
+// 12/19 (P1c-b, engine 2's low 2): + a download whose child runs here (an engine install whose part is not in the list yet)
+const activeDownload = (cat) => [...new Set([...(cat.models || []), ...(cat.shared || [])].map((m) => m.id).concat([...downloads.keys()]))]
+  .find((id) => { const s = dlStatus(id); return s && DL_ACTIVE.has(s.state); }) || null;
 
 let pythonExe = process.env.DSH_MODELS_PYTHON || null;
 function findPython(cat) {
@@ -1040,10 +1298,107 @@ function findPython(cat) {
     (err, out) => { if (err || !String(out).trim()) reject(new Error("Python（py -3）が見つかりません")); else resolve(pythonExe = String(out).trim()); }));
 }
 
+// --- 12/19 engine 3 (0.3.0 P1c; the owner 12/19 10:33, 10:52): a model's GPU engine comes with the model ---
+// The first zip holds no GPU engine; `sync engines install <part>` (launcher\sync_engines.py) downloads one, checks it against the installed
+// release's list and has the installer put it in.  Here the engine of this PC's GPU kind is one more shared part of each model's row
+// (engine: true; its shape says whose: flash_next = the rows without a shape).  It is not in the model list file: readCatalog adds it from
+// `sync engines list --json`.  That is asked only on an event - this relay's start, the model screen being opened (noteModelsAsked) and the
+// end of an engine install - never by the clock: the launcher's GPU check starts nvidia-smi, which must not happen while a chat is being
+// answered (engine 2's low 1).  Without the launcher there are no engine parts and everything is as before.  Until the first answer has
+// come (enginesAnswered) the waiting list keeps its engine ids and starts nothing (low 2).
+let engCache = { at: 0, busy: false, data: null, answered: false };
+const enginesAnswered = () => !LAUNCHER || engCache.answered;
+const ENGINE_ID = /^engine-[A-Za-z0-9._-]{1,60}$/;
+function refreshEngines() {
+  if (!LAUNCHER || engCache.busy) return;
+  engCache.busy = true;
+  launcher(["engines", "list", "--json"], 60000).then((r) => {
+    let j = null;
+    try { j = JSON.parse(String(r.out || "").trim().split("\n").reverse().find((x) => x.startsWith("{")) || "null"); } catch { j = null; }
+    engCache = { at: Date.now(), busy: false, data: j && j.ok && Array.isArray(j.engines) ? j : engCache.data, answered: true };
+    setTimeout(() => queueTick().catch(() => {}), 0);   // the list may hold an engine that waited for this answer
+  }, () => { engCache = { at: Date.now(), busy: false, data: engCache.data, answered: true }; setTimeout(() => queueTick().catch(() => {}), 0); });
+}
+// GET /m/models comes every 1-4 s while the Strata sheet is open (and once when the page starts): after a gap it was opened again
+let modelsAskedAt = Date.now();   // 12/19 (P2c): the relay's start asks once (below): the first model-screen request right after it does not ask again
+function noteModelsAsked() {
+  const now = Date.now();
+  if (now - modelsAskedAt > 20000) refreshEngines();
+  modelsAskedAt = now;
+}
+const engineBusy = new Map();   // id -> how often its install found another installer at work (small 2)
+function engineItems() {
+  if (!LAUNCHER) return [];
+  const d = engCache.data;
+  if (!d) return [];
+  const root = path.resolve(path.dirname(String(LAUNCHER)), "..", "..");   // the install folder (the engines' drive, for the free-space check)
+  return d.engines.filter((e) => e && e.this_pc && typeof e.id === "string" && ENGINE_ID.test(e.id)).map((e) => ({
+    id: e.id, name: `エンジン（${e.id}）`, engine: true, kind: e.kind || null, shape: e.shape || "flash_next", installed: !!e.installed,
+    bytes: Math.max(0, Number(e.download_bytes) || 0), local_dir: root,
+    // 12/19 (P3b-c; engine 2's low 2 of 14:17): the zip goes to the install folder's drive; when the engines live on another drive the unpacked
+    // part goes there (`engines list --json` says where in "place")
+    installed_bytes: Math.max(0, Number(e.installed_bytes) || 0), engines_dir: d.place && d.place.same_drive === false && d.place.dir ? String(d.place.dir) : null }));
+}
+function withEngines(cat) {
+  const eng = engineItems();
+  return eng.length && cat && !cat.error ? { ...cat, shared: [...(cat.shared || []), ...eng] } : cat;
+}
+// what is here of an engine part: all of it when installed; while it downloads, the bytes its status file says
+function engineLocal(m) {
+  const s = dlStatus(m.id);
+  const part = !m.installed && s && DL_ACTIVE.has(s.state) && typeof s.done_bytes === "number" ? Math.min(m.bytes, Math.max(0, s.done_bytes)) : 0;
+  return { complete: !!m.installed, have_bytes: m.installed ? m.bytes : 0, partial_bytes: part, total_bytes: m.bytes, verified: !!m.installed };
+}
+// POST /m/models/download for an engine part (and the waiting list's turn): the launcher installs it.  The status file, the stop file and the
+// end are those of a download (sync_engines.py writes model_dl.py's states), so the progress and "Cancel" of the page work unchanged
+async function startEngineInstall(cat, m, verifyOnly) {
+  const id = m.id;
+  if (verifyOnly) return { ok: false, error: `${m.name} は検査の対象ではありません` };
+  if (m.installed) return { ok: false, error: `${m.name} はもう入っています` };
+  const busy = activeDownload(cat);
+  if (busy) return { ok: false, error: busy === id ? "もう進んでいます" : `${itemById(cat, busy).name} のダウンロードか検査の途中です（1 つずつ）` };
+  const status = path.join(MODELS_STATE, `dl-${id}.json`);
+  const stopFile = path.join(MODELS_STATE, `dl-${id}.stop`);
+  fs.rmSync(stopFile, { force: true });
+  fs.writeFileSync(status, JSON.stringify({ id, state: "starting", mode: "download", updated_at: Date.now() / 1000, started_at: Date.now() / 1000 }));
+  const out = fs.openSync(path.join(MODELS_STATE, `dl-${id}.out`), "w");
+  const child = spawn(SYNC_PY, ["-X", "utf8", LAUNCHER, "engines", "install", id, "--json", "--status", status, "--stop-file", stopFile],
+    { stdio: ["ignore", out, out], windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } });
+  fs.closeSync(out);
+  const d = { child, stopFile, stopAsked: false, verifyOnly: false, engine: true };
+  downloads.set(id, d);
+  child.on("error", (e) => { fs.writeFileSync(status, JSON.stringify({ id, state: "failed", error: e.message, updated_at: Date.now() / 1000 })); });
+  child.on("exit", (code) => {
+    const s = readJson(status) || { id };
+    if (DL_ACTIVE.has(s.state)) {  // ended without saying so (stopped by force, or it broke)
+      fs.writeFileSync(status, JSON.stringify({ ...s, state: d.stopAsked ? "stopped" : "failed", speed_bps: null, eta_s: null,
+        error: d.stopAsked ? null : `エンジンを入れる道具が途中で終わりました（終了コード ${code}）`, updated_at: Date.now() / 1000 }));
+    }
+    if (downloads.get(id) === d) downloads.delete(id);
+    // small 2: another installer was at work (an update, another engine): the part stays on the list and is tried again in 30 s (10 times at most)
+    const fin = readJson(status) || {};
+    const tries = fin.state === "failed" && fin.error_kind === "busy" && !d.stopAsked ? (engineBusy.get(id) || 0) + 1 : 0;
+    if (tries > 0 && tries <= 10) {
+      engineBusy.set(id, tries);
+      setTimeout(() => queueTick().catch(() => {}), 30000);
+      return;
+    }
+    engineBusy.delete(id);
+    queueWrite(queueRead().filter((x) => x !== id));
+    // the part is here now: say so at once (the list is asked again in the background)
+    if (code === 0 && engCache.data) engCache.data = { ...engCache.data, engines: engCache.data.engines.map((e) => (e && e.id === id ? { ...e, installed: true } : e)) };
+    refreshEngines();
+    setTimeout(() => queueTick().catch(() => {}), 300);
+  });
+  return { ok: true };
+}
+refreshEngines();   // this relay's start: ask once
+
 async function startDownload(id, verifyOnly) {
   const cat = readCatalog();
   const m = itemById(cat, id);
   if (!m) return { ok: false, error: "一覧にないモデルです" };
+  if (m.engine) return startEngineInstall(cat, m, verifyOnly);   // 12/19 (P1c): the launcher installs an engine part
   if (!verifyOnly && pendingError(m)) return { ok: false, error: pendingError(m) };   // 12/04 engine 3 (Melc, item 2)
   if (!verifyOnly && !(m.hf && m.hf.repo)) return { ok: false, error: `${m.name} の置き場（Hugging Face）がまだ決まっていません` };
   const busy = activeDownload(cat);
@@ -1099,9 +1454,9 @@ function queueWrite(items) {
 // count (a same-size file of unknown version counts in full) is model_dl.py's need_bytes, which can hash such files on the
 // spot when the space is short (recheck_same_size) - the relay cannot, so a strict refusal here would stop a download that
 // huggingface_hub would mostly skip (a pack copied by hand with one file missing).
-function partialBytes(m, f) {
-  const parts = String(f.path).split("/");
-  const d = path.join(m.local_dir, ".cache", "huggingface", "download", ...parts.slice(0, -1));
+function fileIncompleteBytes(localDir, relPath) {
+  const parts = String(relPath).split("/");
+  const d = path.join(localDir, ".cache", "huggingface", "download", ...parts.slice(0, -1));
   const pre = crypto.createHash("sha1").update(`${parts[parts.length - 1]}.metadata`).digest("base64").replace(/\+/g, "-").replace(/\//g, "_") + ".";
   let best = 0;
   try {
@@ -1109,19 +1464,93 @@ function partialBytes(m, f) {
   } catch { /* none */ }
   return best;
 }
+function isSplitFile(f) {
+  return !!(f && ((Array.isArray(f.parts) && f.parts.length > 0) || f.parts_manifest));
+}
+function splitPartsOf(m, f) {
+  const raw = Array.isArray(f && f.parts) && f.parts.length ? f.parts
+    : (f && f.parts_manifest ? (readJson(path.join(m.local_dir, f.parts_manifest)) || {}).parts : null);
+  if (!Array.isArray(raw) || !raw.length) return null;
+  return raw.map((it) => (typeof it === "string"
+    ? { path: it, bytes: 0 }
+    : { path: String(it.path || it.filename || it.file || it.name || ""), bytes: Math.max(0, Number(it.bytes ?? it.size ?? it.size_bytes ?? 0) || 0) }
+  )).filter((p) => p.path);
+}
+function partialBytes(m, f) {
+  if (sameSize(m, f)) return 0;
+  if (isSplitFile(f)) {
+    const parts = splitPartsOf(m, f) || [];
+    let sum = 0;
+    for (const p of parts) {
+      let diskSz = 0;
+      try { diskSz = fs.statSync(path.join(m.local_dir, p.path)).size; } catch { /* absent */ }
+      const inc = fileIncompleteBytes(m.local_dir, p.path);
+      const have = diskSz > 0 ? Math.max(diskSz, inc) : inc;
+      sum += p.bytes > 0 ? Math.min(p.bytes, have) : have;
+    }
+    const target = Math.max(0, Number(f.bytes) || 0);
+    return target > 0 ? Math.min(target, sum) : sum;
+  }
+  return fileIncompleteBytes(m.local_dir, f.path);
+}
+function splitDiskNeed(m, f) {
+  const target = Math.max(0, Number(f.bytes) || 0);
+  const parts = splitPartsOf(m, f);
+  if (!parts || !parts.length) return target * 2;
+  let partsNeed = 0;
+  for (const p of parts) {
+    const psz = p.bytes;
+    let diskSz = -1;
+    try { diskSz = fs.statSync(path.join(m.local_dir, p.path)).size; } catch { /* absent */ }
+    if (psz > 0 && diskSz === psz) continue;
+    const inc = fileIncompleteBytes(m.local_dir, p.path);
+    const have = diskSz > 0 ? Math.max(diskSz, inc) : inc;
+    partsNeed += Math.max(0, psz - have);
+  }
+  let manifestNeed = 0;
+  if (f.parts_manifest && Number(f.parts_manifest_bytes) > 0) {
+    try {
+      if (fs.statSync(path.join(m.local_dir, f.parts_manifest)).size !== Number(f.parts_manifest_bytes)) manifestNeed = Number(f.parts_manifest_bytes);
+    } catch { manifestNeed = Number(f.parts_manifest_bytes); }
+  }
+  // Peak space during split concat matches model_dl.py:_split_need_bytes(): remaining parts + full target (.tmp).
+  // Subtract any stale <target>.tmp left by a killed concat, since model_dl.py deletes it before checking free space.
+  let staleTmp = 0;
+  try { staleTmp = Math.min(target, Math.max(0, fs.statSync(path.join(m.local_dir, `${f.path}.tmp`)).size)); } catch { /* absent */ }
+  return Math.max(0, partsNeed + target + manifestNeed - staleTmp);
+}
 const sameSize = (m, f) => { try { return fs.statSync(path.join(m.local_dir, f.path)).size === f.bytes; } catch { return false; } };
 const itemLeft = (m) => {
+  if (m.engine) return m.installed ? 0 : m.bytes;   // 12/19 (P1c): the engine's zip
   let n = 0;
-  for (const f of m.files || []) if (!sameSize(m, f)) n += Math.max(0, f.bytes - partialBytes(m, f));
+  for (const f of m.files || []) if (!sameSize(m, f)) n += Math.max(0, (Number(f.bytes) || 0) - partialBytes(m, f));
+  return n;
+};
+const itemDiskNeed = (m) => {
+  if (m.engine) return m.installed ? 0 : m.bytes;
+  let n = 0;
+  for (const f of m.files || []) {
+    if (sameSize(m, f)) continue;
+    n += isSplitFile(f) ? splitDiskNeed(m, f) : Math.max(0, (Number(f.bytes) || 0) - partialBytes(m, f));
+  }
   return n;
 };
 const rootOf = (dir) => path.parse(path.resolve(String(dir || "."))).root.toLowerCase();
+const isVisionPart = (s) => !!(s && s.optional && Array.isArray(s.role) && s.role.some((r) => r === "vision.mmproj" || r === "vision.model"));
 // the shared parts a model's download brings along: not here yet, with a place to fetch from (the optional ones per AUTO_DOWNLOAD_OPTIONAL)
 // 12/04 engine 3 (Melc, item 1): only the model's own parts (partsOf), and never a pending one
+// APP-P0-08: on Option-1 Vulkan PCs without strata-vision(.exe), skip auto-downloading 0.8-1.8 GB mmproj vision parts.
 function sharedWanted(cat, m) {
-  return partsOf(cat, m).filter((s) => s.hf && s.hf.repo && !s.pending && (AUTO_DOWNLOAD_OPTIONAL || !s.optional) && !localState(s).complete);
+  const visInfo = visionInfoOf(currentSpec());
+  const isBalt = !!(m && (m.engine_shape === "m5n" || /^balt/i.test(String(m.family || m.id || ""))));
+  // On Vulkan, Sync/Melc strata_vulkan rejects --vision (window.cpp); only Balt strata-m5n-vulkan supports CPU vision.
+  const visOk = visInfo.backend === "vulkan" ? (visInfo.vision_available && isBalt) : visInfo.vision_available;
+  return partsOf(cat, m).filter((s) => (s.engine || (s.hf && s.hf.repo)) && !s.pending
+    && (AUTO_DOWNLOAD_OPTIONAL || !s.optional)
+    && (visOk || !isVisionPart(s))
+    && !partSatisfied(cat, m, s));   // 12/19 (P1c) + 0.3.0 Tier 2/4
 }
-// Whether the whole list fits the disks (per drive: what every item still has to fetch, plus the margin, against the free space).
+// Whether the whole list fits the disks (per drive: peak bytes every item needs including split-part merge, plus the margin, against free space).
 function queueDiskError(cat, ids) {
   const need = new Map();
   const free = new Map();
@@ -1129,8 +1558,16 @@ function queueDiskError(cat, ids) {
     const m = itemById(cat, id);
     if (!m) continue;
     const root = rootOf(m.local_dir);
-    need.set(root, (need.get(root) || 0) + itemLeft(m));
+    need.set(root, (need.get(root) || 0) + itemDiskNeed(m));
     if (!free.has(root)) free.set(root, freeBytes(m.local_dir));
+    // 12/19 (P3b-c, p3b-c-b): an engine also needs its unpacked size - on the engines' own drive when that is another one, else on this one
+    // (as the launcher asks: the zip, the unpacked part and a margin)
+    if (m.engine && !m.installed) {
+      const edir = m.engines_dir || m.local_dir;
+      const r2 = rootOf(edir);
+      need.set(r2, (need.get(r2) || 0) + (m.installed_bytes || 0));
+      if (!free.has(r2)) free.set(r2, freeBytes(edir));
+    }
   }
   const g = (b) => `${(b / GIB).toFixed(1)} GiB`;
   for (const [root, n] of need) {
@@ -1147,9 +1584,9 @@ function enqueueDownload(id) {
   const m = itemById(cat, id);
   if (!m) return { ok: false, error: "一覧にないモデルです" };
   if (pendingError(m)) return { ok: false, error: pendingError(m) };   // 12/04 engine 3 (Melc, item 2)
-  if (!(m.hf && m.hf.repo)) return { ok: false, error: `${m.name} の置き場（Hugging Face）がまだ決まっていません` };
+  if (!m.engine && !(m.hf && m.hf.repo)) return { ok: false, error: `${m.name} の置き場（Hugging Face）がまだ決まっていません` };   // 12/19 (P1c): an engine part has none
   const isModel = (cat.models || []).some((x) => x.id === id);
-  const q = queueRead().filter((x) => itemById(cat, x));
+  const q = queueRead().filter((x) => itemById(cat, x) || (ENGINE_ID.test(x) && !enginesAnswered()));   // 12/19 (P1c-b): an engine id waits for the first answer
   const act = activeDownload(cat);
   const deps = isModel ? sharedWanted(cat, m).map((s) => s.id) : [];   // 12/04 (item 1): its own parts only
   const own = isModel && localState(m).complete ? [] : [id];
@@ -1171,11 +1608,12 @@ async function queueTick() {
   ticking = true;
   try {
     for (let guard = 0; guard < 50; guard++) {
+      if (moveWhy("write")) break;   // 12/19 (P3c; row 2): the waiting list starts nothing while the data location is being moved (moveStart's end ticks again)
       const cat = readCatalog();
-      const q = queueRead().filter((x) => itemById(cat, x));
+      const q = queueRead().filter((x) => itemById(cat, x) || (ENGINE_ID.test(x) && !enginesAnswered()));   // 12/19 (P1c-b): an engine id waits for the first answer
       // a download's own process counts as running until it has really ended (its status file can say "done" a moment before)
       const running = [...downloads.values()].some((d) => d.child.exitCode == null && d.child.signalCode == null);
-      if (running || activeDownload(cat) || !q.length) { if (q.length !== queueRead().length) queueWrite(q); break; }
+      if (running || activeDownload(cat) || !q.length || !enginesAnswered()) { if (q.length !== queueRead().length) queueWrite(q); break; }   // 12/19 (P1c-b): nothing starts before the engines are known
       const r = await startDownload(q[0], false);
       if (r.ok) break;
       queueWrite(q.slice(1));
@@ -1234,26 +1672,28 @@ function modelsView() {
   const cat = readCatalog();
   // 11/15 本人: RAM 32 GB でも VRAM が 12 GB 未満なら Sync-XS を勧める．fits_vram_gib＝これだけの VRAM が要る
   // （RAM が vram_waived_ram_gib 以上なら要らない）．VRAM が分からないとき（まだ調べていない・nvidia-smi が無い）は RAM だけで決める．
-  if (!specCache || Date.now() - specCache.at > 10 * 60000) specView().catch(() => {});
-  let sp = specCache ? { ram_gib: os.totalmem() / GIB, vram_gib: specCache.vram_gib } : { ram_gib: os.totalmem() / GIB, vram_gib: 0 };
-  try { if (process.env.DSH_SPEC_OVERRIDE) sp = { ...sp, ...JSON.parse(process.env.DSH_SPEC_OVERRIDE) }; } catch { /* ignore */ }
+  if (!process.env.DSH_SPEC_OVERRIDE && (!specCache || Date.now() - specCache.at > 10 * 60000)) specView().catch(() => {});
+  const sp = currentSpec();
+  const vis = visionInfoOf(sp);
   const ram = sp.ram_gib;
   const vram = sp.vram_gib > 0 ? sp.vram_gib : null;
   // 11/27 engine 3 (0.2.0, m1127-use-ramtier): the tier boundary is the lower tier + 1 GiB (ramTierMin below, the launcher's
   // ramtier.py).  Before: the RAM seen + 1, so a "32 GB" Linux PC that sees 30.9 GiB was not offered Sync-S.
   const ramShort = (m) => !!m.fits_ram_gib && ram < ramTierMin(m.fits_ram_gib);
   const vramShort = (m) => vram != null && !!m.fits_vram_gib && vram + 0.5 < m.fits_vram_gib && !(m.vram_waived_ram_gib && ram >= ramTierMin(m.vram_waived_ram_gib));
-  const fitsOf = (m) => !ramShort(m) && !vramShort(m);
+  // 12/27 engine 3 (0.3.0): on a low-VRAM card, a row whose vram_min_gib (none: the old line) is above this card cannot run at all
+  const vramNeed = (m) => (isLowVram(vram) && vram < (m.vram_min_gib || OLD_MIN_VRAM_GIB) ? Math.ceil(m.vram_min_gib || OLD_MIN_VRAM_GIB) : 0);
+  const fitsOf = (m) => !ramShort(m) && !vramShort(m) && !vramNeed(m);
   // 11/15: pending（一覧にはあるが pack がまだ無いモデル）はおすすめにしない
   // 12/04 エンジン 3（Melc．管理の決め 17:27 の B の 5）: 形の違うモデル（shape．Melc-L）も．おすすめは Sync の大きさの段だけで決める
   // （Melc は一覧で別に選ぶ物．何も収まらない時も「一番軽い」として出さない）
-  const bySize = (cat.models || []).filter((m) => !m.pending && !m.shape).sort((a, b) => (b.experts_gib || 0) - (a.experts_gib || 0));
-  // 12/12 (the person 10:4x through the manager; one rule for every row, not a model's own rule - the person's rule 11/24): when no Sync size
-  // fits, every listed row (the shape rows too) is a candidate and the one with the smallest body (experts_gib) is recommended; the page says
-  // "{name} runs fastest on this PC".  Before: the smallest Sync with "every model is slow" - on the server machine (RAM 16 GB, VRAM 8 GB)
-  // Melc-L ran 28-119 tok/s and Sync-XS 6-20.  When a Sync size fits, nothing changes.
+  const activeModels = (cat.models || []).filter((m) => !m.pending && !m.legacy);
+  // 12/27 engine 3: a row with "recommend": false (a pack being tested) can be picked but is never the recommended one
+  const recPool = [activeModels, (cat.models || []).filter((m) => !m.pending)].map((ms) => ms.filter((m) => m.recommend !== false && !vramNeed(m))).find((ms) => ms.length) || activeModels.filter((m) => !vramNeed(m));
+  const bySize = recPool.filter((m) => !m.shape).sort((a, b) => (b.experts_gib || 0) - (a.experts_gib || 0));
+  // When no non-shape size fits, every active listed row is a candidate and the smallest body (experts_gib) is recommended.
   const fitRec = bySize.find(fitsOf);
-  const anyBody = (cat.models || []).filter((m) => !m.pending).sort((a, b) => (a.experts_gib || 0) - (b.experts_gib || 0));
+  const anyBody = recPool.slice().sort((a, b) => (a.experts_gib || 0) - (b.experts_gib || 0));
   const rec = fitRec || anyBody[0] || null;
   const runningModel = snapshot.online ? (cat.models || []).find((m) => m.match && new RegExp(m.match, "i").test(snapshot.model || "")) : null;
   const choice = readJson(choiceFile());
@@ -1265,7 +1705,14 @@ function modelsView() {
     const wanted = sharedWanted(cat, m);   // 12/04 engine 3 (Melc, item 1): each model's own parts
     return {
       id: m.id, name: m.name, preset: m.preset || null, match: m.match || m.id, description: m.description || {}, experts_gib: m.experts_gib || null,
-      fits_ram_gib: m.fits_ram_gib || null, fits: fitsOf(m), short: ramShort(m) ? "ram" : vramShort(m) ? "vram" : null, recommended: !!rec && rec.id === m.id, default_r: m.default_r ?? null, pending: !!m.pending,
+      family: m.family || null, base_model: m.base_model || null, tier: m.tier || null, legacy: !!m.legacy,
+      fits_ram_gib: m.fits_ram_gib || null, fits_vram_gib: m.fits_vram_gib || null, vram_waived_ram_gib: m.vram_waived_ram_gib || null,
+      fits: fitsOf(m), short: ramShort(m) ? "ram" : vramShort(m) ? "vram" : null, recommended: !!rec && rec.id === m.id, default_r: m.default_r ?? null, pending: !!m.pending,
+      recommend: m.recommend !== false,   // 12/27: false = the page never picks or recommends it by itself
+      ...(vramNeed(m) ? { blocked: "vram", vram_need_gb: vramNeed(m) } : {}),   // 12/27: only on a low-VRAM card: it cannot run here
+      r_rule: m.r_rule || null,   // 12/19 engine 3: which recommended R a shaped row takes ("sync": Sync's rule - Balt)
+      // 12/19 (P1c): the row's GPU engine part and whether it is installed (null: no engine part known - no launcher, or not asked yet)
+      engine: ((e) => (e ? { part: e.id, installed: !!e.installed, bytes: e.bytes } : null))(partsOf(cat, m).find((s) => s.engine)),
       shape: m.shape || null, base_name: m.base_name || null,   // 12/04 (Melc): the page leaves shape rows out of "lighter"; the title's family
       local: loc, shared_missing: loc.complete ? (LAUNCHER ? partsMissing(cat, m) : sharedMissing(m)) : [],
       free_bytes: freeBytes(m.local_dir), download: dlView(m.id), running: !!runningModel && runningModel.id === m.id,
@@ -1276,8 +1723,34 @@ function modelsView() {
       shared_picture_only: wanted.some((s) => !inQueue.has(s.id)) && wanted.filter((s) => !inQueue.has(s.id)).every((s) => s.optional && (s.role || []).includes("vision.mmproj")),
     };
   });
+  // 12/19 (P2c): a hint for the page's "unused data" row: the shared parts on this PC that no model here (or on its way: being downloaded,
+  // on the list) uses, and the installed engines no such model needs.  What really goes is the launcher's plan
+  const using = new Set();
+  for (const m of cat.models || []) {
+    const v = models.find((x) => x.id === m.id);
+    if (v && (v.local.have_bytes + v.local.partial_bytes > 0 || inQueue.has(m.id) || (v.download && DL_ACTIVE.has(v.download.state)))) {
+      for (const s of partsOf(cat, m)) {
+        using.add(s.id);
+        if (s.reused_from) using.add(s.reused_from);
+      }
+    }
+  }
+  for (const s of cat.shared || []) {
+    if (s.reused_from && using.has(s.reused_from)) using.add(s.id);
+  }
+  const loose = shared.filter((x) => !x.engine && x.local.have_bytes > 0 && !using.has(x.id) && !inQueue.has(x.id));
+  const looseEng = LAUNCHER && engCache.data ? engCache.data.engines.filter((e) => e && e.installed && !using.has(e.id) && !inQueue.has(e.id)) : [];
+  const unused = { count: loose.length + looseEng.length, bytes: loose.reduce((a, x) => a + x.local.have_bytes, 0) + looseEng.reduce((a, e) => a + (e.installed_bytes || 0), 0) };
+  const normFamilies = Array.isArray(cat.families)
+    ? cat.families
+    : (cat.families && typeof cat.families === "object"
+        ? Object.entries(cat.families).map(([id, v]) => ({ id, ...(v && typeof v === "object" ? v : {}) }))
+        : null);
   return {
-    ok: true, ram_gib: Math.round(ram * 10) / 10, models, active: activeDownload(cat), queue, catalog_error: cat.error || null,
+    ok: true, ram_gib: Math.round(ram * 10) / 10, vram_gib: vram != null ? Math.round(vram * 10) / 10 : null,
+    ...vis,
+    families: normFamilies,
+    models, active: activeDownload(cat), queue, catalog_error: cat.error || null,
     running: runningModel ? { model: runningModel.id, r: choice && choice.model === runningModel.id ? choice.r ?? null : null } : null,
     choice: choice ? { model: choice.model, r: choice.r ?? null } : null,
     // 11/15 app1115: the shared parts, whether this is a first run (no model, or a shared part missing), and whether the launcher
@@ -1288,6 +1761,9 @@ function modelsView() {
     shared, first_run: LAUNCHER ? !models.some((m) => m.local.complete && !m.pending && !m.shared_missing.length)
       : !models.some((m) => m.local.complete) || shared.some((x) => !x.optional && !x.local.complete),
     launcher: !!LAUNCHER, free_bytes: freeBytes((cat.models || [])[0] && cat.models[0].local_dir),
+    // 12/19 (P2c): removing is offered when the launcher is behind this relay; remove_pc_only: only on the PC's own screen
+    can_remove: !!LAUNCHER, remove_pc_only: REMOVE_PC_ONLY, unused,
+    moving: LAUNCHER ? moveWhy("start") : null,   // 12/19 (P3c): "moving" / "restart" - the Strata sheet says why nothing can be started
   };
 }
 
@@ -1365,6 +1841,7 @@ async function modelsPatchRoute(req, res, url) {
   logAccess(req, res);
   const action = url.searchParams.get("action") || "";
   if (!["prepare", "later", "apply", "update", "rollback"].includes(action)) return sendJson(res, { ok: false, error: "action は prepare・later・apply・update・rollback" }, 400);
+  if (action !== "later" && moveWhy("write")) return sendJson(res, { ok: false, kind: "moving", error: MOVE_TEXT.moving }, 409);   // 12/19 (P3c; row 5: later only sets a mark)
   if (action !== "prepare" && action !== "later" && !isPcRequest(req)) return sendJson(res, { ok: false, kind: "pc_only", error: "部品の適用は PC の画面から行ってください" }, 403);
   if (action === "later") return sendJson(res, await patchRun("later"));
   if (patchBusy) return sendJson(res, { ok: false, error: "部品の更新の途中です" }, 409);
@@ -1373,19 +1850,246 @@ async function modelsPatchRoute(req, res, url) {
   return sendJson(res, { ok: true, started: true });
 }
 
+// --- 12/19 engine 3 (0.3.0 P3c; the owner 12/19 10:33 and 10:52): the data location - where the models and the chat cache are - and moving
+// it (launcher\sync_move.py through `sync models where | move`).  The launcher moves and decides what is refused meanwhile
+// (design-0300\move-lock-table-e3.md); moveWhy() reads the same journal first, so that this relay starts nothing the launcher would refuse
+// and the page gets one answer.  The journal: <models-state>\move.json, state checking (for 120 s) / copying / switching / cleaning =
+// unfinished; a file that cannot be read = unfinished too (the refusing side).
+const MOVE_FILE = path.join(MODELS_STATE, "move.json");
+const MOVE_TEXT = { moving: "データの置き場を移しています。終わるまでお待ちください。", restart: "データの置き場を移しました。アプリを閉じて開き直してください。" };
+function moveJournal() {
+  let t;
+  try { t = fs.readFileSync(MOVE_FILE, "utf8"); } catch { return null; }
+  try { const j = JSON.parse(t.replace(/^\uFEFF/, "")); return j && typeof j === "object" && !Array.isArray(j) ? j : { state: "unreadable" }; } catch { return { state: "unreadable" }; }
+}
+const moveActive = (j) => !!j && (j.state === "unreadable" || ["copying", "switching", "cleaning"].includes(j.state)
+  || (j.state === "checking" && Date.now() / 1000 - (Number(j.started_at) || 0) <= 120));
+// what: "start" (an engine), "write" (anything that writes to, removes from or re-points the places), "purge" (a chat and its cache).
+// "moving": unfinished.  "restart" (start and purge only): a move finished while THIS relay was running - it still holds the old cache
+// folder in its environment, so the app has to be closed and opened again.  (p3c-b, engine 2's small 1) the journal must have finished
+// after this relay was born: a pid number can come round again, and a later relay with the old number has the new folders
+const RELAY_BORN = Date.now() / 1000 - process.uptime();
+function moveWhy(what) {
+  if (moveChild && moveChild.kind === "engines" && what !== "purge") return "moving";   // 12/19 (P3b-c): the engines are being moved alone (the launcher refuses a start too, by its mark)
+  const j = moveJournal();
+  if (!j) return null;
+  if (moveActive(j)) return "moving";
+  if ((what === "start" || what === "purge") && j.state === "done" && (Number(j.done_at) || 0) >= RELAY_BORN
+    && Array.isArray(j.old_procs) && j.old_procs.some((x) => x && x.name === "relay" && x.pid === process.pid)) return "restart";
+  return null;
+}
+let moveChild = null;   // the launcher's move or resume that this relay started: { child, kind, at }
+let moveLast = null;    // how the last one ended: { kind, ok, state, blockers, error, differs, left }
+let dataWhere = null;   // (p3c-b, p3b-c-c) the launcher's `models where` answer, and whether a move was running or waiting when last looked: { moving, w }
+function moveView() {
+  const j = moveJournal();
+  let done = 0;
+  let total = 0;
+  let files = 0;
+  for (const g of (j && Array.isArray(j.groups) ? j.groups : [])) {
+    const dn = new Set(Array.isArray(g.done) ? g.done : []);
+    for (const i of (Array.isArray(g.items) ? g.items : [])) { total += i.bytes || 0; if (dn.has(i.rel)) { done += i.bytes || 0; files++; } }
+  }
+  // 12/19 (P3b-c): kind - what the running child is ("move", "resume", "engines"); engines - the engines' step of the journal (pending, moving, moved, left + why)
+  return { state: j ? j.state || null : null, active: moveActive(j), running: !!moveChild, restart: moveWhy("start") === "restart", done_bytes: done, total_bytes: total, done_files: files,
+    kind: moveChild ? moveChild.kind : null, engines: j && j.engines && typeof j.engines === "object" ? { state: j.engines.state || null, why: j.engines.why || null } : null };
+}
+function dataDest(url) {   // the folder to move to: an absolute path of this PC, one argument for the launcher (no shell)
+  const d = String(url.searchParams.get("dest") || "").trim();
+  if (!d || d.length > 400 || /[\u0000-\u001f"<>|?*]/.test(d)) return null;
+  return (process.platform === "win32" ? /^[A-Za-z]:[\\/]/.test(d) : d.startsWith("/")) ? d : null;
+}
+const movePlanView = (p) => (p ? { ok: !!p.ok, blockers: p.blockers || [], same_volume: !!p.same_volume, bytes: p.bytes || 0, files: p.files || 0, need_bytes: p.need_bytes || 0,
+  free_bytes: p.free_bytes ?? null, unknown_count: p.unknown_count || 0, hardlinked_files: p.hardlinked_files || 0, hardlinked_bytes: p.hardlinked_bytes || 0, dest: p.dest || null,
+  engines: p.engines && typeof p.engines === "object" ? { count: p.engines.count || 0, bytes: p.engines.bytes || 0, same_volume: !!p.engines.same_volume } : null } : null);
+// 12/19 (P3b-c): the data location of the last finished move, while the models are still there - the place "Move the engines too" takes
+// the engines to.  null: no such place (a default install, or the models were moved by hand since)
+function dataHome(w) {
+  const j = moveJournal();
+  if (!j || j.state !== "done" || !j.dest || !j.to || !w || !w.models_dir || !sameDir(j.to.models, w.models_dir)) return null;
+  return String(j.dest);
+}
+function moveStart(kind, largs) {   // largs: the launcher's command (P3b-c: `models move ...` or `engines move ...`)
+  const outPath = path.join(MODELS_STATE, "move.out");
+  const out = fs.openSync(outPath, "w");
+  const child = spawn(SYNC_PY, ["-X", "utf8", LAUNCHER, ...largs, "--json"], { stdio: ["ignore", out, out], windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } });
+  fs.closeSync(out);
+  moveChild = { child, kind, at: Date.now() };
+  moveLast = null;
+  const end = (code) => {
+    if (!moveChild || moveChild.child !== child) return;
+    moveChild = null;
+    let j = null;
+    try { j = lastJsonLine(fs.readFileSync(outPath, "utf8")); } catch { j = null; }
+    moveLast = { kind, ok: !!(j && j.ok), state: j ? j.state || null : null, blockers: j && Array.isArray(j.blockers) ? j.blockers : [], error: j ? (j.ok ? null : j.error || null) : `exit ${code}`,
+      differs: j && Array.isArray(j.differs_from_list) ? j.differs_from_list.length : 0, left: j && Array.isArray(j.left) ? j.left.length : 0 };
+    // 12/19 (P3b-c): what became of the engines - a move's own step (engines.state), or `engines move` itself ({ok, result} or {ok: false, kind})
+    moveLast.engines = j && j.engines && typeof j.engines === "object" ? { state: j.engines.state || null, why: j.engines.why || null } : null;
+    if (kind === "engines") {
+      moveLast = { kind, ok: !!(j && j.ok), state: j && j.ok ? "done" : "failed", blockers: [], error: null, differs: 0, left: 0,
+        engines: { state: j && j.ok ? "moved" : "left", why: j && j.ok ? null : (j && j.kind) || "failed" } };
+    }
+    refreshEngines();
+    setTimeout(() => queueTick().catch(() => {}), 0);   // downloads that waited for the move
+  };
+  child.on("error", () => end(-1));
+  child.on("exit", (code) => end(code));
+}
+async function dataRoute(req, res, url, action) {
+  if (!LAUNCHER) return sendJson(res, { ok: false, error: "この中継は起動の道具から起こされていません" }, 404);
+  if (!action) {   // GET: the places and the move's state.  The folders only for the PC's own screen (and the launcher is not run for a phone)
+    if (!(await dshCookieOk(req))) { logAccess(req, res); return sendJson(res, { ok: false, auth: false }, 401); }
+    const v = moveView();
+    if (!isPcRequest(req)) return sendJson(res, { ok: true, pc: false, move: { state: v.state, active: v.active, running: v.running, restart: v.restart } });
+    // (p3c-b, engine 2's low 1) the launcher is asked for the folders and the free space when the sheet opens (?fresh=1) and when the move's
+    // state has changed since - not at every look (the sheet looks once a second while a move runs or waits)
+    // (p3b-c-c) ... and when a move has ended: the places can only have changed then.  Not at each change of its state: those are the
+    // moments the launcher writes its journal, and a launcher started here reads it
+    const movingNow = !!(v.active || v.running);
+    if (!dataWhere || url.searchParams.get("fresh") === "1" || (dataWhere.moving && !movingNow)) {
+      const a = lastJsonLine((await launcher(["models", "where", "--json"], 60000)).out);
+      // (p3b-c-d) an ask that failed is remembered too (w: null): asked again at the next fresh or the move's end, not at every look
+      dataWhere = { moving: movingNow, w: a && a.ok ? a : null };
+    } else dataWhere.moving = movingNow;
+    const w = (dataWhere && dataWhere.w) || {};
+    // 12/19 (P3b-c): where the engines are, and whether "Move the engines too" has a place to take them to
+    const eng = w.engines && typeof w.engines === "object" ? { dir: w.engines.dir || null, count: w.engines.count || 0, bytes: w.engines.bytes || 0, in_app: !!w.engines.in_app, moving: w.engines.moving || null } : null;
+    const home = dataHome(w);
+    return sendJson(res, { ok: true, pc: true, models_dir: w.models_dir || null, sessions_dir: w.sessions_dir || null, free_bytes: w.models_free_bytes ?? null, move: v, last: moveLast,
+      engines: eng, engines_can_move: !!(eng && eng.dir && home && !eng.moving && !v.active && !v.running && !sameDir(eng.dir, path.join(home, "engines"))) });
+  }
+  if (!(await dshLoggedIn(req))) return sendJson(res, { ok: false, error: "dsh にログインしていません" }, 403);
+  logAccess(req, res);
+  if (!isPcRequest(req)) return sendJson(res, { ok: false, kind: "pc_only", error: "データの置き場の移動は PC の画面から行ってください" }, 403);
+  if (action === "stop") {   // the running move looks for the mark between files
+    const j = lastJsonLine((await launcher(["models", "move", "--stop", "--json"], 60000)).out);
+    return sendJson(res, { ok: !!(j && j.ok) });
+  }
+  if (moveChild) return sendJson(res, { ok: false, kind: "busy", error: "移動の途中です" });
+  if (action === "plan") {
+    const dest = dataDest(url);
+    if (!dest) return sendJson(res, { ok: false, kind: "dest", error: "移す先のフォルダーを、ドライブからの道のりで指定してください" });
+    const j = lastJsonLine((await launcher(["models", "move", dest, "--json"], 300000)).out);
+    if (!j || !j.plan) return sendJson(res, { ok: false, kind: "failed" });
+    return sendJson(res, { ok: true, plan: movePlanView(j.plan) });
+  }
+  if (action === "abort") {
+    const j = lastJsonLine((await launcher(["models", "move", "--abort", "--json"], 600000)).out);
+    setTimeout(() => queueTick().catch(() => {}), 0);
+    return sendJson(res, { ok: !!(j && j.ok), state: j ? j.state || null : null, blockers: j && Array.isArray(j.blockers) ? j.blockers : [] });
+  }
+  // move, resume: nothing else of this relay may be at work (the launcher looks again, under its own marks)
+  if (removeBusy) return sendJson(res, { ok: false, kind: "busy", error: "削除の途中です" });
+  if (patchBusy) return sendJson(res, { ok: false, kind: "busy", error: "部品の更新の途中です" });
+  if (job && !job.endedAt) return sendJson(res, { ok: false, kind: "busy", error: "起動か終了の途中です" });
+  if (action === "engines") {   // 12/19 (P3b-c): the engines alone, to the data location of the last move (after a move whose engines stayed)
+    if (moveWhy("write")) return sendJson(res, { ok: false, kind: "moving", error: MOVE_TEXT.moving });
+    const home = dataHome(lastJsonLine((await launcher(["models", "where", "--json"], 60000)).out));
+    if (!home) return sendJson(res, { ok: false, kind: "no_place", error: "エンジンを移す先のデータの置き場がありません" });
+    if (moveChild) return sendJson(res, { ok: false, kind: "busy", error: "移動の途中です" });   // p3b-c-b (engine 2's low 1): another request started one while this one waited for the launcher
+    moveStart("engines", ["engines", "move", home]);
+    return sendJson(res, { ok: true, started: true });
+  }
+  if (action === "resume") { moveStart("resume", ["models", "move", "--resume"]); return sendJson(res, { ok: true, started: true }); }
+  const dest = dataDest(url);
+  if (!dest) return sendJson(res, { ok: false, kind: "dest", error: "移す先のフォルダーを、ドライブからの道のりで指定してください" });
+  moveStart("move", ["models", "move", dest, "--yes"]);
+  return sendJson(res, { ok: true, started: true });
+}
+
+// --- 12/19 engine 3 (0.3.0 P2c; the owner 12/19 10:33 and 10:52): removing a model, the shared parts nobody uses any more and the engines
+// nobody needs (launcher\sync_store.py through `sync models rm`).  The launcher decides what goes and what blocks (running, a download,
+// another model's part, open files, links, a place the app does not manage); this relay passes the ids on and sends the page no file name
+// and no folder.  GET /m/models/remove-plan?id=<model> | ?unused=1: what would go.  POST /m/models/remove?id=<model> | ?unused=1
+// &expect=<id>,...[&keep=<id>,...]: removes it (keep: the unused parts and engines whose tick was taken off; expect: every id the screen showed
+// as going - the launcher makes the plan again and removes nothing when its set is another one).  The removal itself only from the PC's own
+// screen (as applying parts: REMOVE_PC_ONLY) - a phone on the tunnel can look at the plan and no more
+// (lastJsonLine: the relay's own reader of the launcher's last JSON line, further down)
+const REMOVE_PC_ONLY = true;
+const REMOVE_ID = /^[A-Za-z0-9._-]{1,80}$/;
+let removeBusy = false;
+function removeArgs(url, run) {
+  const unused = url.searchParams.get("unused") === "1";
+  const id = url.searchParams.get("id") || "";
+  if (!unused && !(readCatalog().models || []).some((m) => m.id === id)) return null;   // a model of the list, or "the unused data"
+  const ids = (k) => (url.searchParams.get(k) || "").split(",").filter((x) => REMOVE_ID.test(x));
+  const keep = ids("keep");
+  // run: the removal must say what the screen showed as going (b).  "--expect=" alone = it showed nothing
+  if (run && !url.searchParams.has("expect")) return null;
+  return [...(unused ? ["--unused"] : [id]), ...(keep.length ? [`--keep=${keep.join(",")}`] : []), ...(run ? [`--expect=${ids("expect").join(",")}`] : [])];
+}
+function removePlanView(p) {   // what the page needs: names, sizes and reasons - no file names, no folders
+  return {
+    ok: !!p.ok, bytes: p.bytes || 0,
+    items: (p.items || []).map((it) => ({ id: it.id, name: it.name, kind: it.kind, why: it.why, bytes: it.bytes || 0, blockers: it.blockers || [] })),
+    engines: (p.engine_items || []).map((e) => ({ id: e.id, bytes: e.bytes || 0 })),
+  };
+}
+async function removePlan(url) {
+  if (!LAUNCHER) return { ok: false, error: "この中継は起動の道具から起こされていません" };
+  const args = removeArgs(url, false);
+  if (!args) return { ok: false, error: "一覧にないモデルです" };
+  const r = await launcher(["models", "rm", ...args, "--json"], 120000);
+  const j = lastJsonLine(r.out);
+  if (!j || !j.plan) return { ok: false, kind: "failed" };
+  return { ok: true, plan: removePlanView(j.plan) };
+}
+async function removeRun(url) {
+  if (!LAUNCHER) return { ok: false, error: "この中継は起動の道具から起こされていません" };
+  const args = removeArgs(url, true);
+  if (!args) return { ok: false, error: "一覧にないモデルか、確認した内容がありません" };
+  if (removeBusy) return { ok: false, kind: "busy", error: "削除の途中です" };
+  if (patchBusy) return { ok: false, kind: "busy", error: "部品の更新の途中です" };
+  if (job && !job.endedAt) return { ok: false, kind: "busy", error: "起動か終了の途中です" };
+  removeBusy = true;
+  try {
+    const r = await launcher(["models", "rm", ...args, "--yes", "--json"], 600000);
+    const j = lastJsonLine(r.out);
+    if (!j) return { ok: false, kind: "failed" };
+    if (j.changed) return { ok: false, kind: "changed", plan: j.plan ? removePlanView(j.plan) : null };   // not what the screen showed: nothing was removed
+    if (j.nothing) return { ok: true, nothing: true, removed_bytes: 0, freed_bytes: 0, engines: [] };
+    if (!j.applied) return { ok: false, kind: "blocked", plan: j.plan ? removePlanView(j.plan) : null };
+    const res = j.result || {};
+    return {
+      ok: !!res.ok, kind: res.ok ? undefined : "failed", removed_bytes: res.removed_bytes || 0, freed_bytes: res.freed_bytes ?? null, failed: (res.failed || []).length,
+      engines: (res.engines || []).map((e) => ({ id: e.part, ok: !!e.ok, kind: e.kind || null })),
+    };
+  } finally {
+    removeBusy = false;
+    refreshEngines();   // an engine may be gone: ask again
+  }
+}
+
 async function modelsRoute(req, res, url, action) {
+  if (action === "remove-plan") {   // 12/19 (P2c)
+    if (!(await dshCookieOk(req))) { logAccess(req, res); return sendJson(res, { ok: false, auth: false }, 401); }
+    return sendJson(res, await removePlan(url));
+  }
   if (!action || action === "progress") {
     if (!(await dshCookieOk(req))) { logAccess(req, res); return sendJson(res, { ok: false, auth: false, models: [] }, 401); }
     lastAsked = Date.now();
-    if (!action) return sendJson(res, modelsView());
+    // 12/19 (P1c-b): the model screen was opened - ask about the engines again.  (P2c) pc: this is the PC's own screen (removing is offered there)
+    if (!action) {
+      if (LAUNCHER && !specCache && !process.env.DSH_SPEC_OVERRIDE) await Promise.race([specInitP || specView().catch(() => null), new Promise((r) => setTimeout(r, 3000))]);
+      noteModelsAsked();
+      return sendJson(res, { ...modelsView(), pc: isPcRequest(req) });
+    }
     const cat = readCatalog();
     return sendJson(res, { ok: true, active: activeDownload(cat), queue: queueView(cat), downloads: Object.fromEntries([...(cat.models || []), ...(cat.shared || [])].map((m) => [m.id, dlView(m.id)])) });
   }
   if (!(await dshLoggedIn(req))) return sendJson(res, { ok: false, error: "dsh にログインしていません" }, 403);
   logAccess(req, res);
   const id = url.searchParams.get("id") || "";
+  // 12/19 (P3c; lock table rows 2 and 4): while the data location is being moved nothing is queued, checked or removed (a cancel goes through)
+  if (action !== "cancel" && moveWhy("write")) return sendJson(res, { ok: false, kind: "moving", error: MOVE_TEXT.moving });
+  if (action === "remove") {   // 12/19 (P2c)
+    if (REMOVE_PC_ONLY && !isPcRequest(req)) return sendJson(res, { ok: false, kind: "pc_only", error: "削除は PC の画面から行ってください" }, 403);
+    return sendJson(res, await removeRun(url));
+  }
+  if (action !== "cancel" && removeBusy) return sendJson(res, { ok: false, kind: "busy", error: "削除の途中です" });   // nothing is queued or checked meanwhile
   if (action === "cancel") return sendJson(res, cancelDownload(id));
   if (action === "verify") return sendJson(res, await startDownload(id, true));
+  if (LAUNCHER && !specCache && !process.env.DSH_SPEC_OVERRIDE) await Promise.race([specInitP || specView().catch(() => null), new Promise((r) => setTimeout(r, 3000))]);
   return sendJson(res, enqueueDownload(id));   // 11/17 W1: a download is put on the list (D: with its shared parts, E: behind the others)
 }
 
@@ -1427,7 +2131,7 @@ async function strataRead(req, res, url, name) {
     logAccess(req, res);
     return sendJson(res, name === "strata" ? { online: false, auth: false } : { items: [], auth: false }, 401);
   }
-  return name === "strata" ? strataStatus(res) : strataRequests(res, url);
+  return name === "strata" ? strataStatus(res) : name === "strata/live" ? strataLive(res) : strataRequests(res, url);
 }
 
 // 11/27 (0.2.0, engine 2; the chat page's 11): GET /m/strata/usage?chats=<id>,<id>,... (at most 64) - each listed dsh chat's
@@ -1615,11 +2319,38 @@ async function updateApplyRoute(req, res, url) {
   logAccess(req, res);
   if (!isPcRequest(req)) return sendJson(res, { ok: false, kind: "pc_only", error: "更新は PC の画面から行ってください" }, 403);
   if (job && !job.endedAt) return sendJson(res, { ok: false, kind: "busy", error: "起動か終了の途中です" });
+  if (moveWhy("write")) return sendJson(res, { ok: false, kind: "moving", error: MOVE_TEXT.moving });   // 12/19 (P3c; row 8)
   const lang = url.searchParams.get("lang");
   const r = await launcher(["update", "apply", "--json", ...(["ja", "en", "zh"].includes(lang) ? ["--lang", lang] : [])], 20000);
   const d = lastJsonLine(r.out) || { ok: false, kind: "old_tool", error: (r.err || r.out).trim().split("\n").pop() };
   updCache.at = 0;
   return sendJson(res, { ok: !!d.ok, started: !!d.started, window: !!d.window, log: d.log, kind: d.kind, error: d.error || d.detail });
+}
+
+async function uninstallRoute(req, res, url, action) {
+  if (!LAUNCHER) return sendJson(res, { ok: false, kind: "no_launcher", error: "Launcher is not active" }, 404);
+  if (action === "run") {
+    if (!(await dshLoggedIn(req))) return sendJson(res, { ok: false, error: "dsh にログインしていません" }, 403);
+  } else if (!(await dshCookieOk(req))) {
+    logAccess(req, res);
+    return sendJson(res, { ok: false, auth: false }, 401);
+  }
+  logAccess(req, res);
+  const pc = isPcRequest(req);
+  if (action === "run" && !pc) return sendJson(res, { ok: false, kind: "pc_only", error: "Uninstall can be run from the PC's screen." }, 403);
+  if (action === "run") {
+    if (removeBusy || patchBusy || (job && !job.endedAt)) return sendJson(res, { ok: false, kind: "busy", error: "Another operation is in progress." });
+    if (moveWhy("write")) return sendJson(res, { ok: false, kind: "moving", error: MOVE_TEXT.moving });
+  }
+  const mode = url.searchParams.get("mode") === "all" ? "--all" : "--keep-data";
+  const lang = url.searchParams.get("lang");
+  const langArgs = ["ja", "en", "zh"].includes(lang) ? ["--lang", lang] : [];
+  const args = action === "run"
+    ? ["uninstall", mode, "--yes", "--detach", "--json", ...langArgs]
+    : ["uninstall", mode, "--dry-run", "--json", ...langArgs];
+  const r = await launcher(args, 30000);
+  const d = lastJsonLine(r.out) || { ok: false, kind: "failed", error: (r.err || r.out).trim().split("\n").pop() };
+  return sendJson(res, { ...d, pc });
 }
 
 const server = http.createServer((req, res) => {
@@ -1653,17 +2384,21 @@ const server = http.createServer((req, res) => {
     if (name === "sysmem" && req.method === "GET") return sysmemRoute(req, res);   // 11/17 係 W5
     if (name === "update" && req.method === "GET") return updateCheckRoute(req, res, url);   // 11/18 係 W9
     if (name === "update/apply" && req.method === "POST") return updateApplyRoute(req, res, url);
+    if (name === "uninstall/plan" && req.method === "GET") return uninstallRoute(req, res, url, "plan");
+    if (name === "uninstall/run" && req.method === "POST") return uninstallRoute(req, res, url, "run");
     if (name === "hf-token" && req.method === "GET") return hfTokenRoute(req, res);
     if (name === "models/patch" && (req.method === "GET" || req.method === "POST")) return modelsPatchRoute(req, res, url);   // 11/26 engine 3
-    const models = name.match(/^models(?:\/(progress|download|cancel|verify))?$/);
-    if (models && (models[1] === "download" || models[1] === "cancel" || models[1] === "verify") === (req.method === "POST")) {
+    if (name === "data" && req.method === "GET") return dataRoute(req, res, url, null);   // 12/19 engine 3 (P3c): the data location
+    { const dm = name.match(/^data\/(plan|move|resume|abort|stop|engines)$/); if (dm && req.method === "POST") return dataRoute(req, res, url, dm[1]); }
+    const models = name.match(/^models(?:\/(progress|download|cancel|verify|remove-plan|remove))?$/);   // 12/19 (P2c): remove-plan (GET), remove (POST)
+    if (models && (models[1] === "download" || models[1] === "cancel" || models[1] === "verify" || models[1] === "remove") === (req.method === "POST")) {
       return modelsRoute(req, res, url, models[1] || null);
     }
     if (req.method !== "GET" && req.method !== "HEAD") return notFound(res);
     if (name === "strata/ctx") return strataCtxRoute(req, res);   // 11/16 係 G2
     if (name === "strata/usage") return strataUsageRoute(req, res, url);   // 11/27 (engine 2)
     if (name === "strata/stops") return strataStopsRoute(req, res, url);   // 0.2.1 #11
-    if (name === "strata" || name === "strata/requests") return strataRead(req, res, url, name);
+    if (name === "strata" || name === "strata/requests" || name === "strata/live") return strataRead(req, res, url, name);   // 12/26: live
     if (name === "version") return sendJson(res, { v: version() });
     if (name === "spec") {   // 11/15: the PC's spec and the recommended tail skip (the same login check as /m/strata)
       return dshCookieOk(req).then(async (ok) => {
@@ -1706,7 +2441,7 @@ server.on("error", (e) => {
   process.exit(0);
 });
 
-specView().catch(() => {});   // 11/15: the model list needs the VRAM size for its recommendation
+specInitP = specView().catch(() => null);   // 11/15: the model list needs the VRAM size and backend/vision availability
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`dsh mobile: http://127.0.0.1:${PORT}/m/ -> dsh web at ${DSH.host}:${DSH.port}`);
   console.log(ALLOWED.names.size

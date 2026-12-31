@@ -19,17 +19,19 @@ HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 def _meminfo():
     kv = {}
-    for line in open("/proc/meminfo"):
-        k, _, v = line.partition(":")
-        kv[k] = int(v.split()[0])          # kB
+    with open("/proc/meminfo", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            k, _, v = line.partition(":")
+            kv[k] = int(v.split()[0])          # kB
     return kv
 
 
 def _vmstat(key):
-    for line in open("/proc/vmstat"):
-        k, v = line.split()
-        if k == key:
-            return int(v)
+    with open("/proc/vmstat", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            k, v = line.split()
+            if k == key:
+                return int(v)
     return 0
 
 
@@ -42,7 +44,8 @@ def page_reads(sec=1.0):
 
 def _cpu_busy(sec=1.0):
     def snap():
-        p = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+        with open("/proc/stat", encoding="utf-8", errors="replace") as f:
+            p = [int(x) for x in f.readline().split()[1:]]
         return sum(p), p[3] + (p[4] if len(p) > 4 else 0)
     t0, i0 = snap()
     time.sleep(sec)
@@ -79,7 +82,8 @@ def probe():
     pr = _vmstat("pgmajfault") - pr0
     cpu, threads, cores = "", os.cpu_count(), None
     try:
-        txt = open("/proc/cpuinfo").read()
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+            txt = f.read()
         m = re.search(r"^model name\s*:\s*(.+)$", txt, re.M)
         cpu = m.group(1) if m else ""
         cores = len({(a, b) for a, b in re.findall(r"physical id\s*:\s*(\d+).*?core id\s*:\s*(\d+)", txt, re.S)}) or None
@@ -87,7 +91,9 @@ def probe():
         pass
     swaps = []
     try:
-        for l in open("/proc/swaps").read().splitlines()[1:]:
+        with open("/proc/swaps", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()[1:]
+        for l in lines:
             p = l.split()
             swaps.append({"path": p[0], "alloc_mb": int(p[2]) // 1024, "used_mb": int(p[3]) // 1024})
     except OSError:
@@ -100,7 +106,8 @@ def probe():
         pass
     osname = ""
     try:
-        osname = re.search(r'^PRETTY_NAME="?([^"\n]+)', open("/etc/os-release").read(), re.M).group(1)
+        with open("/etc/os-release", encoding="utf-8", errors="replace") as f:
+            osname = re.search(r'^PRETTY_NAME="?([^"\n]+)', f.read(), re.M).group(1)
     except (OSError, AttributeError):
         pass
     G = 1024 ** 3
@@ -117,7 +124,8 @@ def probe():
 
 def _read(p):
     try:
-        return open(p).read().strip()
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
     except OSError:
         return None
 

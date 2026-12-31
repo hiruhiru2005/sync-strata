@@ -22,41 +22,172 @@ import re
 import zipfile
 
 DIR_STEM = "-experimental-speed-projection"
-FLASH = "Qwen3.8-Flash-Next"                      # the rows without base_name (sync-xs..l): the two files in engine\data as before
+FLASH = "Qwen3.8-Flash-Next"                      # the rows without base_name (sync-xs..l): 2 legacy files or 1 KL-gated vector
+MELC = "Qwen4-35B-A3B"                            # 12/30 (P1-5): requires kl_gated=True in .json (matches sync_home.py:1315)
+BALT = "Mistral-5-Nano"                           # 12/30 (P1-5): 1-vector CVEC + .json
+DEFAULT_BASES = (MELC, BALT)
+KL_GATED_BASES = frozenset({MELC})
+SINGLE_VECTOR_BASES = frozenset({BALT})
 WIRING = 'H.refusal_files(pick.get("base_name")'   # app-1115 launcher/sync_launch.py 1213 (12/05): directions per base
 OLD_GATE = 'if not shape and H.effective().get("refusal_reduction") == "on"'   # 0.2.0 daily (12/05 05:21) 1210: none for Melc
 CVEC2 = b"STRATA_QL_CVEC2"
 RE_STEER = re.compile(r"strata generate: control vector mode = (\S+), dir = (\S+), layers (\d+)\.\.(\d+) \((\d+) steered\)")
-RE_CVEC2 = re.compile(r"strata: STRATA_QL_CVEC2 (.+?): a second direction .*? on (\d+) layers")
+RE_STEER_M5N = re.compile(r"\bINFO\b[^\r\n]*\bcvec=(project|add):(\d+)\.\.(\d+):(\d+)\b")
+RE_CVEC2 = re.compile(r"(?:strata: STRATA_QL_CVEC2 (.+?): a second direction .*? on (\d+) layers|strata-m5n: STRATA_QL_CVEC2 [^\r\n]*?\bon (\d+) layers)")
 
 
 # ------------------------------------------------------------------------------------------------- 1. the feed and the update
 def _manifest(feed):
-    return json.load(open(os.path.join(feed, "manifest.json"), encoding="utf-8"))
+    for name in ("manifest.json", "manifest-windows-x64.json", "manifest-linux-x64.json"):
+        p = os.path.join(feed, name)
+        if os.path.isfile(p):
+            return json.load(open(p, encoding="utf-8-sig"))
+    return json.load(open(os.path.join(feed, "manifest.json"), encoding="utf-8-sig"))
 
 
 def _comp(m, cid):
     return next((c for c in m.get("components", []) if c.get("id") == cid), None)
 
 
-def feed_check(feed, prev_feed=None, bases=("Qwen4-35B-A3B",)):
-    """-> list of problems (empty = fine).  feed / prev_feed: a feed folder (manifest.json + components/)"""
+def _valid_layer_range(meta):
+    r = meta.get("layer_range") if isinstance(meta, dict) else None
+    return (isinstance(r, list) and len(r) == 2
+            and all(isinstance(x, int) and not isinstance(x, bool) for x in r)
+            and 1 <= r[0] <= r[1])
+
+
+def inspect_base_files(base, data_files, read_json):
+    """Evaluate a single base model's refusal-vector files using the exact contract of sync_home.refusal_files().
+    Returns:
+      {
+        "base": str,
+        "state": "active" | "gated_off" | "missing" | "broken",
+        "vectors": 0 | 1 | 2,
+        "kl_gated": bool | None,
+        "problems": list[str],
+      }
+    - Qwen4-35B-A3B (KL_GATED_BASES): active ONLY when .json has kl_gated=True AND .gguf exists (plus -2.gguf if
+      vector_file_2 is declared). When .gguf is absent OR .json exists without kl_gated=True, state is "gated_off"
+      (matches sync_home.py:1315 returning None, zero false CI errors / zero "missing file" warnings).
+    - Mistral-5-Nano (SINGLE_VECTOR_BASES): 1-vector (.gguf + .json) is valid; -2.gguf required only if vector_file_2 is declared.
+    - Qwen3.8-Flash-Next (FLASH): .gguf required; -2.gguf required unless .json declares 1-vector / kl_gated without vector_file_2.
+    """
+    stem = base + DIR_STEM
+    f1, f2, fj = stem + ".gguf", stem + "-2.gguf", stem + ".json"
+    has1, has2, hasj = f1 in data_files, f2 in data_files, fj in data_files
+    meta, meta_err = None, None
+    if hasj:
+        try:
+            meta = read_json(fj)
+            if not isinstance(meta, dict):
+                meta_err = f"{fj} が JSON オブジェクトではない"
+                meta = None
+        except Exception as e:
+            meta_err = f"{fj} が読めない: {e}"
+    kl_gated = (meta.get("kl_gated") is True) if isinstance(meta, dict) else None
+    wants_v2 = bool(isinstance(meta, dict) and meta.get("vector_file_2"))
+
+    # KL-gated base (Melc / Qwen4-35B-A3B): mirror sync_home.py:1315 exactly.
+    if base in KL_GATED_BASES:
+        if meta_err:
+            return {"base": base, "state": "broken", "vectors": 0, "kl_gated": None, "problems": [meta_err]}
+        if not has1 and not has2 and not hasj:
+            return {"base": base, "state": "gated_off", "vectors": 0, "kl_gated": False, "problems": []}
+        if has1 and not hasj:
+            return {"base": base, "state": "broken", "vectors": 0, "kl_gated": None,
+                    "problems": [f"{base} の .gguf はあるが {fj}（kl_gated 判定用）が無い"]}
+        if not kl_gated:
+            # Intentionally gated off by sync_home.refusal_files() P0 KL guard (no false CI fail).
+            return {"base": base, "state": "gated_off", "vectors": 0, "kl_gated": False, "problems": []}
+        # kl_gated is True -> active vector contract must be complete and valid.
+        probs = []
+        if not has1:
+            probs.append(f"{base} の {fj} は kl_gated=true だが {f1} が無い")
+        if not _valid_layer_range(meta):
+            probs.append(f"{base} の {fj} の layer_range が不正")
+        if wants_v2 and not has2:
+            probs.append(f"{base} の {fj} が vector_file_2 を指定しているが {f2} が無い")
+        if probs:
+            return {"base": base, "state": "broken", "vectors": 0, "kl_gated": True, "problems": probs}
+        return {"base": base, "state": "active", "vectors": 2 if has2 else 1, "kl_gated": True, "problems": []}
+
+    # Balt (Mistral-5-Nano) and other 1-vector JSON bases
+    if base in SINGLE_VECTOR_BASES:
+        probs = []
+        if meta_err:
+            probs.append(meta_err)
+        if not has1:
+            probs.append(f"{base} の {f1} が無い")
+        if not hasj:
+            probs.append(f"{base} の {fj} が無い")
+        elif meta is not None and not _valid_layer_range(meta):
+            probs.append(f"{base} の {fj} の layer_range が不正")
+        if wants_v2 and not has2:
+            probs.append(f"{base} の {fj} が vector_file_2 を指定しているが {f2} が無い")
+        if probs:
+            return {"base": base, "state": "missing" if (not has1 or not hasj) else "broken",
+                    "vectors": 0, "kl_gated": kl_gated, "problems": probs}
+        return {"base": base, "state": "active", "vectors": 2 if has2 else 1, "kl_gated": kl_gated, "problems": []}
+
+    # FLASH (Qwen3.8-Flash-Next) or custom base
+    probs = []
+    if meta_err:
+        probs.append(meta_err)
+    if not has1:
+        probs.append(f"{base} の {f1} が無い")
+    if hasj and meta is not None and not _valid_layer_range(meta):
+        probs.append(f"{base} の {fj} の layer_range が不正")
+    # 1-vector KL-gated FLASH (with .json & kl_gated=True & no vector_file_2) is valid without -2.gguf;
+    # legacy FLASH (no .json) or explicit vector_file_2 requires -2.gguf.
+    single_ok = (base == FLASH and isinstance(meta, dict) and kl_gated is True and not wants_v2)
+    need_v2 = wants_v2 or (base == FLASH and not single_ok) or (base != FLASH and not hasj)
+    if need_v2 and not has2:
+        probs.append(f"{base} の {f2} が無い")
+    if probs:
+        return {"base": base, "state": "missing" if not has1 else "broken",
+                "vectors": 0, "kl_gated": kl_gated, "problems": probs}
+    return {"base": base, "state": "active", "vectors": 2 if has2 else 1, "kl_gated": kl_gated, "problems": []}
+
+
+def refusal_status(data_dir, base=None):
+    """Runtime helper aligned 1:1 with sync_home.refusal_files() for distinguishing 'active', 'gated_off',
+    'missing', and 'broken' in engine/data."""
+    b = base or FLASH
+    if not data_dir or not os.path.isdir(data_dir):
+        return {"base": b, "state": "gated_off" if b in KL_GATED_BASES else "missing", "vectors": 0, "kl_gated": None, "problems": []}
+    files = {n for n in os.listdir(data_dir) if os.path.isfile(os.path.join(data_dir, n))}
+    return inspect_base_files(b, files, lambda fn: json.load(open(os.path.join(data_dir, fn), encoding="utf-8-sig")))
+
+
+def feed_check(feed, prev_feed=None, bases=DEFAULT_BASES):
+    """-> list of problems (empty = fine).  feed / prev_feed: a feed folder (manifest*.json + components/)"""
     out = []
     m = _manifest(feed)
     eng = _comp(m, "engine")
     if not eng:
         return ["manifest.json に engine（共通のエンジン）が無い"]
-    with zipfile.ZipFile(os.path.join(feed, *eng["archive"].split("/"))) as z:
-        data = {os.path.basename(n) for n in z.namelist() if n.replace("\\", "/").startswith("data/") and not n.endswith("/")}
-    for b, need in [(FLASH, (".gguf", "-2.gguf"))] + [(b, (".gguf", "-2.gguf", ".json")) for b in bases]:
-        miss = [b + DIR_STEM + s for s in need if b + DIR_STEM + s not in data]
-        if miss:
-            out.append(f"{eng['archive']} の data に {b} の方向が無い: {miss}")
+    eng_zip = os.path.join(feed, *eng["archive"].split("/"))
+    if not os.path.isfile(eng_zip):
+        eng_zip = os.path.join(feed, os.path.basename(eng["archive"]))
+    with zipfile.ZipFile(eng_zip) as z:
+        data_map = {}
+        for n in z.namelist():
+            norm = n.replace("\\", "/")
+            if norm.startswith("data/") and not norm.endswith("/"):
+                data_map[os.path.basename(norm)] = n
+        check_bases = [FLASH] + [b for b in bases if b != FLASH]
+        for b in check_bases:
+            st = inspect_base_files(b, set(data_map.keys()), lambda fn, _z=z, _dm=data_map: json.loads(_z.read(_dm[fn]).decode("utf-8-sig")))
+            for prob in st["problems"]:
+                out.append(f"{eng['archive']} の data: {prob}")
     lau = _comp(m, "launcher")
     if not lau:
         out.append("manifest.json に launcher が無い")
     else:
-        with zipfile.ZipFile(os.path.join(feed, *lau["archive"].split("/"))) as z:
+        lau_zip = os.path.join(feed, *lau["archive"].split("/"))
+        if not os.path.isfile(lau_zip):
+            lau_zip = os.path.join(feed, os.path.basename(lau["archive"]))
+        with zipfile.ZipFile(lau_zip) as z:
             src = next((z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith("sync_launch.py")), "")
         if WIRING not in src or OLD_GATE in src:
             out.append(f"{lau['archive']} の sync_launch.py が方向をモデルの元ごとに渡さない（{'古い守りのまま' if OLD_GATE in src else '結線が無い'}）")
@@ -120,10 +251,12 @@ def after_start_check(log_text, args, env):
     """-> {"want": (vectors, layers), "steered": N or None, "cvec2_layers": N or None, "problems": [...]}.
     log_text: strata-auto.log from this start (sync_launch reads it from log0)"""
     vec, n = expected(args, env)
-    st = [m for m in RE_STEER.finditer(log_text or "")]
-    c2 = [m for m in RE_CVEC2.finditer(log_text or "")]
-    steered = int(st[-1].group(5)) if st else None
-    l2 = int(c2[-1].group(2)) if c2 else None
+    st = [int(m.group(5)) for m in RE_STEER.finditer(log_text or "")]
+    if not st:
+        st = [int(m.group(4)) for m in RE_STEER_M5N.finditer(log_text or "")]
+    c2 = [int(m.group(2) or m.group(3)) for m in RE_CVEC2.finditer(log_text or "")]
+    steered = st[-1] if st else None
+    l2 = c2[-1] if c2 else None
     pr = []
     if vec and steered is None:
         pr.append("方向を付けて起動したのに，エンジンの記録に方向の行（steered）が無い")
@@ -160,11 +293,17 @@ def read_check(path):
 
 
 # ------------------------------------------------------------------------------------------------- the screen
-def notices(setting_on, shared_off=False, exe_cvec2=True, want_vectors=0, check=None, parts_mismatch=None):
-    """the notices for the settings screen (setup.js refusalNow) when "Fewer refusals" is on.  Draft wording: the person confirms it."""
+def notices(setting_on, shared_off=False, exe_cvec2=True, want_vectors=0, check=None, parts_mismatch=None,
+            *, gated_off=False, base=None):
+    """the notices for the settings screen (setup.js refusalNow) when "Fewer refusals" is on.
+    12/30 (P1-5): Aligned with sync_home.py's kl_gated guard and 1-vector Balt/Melc/Sync — suppresses false
+    warnings when a base model is intentionally KL-gated off or uses 1 verified vector."""
     if not setting_on:
         return []
     out = []
+    if gated_off or (want_vectors == 0 and base in KL_GATED_BASES):
+        out.append({"id": "kl_gated_off", "text": f"{base or MELC} の方向は品質保護（KL ゲート）のため一時停止中です（ファイル欠損ではありません）。"})
+        return out
     if shared_off:
         # 0.2.0 serve web/index.html 310-315: the toggles "Experimental speed projection" (s-esp) and "Use for other apps too" (s-share)
         out.append({"id": "shared_off", "text": "Strata の画面で「Experimental speed projection」が切のまま「Use for other apps too」で保存されていて，"
@@ -190,7 +329,7 @@ def main(argv=None):
     f.add_argument("--prev", default=None)
     f.add_argument("--base", action="append", default=None)
     a = ap.parse_args(argv)
-    p = feed_check(a.feed, a.prev, tuple(a.base) if a.base else ("Qwen4-35B-A3B",))
+    p = feed_check(a.feed, a.prev, tuple(a.base) if a.base else DEFAULT_BASES)
     for x in p:
         print("!!", x)
     print("拒否を減らす方向と結線:", "そろっている" if not p else f"{len(p)} 件の問題")

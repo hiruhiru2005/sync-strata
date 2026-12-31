@@ -35,7 +35,7 @@ import wintune  # noqa: E402
 IS_WIN = os.name == "nt"
 G = 1024.0 ** 3
 TOP_N = 8
-OWN_NAMES = ("strata", "strata-vision")   # 起動の道具が覚えていなくても，この名前はエンジン（別の SYNC_HOME から起こした物も）．その親の server.py（python）も自身に数える
+OWN_NAMES = ("strata", "strata-m5n", "strata_vulkan", "strata-m5n-vulkan", "strata-vision", "strata-vision-cuda", "strata-vision-hip")   # 0.3.0 APP-P1-08: include m5n & Vulkan engine binaries
 OWN_ROOTS = ("engine", "dsh", "proxy", "relay")
 PRIVWS = {}      # pid → プライベートな作業セット（bytes）．_win_procs が埋める．ファイルが元のページ（取り戻せる）＝ WorkingSetSize − これ（11/18 係 W10）
 # 12/02 案 B（修正対象 1．管理 21:15．本人の試用で見つけた）: ほかのアプリの VRAM の名前の一覧（vram_taken の apps・gpu_apps）から，閉じられない
@@ -286,9 +286,10 @@ def _pdh_gpu_by_pid(box, luid):
 # ---------------------------------------------------------------- Linux の調べ
 def _lin_mem():
     kv = {}
-    for line in open("/proc/meminfo"):
-        k, _, v = line.partition(":")
-        kv[k] = int(v.split()[0]) * 1024
+    with open("/proc/meminfo", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            k, _, v = line.partition(":")
+            kv[k] = int(v.split()[0]) * 1024
     return {"ram_total": kv.get("MemTotal", 0) / G, "ram_avail": kv.get("MemAvailable", kv.get("MemFree", 0)) / G}
 
 
@@ -315,8 +316,8 @@ def _lin_procs():
 # ---------------------------------------------------------------- GPU（nvidia-smi．1 回だけ）
 def _smi(args, timeout=6):
     try:
-        return subprocess.run(["nvidia-smi"] + args, capture_output=True, text=True, timeout=timeout,
-                              creationflags=0x08000000 if IS_WIN else 0).stdout
+        return subprocess.run(["nvidia-smi"] + args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, creationflags=0x08000000 if IS_WIN else 0).stdout
     except Exception:
         return ""
 
@@ -383,16 +384,26 @@ def _dxgi_adapters():
     return out
 
 
-def _amd_luid(g):
-    """起動が選んだ Radeon（g＝sync_env.check の gpu）の DXGI の luid．名前が同じ AMD のアダプター（無ければ専用 VRAM の最も大きい AMD）．無ければ None"""
-    ads = [a for a in _dxgi_adapters() if a["vendor"] == 0x1002]
+def _adapter_luid(g, vendor_id):
+    """DXGI luid for selected non-NVIDIA adapter (AMD 0x1002 or Intel 0x8086)."""
+    ads = [a for a in _dxgi_adapters() if a["vendor"] == vendor_id]
     if not ads:
         return None
     nm = (g.get("name") or "").strip().lower()
     same = [a for a in ads if a["name"].strip().lower() == nm]
-    if len(same) > 1:      # 11/22 レビュー L9: 同じ型が 2 枚以上は，HIP の番号と DXGI の並びの対応が分からないので読まない（棒は出さず，P2 は何もしない）
+    if len(same) > 1:
         return None
     return max(same or ads, key=lambda a: a["dedicated"])["luid"]
+
+
+def _amd_luid(g):
+    """起動が選んだ Radeon（g＝sync_env.check の gpu）の DXGI の luid．名前が同じ AMD のアダプター（無ければ専用 VRAM の最も大きい AMD）．無ければ None"""
+    return _adapter_luid(g, 0x1002)
+
+
+def _intel_luid(g):
+    """APP-P1-08: DXGI luid for selected Intel Arc/Xe GPU."""
+    return _adapter_luid(g, 0x8086)
 
 
 def radeon_vram_now(g):
@@ -419,8 +430,8 @@ def radeon_vram_now(g):
     return {"total_gib": total, "used_gib": round(box["adapter"] / G, 2), "apps": apps}
 
 
-def _lin_amd_vram():
-    """Linux の Radeon（amdgpu）の VRAM {total_gib, used_gib}．専用 VRAM の最も大きいカード．読めなければ None"""
+def _lin_drm_vram(vendor_hex="0x1002"):
+    """Linux DRM VRAM {total_gib, used_gib} for AMD (0x1002) or Intel (0x8086) discrete GPU."""
     best = None
     try:
         base = "/sys/class/drm"
@@ -429,10 +440,13 @@ def _lin_amd_vram():
             if not c.startswith("card") or "-" in c:
                 continue
             try:
-                if open(os.path.join(dev, "vendor")).read().strip().lower() != "0x1002":
-                    continue
-                tot = int(open(os.path.join(dev, "mem_info_vram_total")).read())
-                used = int(open(os.path.join(dev, "mem_info_vram_used")).read())
+                with open(os.path.join(dev, "vendor"), encoding="utf-8", errors="replace") as _fh:
+                    if _fh.read().strip().lower() != vendor_hex:
+                        continue
+                with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8", errors="replace") as _fh:
+                    tot = int(_fh.read())
+                with open(os.path.join(dev, "mem_info_vram_used"), encoding="utf-8", errors="replace") as _fh:
+                    used = int(_fh.read())
             except (OSError, ValueError):
                 continue
             if best is None or tot > best[0]:
@@ -442,21 +456,41 @@ def _lin_amd_vram():
     return None if best is None else {"total_gib": best[0] / G, "used_gib": best[1] / G}
 
 
+def _lin_amd_vram():
+    """Linux の Radeon（amdgpu）の VRAM {total_gib, used_gib}．専用 VRAM の最も大きいカード．読めなければ None"""
+    return _lin_drm_vram("0x1002")
+
+
+def _vram_non_nvidia(g, adapter_used):
+    """VRAM stats for AMD or Intel GPU selected by sync_env."""
+    ven = (g or {}).get("vendor")
+    if IS_WIN:
+        total = float((g or {}).get("vram_gib") or (g or {}).get("vram_dedicated_gib") or 0)
+        if total <= 0 and ven == "intel":
+            ads = [a for a in _dxgi_adapters() if a["vendor"] == 0x8086]
+            if ads:
+                total = max(a["dedicated"] for a in ads) / G
+        if total <= 0:
+            return None
+        if adapter_used is None:
+            return {"name": g.get("name"), "total_gib": round(total, 2), "used_gib": 0.0, "free_gib": round(total, 2)} if ven == "intel" else None
+        used = adapter_used / G
+    else:
+        v = _lin_drm_vram("0x8086" if ven == "intel" else "0x1002")
+        if not v:
+            total = float((g or {}).get("vram_gib") or (g or {}).get("vram_dedicated_gib") or 0)
+            if total > 0 and ven == "intel":
+                return {"name": g.get("name"), "total_gib": round(total, 2), "used_gib": 0.0, "free_gib": round(total, 2)}
+            return None
+        total, used = v["total_gib"], v["used_gib"]
+    return {"name": g.get("name"), "total_gib": total, "used_gib": used, "free_gib": max(0.0, total - used)}
+
+
 def _vram_amd(g, adapter_used):
     """11/22 p-multi-gpu-ui: 起動が Radeon を選んだ PC の VRAM の棒．名前と総量は起動と同じ値（sync_env のレジストリの大きさ），
     使用量は Windows では typeperf の GPU Adapter Memory（その Radeon の luid），Linux では amdgpu の mem_info_vram_used．
     使用量が読めなければ None（前の Radeon だけの PC と同じく棒を出さない．画面用の NVIDIA の数字は出さない）"""
-    if IS_WIN:
-        total = float(g.get("vram_gib") or 0)
-        if adapter_used is None or total <= 0:
-            return None
-        used = adapter_used / G
-    else:
-        v = _lin_amd_vram()
-        if not v:
-            return None
-        total, used = v["total_gib"], v["used_gib"]
-    return {"name": g.get("name"), "total_gib": total, "used_gib": used, "free_gib": max(0.0, total - used)}
+    return _vram_non_nvidia(g, adapter_used)
 
 
 def _lin_gpu_by_pid():
@@ -507,7 +541,9 @@ def _own_pids(procs):
 
 def _own_label(nm):
     n = nm.lower().removesuffix(".exe")
-    return {"strata": "engine", "strata-vision": "vision", "node": "dsh", "python": "launcher", "py": "launcher"}.get(n, n)
+    return {"strata": "engine", "strata-m5n": "engine", "strata_vulkan": "engine", "strata-m5n-vulkan": "engine",
+            "strata-vision": "vision", "strata-vision-cuda": "vision", "strata-vision-hip": "vision",
+            "node": "dsh", "python": "launcher", "py": "launcher"}.get(n, n)
 
 
 # ---------------------------------------------------------------- 直近の起動の記録
@@ -663,22 +699,26 @@ def probe():
     t0 = time.time()
     box = {}
     gt = None
-    # 11/22 p-multi-gpu-ui: 起動が Radeon を選ぶ PC（画面用の NVIDIA があっても）は，VRAM の棒もアプリごとの VRAM もその Radeon の分で．
-    # NVIDIA だけの PC は amd が None で，前と同じ道（nvidia-smi の最初の GPU・全部の GPU の分）
-    amd, luid = None, None
+    # 11/22 p-multi-gpu-ui + 0.3.0 APP-P1-08: Support AMD Radeon and Intel Arc/Xe GPUs selected by sync_env.
+    non_nv, luid = None, None
     try:
         import sync_home as H
-        amd = H.engine_gpu_if_amd()
+        non_nv = H.engine_gpu_if_amd()
+        if not non_nv:
+            import sync_env
+            _g = (sync_env.check() or {}).get("gpu") or {}
+            if _g.get("vendor") in ("amd", "intel") and _g.get("engine"):
+                non_nv = _g
     except Exception:
-        amd = None
-    if amd and IS_WIN:
-        luid = _amd_luid(amd)
-    if IS_WIN and (not amd or luid):
+        non_nv = None
+    if non_nv and IS_WIN:
+        luid = _intel_luid(non_nv) if non_nv.get("vendor") == "intel" else _amd_luid(non_nv)
+    if IS_WIN and (not non_nv or luid):
         gt = threading.Thread(target=_win_gpu_by_pid, args=(box, luid), daemon=True)
         gt.start()
     vr = {}
-    if amd:
-        vt = threading.Thread(target=lambda: vr.update(lin={}), daemon=True)   # Linux の nvidia-smi のアプリは画面用の NVIDIA の物なので数えない
+    if non_nv:
+        vt = threading.Thread(target=lambda: vr.update(lin={}), daemon=True)
     else:
         vt = threading.Thread(target=lambda: vr.update(v=_vram(), lin=(_lin_gpu_by_pid() if not IS_WIN else {})), daemon=True)
     vt.start()
@@ -690,7 +730,7 @@ def probe():
         gt.join(6)
     gpu_pid = box.get("gpu") or vr.get("lin") or {}
     have_gpu_pid = bool(gpu_pid)
-    vram = _vram_amd(amd, box.get("adapter")) if amd else vr.get("v")
+    vram = _vram_non_nvidia(non_nv, box.get("adapter")) if non_nv else vr.get("v")
 
     ram_used = m["ram_total"] - m["ram_avail"]
     commit = None

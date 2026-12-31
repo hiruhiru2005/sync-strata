@@ -13,6 +13,11 @@ const EnvCheck = (() => {
     no_gpu: ["No supported GPU was found. An NVIDIA GTX 10 series or newer, or an AMD Radeon RX 6000 series or newer is needed.", []],
     gpu_too_old: ["This GPU ({0}) is not supported. An NVIDIA GTX 10 series or newer, or a Radeon RX 6000 series or newer is needed.", ["gpu"]],
     igpu_only: ["Built-in graphics ({0}) are not supported. A separate NVIDIA or Radeon graphics card is needed.", ["gpu"]],
+    // 12/27 (0.3.0): these two had no words here: the page said "This PC is not supported." without the reason
+    gpu_p100: ["This GPU ({0}) is not supported. The CUDA 12 engine has no code for the Tesla P100 (compute capability 6.0).", ["gpu"]],
+    vram_too_small: ["The GPU has only {0} GB of memory, which is not enough to run the engine. A GPU with {1} GB or more is needed.", ["vram_gib", "need"]],
+    vram_small: ["The GPU has only {0} GB of memory, so only the small models can run.", ["vram_gib"]],
+    vram_shared: ["This GPU shares the PC's memory ({0} GB of its own). Settings will be on the safe side.", ["vram_gib"]],
     gpu_turing_pending: ["Support for the RTX 20 series ({0}) is still being checked.", ["gpu"]],
     driver_old: ["Please update the NVIDIA driver (now {0}; {1} or later is needed).", ["driver", "need"]],
     no_avx2: ["This CPU does not support AVX2, which is required.", []],
@@ -42,7 +47,7 @@ const EnvCheck = (() => {
     const w = WORDS[it.key];
     if (!w) return null;
     const fields = Array.isArray(w[1]) ? w[1] : (w[1] ? [w[1]] : []);
-    const vals = fields.map((f) => (it[f] != null ? it[f] : (f === "need" ? 580 : "?")));
+    const vals = fields.map((f) => (it[f] != null ? it[f] : (f === "need" && it.key === "driver_old" ? 580 : "?")));
     return tr(w[0], vals.map((v) => (typeof v === "number" ? I18n.num(v) : String(v))));
   }
 

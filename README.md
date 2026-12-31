@@ -2,189 +2,206 @@
 
 English | [日本語](README.ja.md)
 
-Sync-Strata runs Qwen3.8-Flash-Next (a 125B MoE model) and Qwen4-35B-A3B on a single home PC.
-The engine is a fork of [Strata](https://github.com/Niko1221/Strata). The models are **Sync-XS, Sync-S, Sync-M and Sync-L**, Qwen3.8-Flash-Next re-quantized to run faster than upstream's Gyro, and **Melc-L**, a re-quantized Qwen4-35B-A3B.
-A chat app ([dsh](https://www.npmjs.com/package/@deepseek-ai/dsh)) comes with the engine, and you can use it from the desktop app, your phone, the command line or an OpenAI-compatible API.
+![Sync-Strata v0.3.0](docs/v0.3.0/00-teaser-0300-front.png)
 
-> **Experimental.** Windows and Linux, with NVIDIA RTX 30/40 series supported. The RTX 50 series was confirmed to work on an RTX 5090 (Linux); it has not been checked on Windows. For other GPUs, see the table below. The model and engine formats are not compatible with upstream Strata or llama.cpp.
+Sync-Strata runs **Mistral-5-Nano (95B MoE)**, **Qwen3.8-Flash-Next (~128B MoE)**, and **Qwen4-35B-A3B** on a single home PC.
+The engine is a fork of [Strata](https://github.com/Niko1221/Strata). In v0.3.0, the quantization format and engine have been upgraded to **FITQ v2.0.0**, offering **3 families × 4 sizes (12 models total)**: **Balt v2** (`Mistral-5-Nano`), **Sync v2** (`Qwen3.8-Flash-Next`), and **Melc v2** (`Qwen4-35B-A3B`).
+A chat app ([dsh](https://www.npmjs.com/package/@deepseek-ai/dsh)) comes with the engine, and you can use it from the desktop app, your phone, the command line, or an OpenAI-compatible API.
+
+> **v0.3.0 platform status**: Supports Windows and Linux across **NVIDIA CUDA 13** (RTX 30/40/50 series), **AMD Radeon HIP** (RDNA 2/3/4 with 7-arch `-generic` native support, verified on RX 9060 XT / R9700 with zero `HSA_OVERRIDE_GFX_VERSION`), and portable **Vulkan** (discrete GPUs + Intel Xe-LPG / AMD Radeon 680M iGPUs). FITQ v2.0.0 model packs require Sync-Strata 0.3.0+ and are not compatible with upstream Strata or llama.cpp.
 
 ## Requirements
 
 | | |
 |---|---|
-| OS | Windows 11, Windows 10 (1803 or later), or 64-bit Linux (glibc 2.28 or later: Ubuntu 20.04, Debian 10, RHEL 8 or later, and so on. The author's machine runs Ubuntu 24.04; other distributions are not checked) |
-| GPU | See "Supported GPUs" below |
-| NVIDIA driver | R580 or newer (CUDA 13; on Linux 580.95.05 or newer). The GTX 10 series, V100 and Titan V (CUDA 12 engine) need 576.57 or newer on Windows and 575.57.08 or newer on Linux |
-| CPU | AVX2 is required. CPUs without AVX-512 work, but chat speed drops by about 10% (measured on the author's PC with AVX-512 not used) |
-| RAM | 32 GB is recommended. See the table under "Choosing a model" for the model that fits the RAM in your PC |
-| Disk | About 2 GB for the app (plus room for the previous version, which is kept during an update), plus about 28-81 GB per model (Melc-L about 28 GB, Sync-XS about 58 GB, Sync-S about 62 GB, Sync-M about 68 GB, Sync-L about 81 GB; the image-reading part adds about 1 GB). An NVMe SSD is recommended for the models |
+| OS | Windows 11, Windows 10 (1803 or later), or 64-bit Linux (glibc 2.28 or later; verified on Ubuntu 24.04) |
+| GPU | See "Supported GPUs" below (NVIDIA CUDA, AMD Radeon HIP, or Vulkan) |
+| NVIDIA driver | R580 or newer (CUDA 13; on Linux 580.95.05 or newer). GTX 10 series, V100 and Titan V (CUDA 12 engine) need 576.57+ on Windows and 575.57.08+ on Linux |
+| CPU | AVX2 is required. AVX-512 and AVX-VNNI are used automatically when available |
+| RAM | 32 GB is recommended (16 GB RAM and iGPU systems can run Melc v2 S/M; see "Choosing a model" below) |
+| Disk | About 2 GB for the app (plus room for the previous version kept during updates), plus model storage (**Melc v2**: ~14 GiB shared + 7–16 GiB pack; **Balt v2**: ~6 GiB shared + 18–42 GiB pack; **Sync v2**: ~31 GiB shared + 27–58 GiB pack; `Sync-v2-XL` needs ~115 GiB free during initial 2-part merge). An NVMe SSD is recommended |
 | Admin rights, Python, Node | Not needed (they are included) |
 
 ### Supported GPUs
 
-Setup checks your GPU and downloads only the matching engine (Windows and Linux).
+Setup probes your GPU and downloads only the matching engine (Windows and Linux).
 
-| GPU | Status |
-|---|---|
-| NVIDIA RTX 30 and 40 series | Supported |
-| NVIDIA RTX 50 series | Confirmed to work on an RTX 5090 (Linux); not checked on Windows |
-| NVIDIA RTX 20 and GTX 16 series | Expected to work (not checked on real hardware) |
-| NVIDIA GTX 10 series, Tesla P100, Tesla V100 and Titan V (CUDA 12 engine) | Experimental (not checked on real hardware) |
-| AMD Radeon RX 6000, 7000 and 9000 series, discrete cards including laptop ones such as the RX 7600M and RX 6700S (HIP engine), on Windows and Linux | Experimental (not checked on real hardware) |
-| The integrated Radeon of AMD Ryzen AI Max (Strix Halo: 8060S, 8050S, 8040S), on Windows and Linux | Experimental (not checked on real hardware) |
-| NVIDIA data-center Ampere cards such as the A100 | Not checked (the engine may not start) |
-| Other integrated GPUs and Intel GPUs (Intel Arc and integrated) | Not supported (an integrated Radeon on Windows stops the GPU at the start of text generation; on Linux, integrated Radeons other than Strix Halo are not supported either) |
-| NVIDIA Maxwell or older (GTX 900 series and earlier) | Not supported |
-| A GPU with less than 8 GB of memory | Not supported (the engine cannot start, so the app stops with a message) |
-| No GPU, or a CPU without AVX2 | Not supported |
+| GPU | Backend | Status |
+|---|---|---|
+| NVIDIA RTX 30, 40 and 50 series | CUDA 13 | Supported (verified on real RTX 3080 12 GB, RTX 3060 Ti 8 GB, and RTX 5090) |
+| NVIDIA RTX 20 and GTX 16 series | CUDA 13 | Expected to work (not checked on real hardware) |
+| NVIDIA GTX 10 series, Tesla P100, V100, Titan V | CUDA 12 | Experimental (not checked on real hardware) |
+| AMD Radeon RX 6000 / 7000 / 9000 series & R9700 (discrete) | HIP (7-arch `-generic`) | Supported (verified natively on Linux R9700 32 GB `gfx1201` and RX 9060 XT 16 GB `gfx1200` with zero `HSA_OVERRIDE`; Windows HIP builds included) |
+| AMD Ryzen AI Max integrated Radeon (Strix Halo: 8060S, etc.) | HIP (UMA-aware) | Supported (includes UMA memory de-duplication and dedicated launch guards) |
+| Intel Arc / Intel iGPU (Xe-LPG, etc.) & AMD APU (Radeon 680M, etc.) | Vulkan (Option A / C1) | Supported (verified on real Intel Core Ultra 7 155U Xe-LPG & Ryzen 7 7735U 680M APU; Vision not supported on Vulkan) |
+| NVIDIA Maxwell or older (GTX 900 and earlier), CPUs without AVX2 | — | Not supported |
 
-- Only one GPU is used, even if the PC has several. Of the supported ones, the one with the most memory is chosen (the newer generation if the memory is the same), because more GPU memory is faster. A supported NVIDIA GPU comes first; if no NVIDIA GPU is supported, a supported Radeon is used.
+- Only one GPU is used even when multiple GPUs are present. Discrete supported GPUs are prioritized (`NVIDIA → AMD HIP → Vulkan`), including systems with both a Ryzen iGPU and a discrete Radeon.
 - Macs are not supported.
-- WSL2 (Linux on Windows): the author used it with an NVIDIA GPU to build and check the Linux engine. Running the app there is not checked.
-- On a PC with no screen (a server over SSH), start with `sync up --no-gui` (`./sync.sh up --no-gui` on Linux). It starts the engine and dsh without opening a window.
+- On headless machines (e.g. over SSH), start with `sync up --no-gui` (`./sync.sh up --no-gui` on Linux).
 
 ## Install
 
 ### Windows
 
-1. Download `SyncStrata-<version>.zip` from [Releases](https://github.com/hiruhiru2005/sync-strata/releases) and unzip it (a path without non-ASCII characters is recommended).
-2. Double-click `setup.cmd` inside. It installs only what is missing, so running it again is safe.
-3. Open **Sync-Strata** on the desktop. The first screen helps you install a model; pick the recommended one (it downloads from Hugging Face).
+1. Download `SyncStrata-<version>.zip` from [Releases](https://github.com/hiruhiru2005/sync-strata/releases) and unzip it (verified even in non-ASCII paths, though a shorter path is recommended).
+2. Double-click `setup.cmd` inside. It installs only what is missing, so re-running it is safe.
+3. Open **Sync-Strata** on the desktop. First launch recommends the best model for your RAM and VRAM (downloaded from Hugging Face).
 
 ### Linux
 
 1. Download `SyncStrata-<version>-linux.zip` from [Releases](https://github.com/hiruhiru2005/sync-strata/releases) and extract it.
-2. Run `./setup.sh` in a terminal. Like on Windows, it installs only what is missing.
-3. Open **Sync-Strata** from the application menu (an icon is also placed on the desktop). The app goes into `~/.local/share/SyncStrata`, and settings and chats into `~/.config/SyncStrata`.
+2. Run `./setup.sh` in a terminal. Like Windows, it installs only what is missing.
+3. Open **Sync-Strata** from the application menu (or desktop icon). The app installs into `~/.local/share/SyncStrata`, and settings and chats live in `~/.config/SyncStrata`.
 
-Options (install location, model folder, repair): [docs/INSTALL.md](docs/INSTALL.md). Moving the app or the models after installing: [docs/STORAGE.md](docs/STORAGE.md). To update from 0.1.x, see "Update and uninstall" below.
+Options (install location, model folder, repair): [docs/INSTALL.md](docs/INSTALL.md). Moving the app or models after installing: [docs/STORAGE.md](docs/STORAGE.md).
 
 ## Use
 
-- **Desktop app**: from the desktop icon. When you close the window you can choose "close the app only", "close the app and dsh" or "close everything". Closing only the app keeps the engine and dsh running.
-- **Phone**: on the PC's screen, set "Phone connection" to "Same Wi-Fi" and scan the QR code that appears with a phone on the same Wi-Fi. From outside your home, use [Tailscale](https://tailscale.com/). The QR code is a one-time pass that expires in 3 minutes; the long-lived key never leaves the PC. A phone's login ends 30 days after the day it scanned the QR code; when 7 days or fewer are left, a warning appears on the phone's screen and in "Connected devices" on the PC, and you can take a device's login back there. On the same Wi-Fi the connection is not encrypted ([docs/REMOTE.md](docs/REMOTE.md)).
-- **Command line**: `sync` in the install folder (`./sync.sh` on Linux). All commands and options are in [docs/CLI.md](docs/CLI.md).
+- **Desktop app**: from the desktop icon. On window close you can choose "close the app only", "close the app and dsh", or "close everything".
+- **Phone / Remote**: set "Phone connection" to "Same Wi-Fi" and scan the QR code, or use [Tailscale](https://tailscale.com/) remotely (`sync remote-url` prints the URL; [docs/REMOTE.md](docs/REMOTE.md)).
+- **Command line**: `sync` in the install folder (`./sync.sh` on Linux; [docs/CLI.md](docs/CLI.md)).
   ```
   sync up              # start the engine and dsh (no window)
-  sync up --api-only   # the API only
+  sync up --api-only   # API only
   sync status          # running? model, speed
   sync chat            # chat in the terminal
+  sync remote-url      # show LAN / Tailscale URL
   sync down            # stop everything
   ```
-- **API**: `http://127.0.0.1:8080/v1` (8080 is the default port; if another program is using it, the app moves to a free port, so `sync api` shows the actual one. OpenAI-compatible `/v1/chat/completions`, `/v1/responses`, `/v1/models`; Anthropic-compatible `/v1/messages`). `sync api` prints the model name and examples. To connect from another device, turn on the setting "Use from other devices (API)" and use the key ([docs/API.md](docs/API.md)).
+- **API**: `http://127.0.0.1:8080/v1` (OpenAI-compatible `/v1/chat/completions`, `/v1/responses`, `/v1/models`; Anthropic-compatible `/v1/messages`). Run `sync api` for the active port and examples ([docs/API.md](docs/API.md)).
 
 ## Choosing a model
 
-| RAM installed in the PC | Recommended |
-|---|---|
-| 24 GB or less | **Sync-XS** |
-| 32 GB | **Sync-S** (Sync-XS if the VRAM is less than 12 GB) |
-| 48 GB | **Sync-M** |
-| 64 GB or more | **Sync-L** |
+In v0.3.0, the app automatically recommends the best model and shows per-model fit badges across all 12 models based on your RAM, discrete VRAM, and iGPU/UMA configuration:
 
-With the default setting ("auto"), the app checks how much RAM is installed and picks the model for that row from the models you have. If the free RAM at that moment is not enough, it does not switch to a smaller model. Instead it warns you that part of the model stays on the SSD and runs slower, and that closing some apps would give RAM back.
+| Installed RAM | iGPU / <=8 GB VRAM | 10–16 GB VRAM | 24 GB+ VRAM |
+|---|---|---|---|
+| **16 GB** | **Melc v2 S** | **Melc v2 M** (16 GB VRAM) | **Melc v2 L** |
+| **24 GB** | **Melc v2 M** | **Melc v2 L** | **Melc v2 XL** |
+| **32 GB** | **Balt v2 S** *(Melc v2 L is lighter on iGPU)* | **Balt v2 M** | **Balt v2 L** |
+| **48 GB** | **Balt v2 M** | **Balt v2 L** (>=8 GB VRAM) | **Balt v2 XL** |
+| **64 GB** | **Balt v2 L** | **Balt v2 XL** (>=8 GB VRAM) | **Balt v2 XL** |
+| **96 GB+** | **Balt v2 XL** | **Balt v2 XL** | **Balt v2 XL** |
 
-**Melc-L** is a model of another family, based on Qwen4-35B-A3B; choose it from the model list (it is for 32 GB of RAM). On a PC where no Sync model fits (16 GB of RAM, for example), the app recommends Melc-L.
-
-Contents and sizes are on each model page: [Sync-XS](https://huggingface.co/hiru2005/Sync-XS), [Sync-S](https://huggingface.co/hiru2005/Sync-S), [Sync-M](https://huggingface.co/sync-strata/Sync-M), [Sync-L](https://huggingface.co/sync-strata/Sync-L), [Melc-L](https://huggingface.co/sync-strata/Melc-L).
+- **Balt v2** (`Mistral-5-Nano` 95B): [S](https://huggingface.co/sync-strata/Balt-v2-S) / [M](https://huggingface.co/sync-strata/Balt-v2-M) / [L](https://huggingface.co/sync-strata/Balt-v2-L) / [XL](https://huggingface.co/sync-strata/Balt-v2-XL) (shared: [Balt-v2-shared](https://huggingface.co/sync-strata/Balt-v2-shared))
+- **Sync v2** (`Qwen3.8-Flash-Next` ~128B): [S](https://huggingface.co/sync-strata/Sync-v2-S) / [M](https://huggingface.co/sync-strata/Sync-v2-M) / [L](https://huggingface.co/sync-strata/Sync-v2-L) / [XL](https://huggingface.co/sync-strata/Sync-v2-XL) (shared: [Sync-v2-shared](https://huggingface.co/sync-strata/Sync-v2-shared))
+- **Melc v2** (`Qwen4-35B-A3B`): [S](https://huggingface.co/sync-strata/Melc-v2-S) / [M](https://huggingface.co/sync-strata/Melc-v2-M) / [L](https://huggingface.co/sync-strata/Melc-v2-L) / [XL](https://huggingface.co/sync-strata/Melc-v2-XL) (shared: [Melc-v2-shared](https://huggingface.co/sync-strata/Melc-v2-shared))
+- Legacy v0.2.x models (`sync-xs/s/m/l`, `melc-l`) are hidden from new downloads, but remain launchable and deletable from the UI if already installed.
 
 ## Settings
 
-Every setting defaults to "auto". Change them under "Start settings" in the app (PC or phone) or with `sync settings set <name> <value|auto>`. They apply from the next start.
+Every setting defaults to "auto" and can be changed under "Start settings" or via `sync settings set <name> <value|auto>`.
 
 | Setting | Values | What it does |
 |---|---|---|
-| tail skip (`tail_skip`) | auto, R4, R7, R10 | Uses fewer experts per token to run faster. R4 is the fastest; R10 skips none (highest quality). Auto picks R4 or R7 for your PC |
-| Max context length (`context`) | auto, 32K, 64K, 128K, 256K | How much text the model can handle at once. Longer uses more VRAM. Auto: see the table below |
-| Quantization (`kv_format`) | auto, k8v4, k8, k4 | Compression of the conversation memory (K/V). k8v4 is the usual; k4 uses the least VRAM |
-| RAM limit (`ram_max_gib`) | auto, a number (GiB) | The most RAM used to hold the model. Lower it to run other apps alongside |
-| VRAM to leave free (`vram_reserve_mib`) | auto, a number (MiB) | VRAM kept free for other apps |
+| tail skip (`tail_skip`) | auto, R4, R7, R10 | Skips low-rank experts for higher speed; R10 skips none (highest quality). Auto picks per model family & VRAM (e.g., Balt v2: R10 on >=10 GB VRAM, R7 on 8 GB, R4 on iGPU/<8 GB; auto-steps down 1 tier on SSD spill) |
+| Max context length (`context`) | auto, 32K–256K (1M option on Melc v2) | Auto follows VRAM (256K on >=12 GB, 128K on 10–11 GB, 64K on 8–9 GB) |
+| Quantization (`kv_format`) | auto, fp8, k8v4, k8, k4 | KV cache compression; Balt v2 supports FP8 KV |
+| RAM limit / VRAM reserve | auto, number | Tune headroom when running other apps alongside |
 
-With "auto", the context and quantization follow your VRAM:
-
-| VRAM | Max context length | Quantization |
-|---|---|---|
-| 12 GB or more | 256K | k8v4; k8 (int8) on an NVIDIA GPU with 23 GiB or more |
-| 10-11 GB | 128K | k8v4 |
-| 8-9 GB | 64K | k4 |
-
-dsh summarizes a chat starting at 163,840 tokens when the context is 262,144 (the smaller of 90% of the context and "context - 65,536 for one reply - 32,768 of margin"). This value is set at every start from your settings, and the same value is shown as "where summarizing starts" in the chat screen.
-
-In the app: "Start settings", then "Context settings"; it shows "up to about N tokens" for the setting (`sync ctx` too). Combinations that do not fit in VRAM cannot be chosen. If a chat grows past the limit and VRAM runs out, it slows down, then stops, and the engine is restarted. Other settings, and OS settings that help speed: [docs/SETTINGS.md](docs/SETTINGS.md). For the settings added in 0.2.0 (long context, mixed-language prevention, refusal reduction, coexistence with other apps, access from other devices), see the [release notes](https://github.com/hiruhiru2005/sync-strata/releases/tag/v0.2.0).
+Additional settings (1M context, `--script-guard auto`, `--refusal-reduction`, GPU Vision, API sharing) are documented in [docs/SETTINGS.md](docs/SETTINGS.md) and the [v0.3.0 release notes](https://github.com/hiruhiru2005/sync-strata/releases/tag/v0.3.0).
 
 ## What happens at start and during chats
 
-- **Memory squeeze**: at start, and once each time you switch models, the app asks each app to return its working memory to Windows and gives it to the model (Windows; on by default). It does not close any app. The amount is shown in the start reason. Turn it off with the `ram_squeeze` setting (see also "Limitations and known issues" below).
-- **Chat saves**: the saved state (K/V) that lets a chat resume quickly is kept on the same drive as the models. The total is capped at the smaller of 20 GiB and 10% of the free space on that drive by default. When long chats make large saves, the cap is raised up to 6 times the largest save (at least 10 GiB of the drive is kept free). Beyond the cap, the oldest are deleted. Change the folder and the cap with the `sessions_dir` and `sessions_max_gib` settings.
-- **Web search**: the chat screen can search the web. The search engine, [RustXNG](https://github.com/RustXNG/RustXNG) (AGPL-3.0), is not in the release: the first time you search, it is downloaded from the GitLab page its developer publishes and checked against a fixed SHA-256. The dsh plug-in that connects it, [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng), is MIT.
+- **Memory squeeze**: on Windows, asks running apps to trim working sets to RAM on start/model switch (on by default; disable with `ram_squeeze`).
+- **Modern Standby (S0ix) keep-awake**: on Windows, v0.3.0 uses `ES_SYSTEM_REQUIRED` during generation and downloads to prevent unexpected sleep (opt out via `SYNC_PREVENT_SLEEP=0`).
+- **Chat saves**: K/V state cache is stored on the model drive (capped by default at the smaller of 20 GiB and 10% free space).
+- **Web search**: the chat screen can search the web using [RustXNG](https://github.com/RustXNG/RustXNG) (AGPL-3.0). It is not bundled in the release: on first search, a pinned release archive is downloaded from official GitHub Releases (`v1.0.0`) and verified against its SHA-256. The dsh plug-in [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng) is MIT.
 
 ## Update and uninstall
 
-- **Update**: "Update Sync-Strata" in the Start menu on Windows, "Update Sync-Strata" in the application menu on Linux (`~/.local/share/SyncStrata/update.sh` does the same). It replaces only the parts that changed and keeps the previous version ("Roll back Sync-Strata" returns to it). Close the app with "close everything" first. Installs of 0.1.x can be updated to 0.2.1 this way too (from 0.1.0-1115, download `update.cmd` from the release page and run it).
-- **Uninstall**: "Uninstall Sync-Strata" in the Start menu on Windows, or in the application menu on Linux (`~/.local/share/SyncStrata/uninstall.sh`). It asks whether to delete the models and your settings and chats (the default keeps them).
-
-Updates and uninstalls never delete models, settings or chats unless you say so.
+- **Update**: "Update Sync-Strata" in the Start / application menu (`~/.local/share/SyncStrata/update.sh` on Linux). Replaces only changed components and keeps the previous version (`rollback.cmd` / "Roll back Sync-Strata" restores it cleanly). Close the app with "close everything" first.
+- **Uninstall**: "Uninstall Sync-Strata" in the Start / application menu (`~/.local/share/SyncStrata/uninstall.sh`). Lets you choose whether to keep or remove models, settings, and chats.
 
 ## Benchmarks
 
-The table below shows 0.2.0 values measured on the author's PC (RTX 3080, Linux; speeds in tok/s). Comparisons with upstream Strata's quantizations and with 0.1.4 are in the [release notes](https://github.com/hiruhiru2005/sync-strata/releases/tag/v0.2.0).
+The table and charts below show v0.3.0 real-silicon measurements on **Windows 11, RTX 3080 12 GB + 32 GB DDR5 (CUDA 13)** (speeds in `tok/s`), along with RTX 5090, AMD Radeon R9700 / RX 9060 XT HIP, Vulkan, Intel Xe-LPG, and Ryzen 680M APU highlights. Full Linux RTX 3080 12 GB 3-round benchmarks and Balt rival comparison charts will be appended shortly after release.
+
+![3-Family 12-Model Quality Comparison (KL vs Size)](docs/v0.3.0/26-summary-quality-3families.png)
+
+![3-Family 12-Model Decode Speed Comparison (RTX 3080 Windows)](docs/v0.3.0/27-summary-speed-3families-3080.png)
+
+![AMD Radeon HIP, Vulkan & Low-Memory Real-Hardware Highlights](docs/v0.3.0/22-cross-backend-radeon-vulkan.png)
+
+<details>
+<summary>Detailed Benchmark Charts (15 charts: KL vs Size / Windows RTX 3080 / Linux RTX 5090)</summary>
+
+![Balt v2 KL vs Size](docs/v0.3.0/01-kl-size-balt.png)
+![Sync v2 KL vs Size](docs/v0.3.0/02-kl-size-flashnext.png)
+![Melc v2 KL vs Size](docs/v0.3.0/03-kl-size-qwen4.png)
+![Balt v2 Decode RTX 3080 Win](docs/v0.3.0/04-kl-decode-balt-3080-windows.png)
+![Balt v2 Decode RTX 5090 Linux](docs/v0.3.0/06-kl-decode-balt-5090-linux.png)
+![Sync v2 Decode RTX 3080 Win](docs/v0.3.0/07-kl-decode-flashnext-3080-windows.png)
+![Sync v2 Decode RTX 5090 Linux](docs/v0.3.0/09-kl-decode-flashnext-5090-linux.png)
+![Melc v2 Decode RTX 3080 Win](docs/v0.3.0/10-kl-decode-qwen4-3080-windows.png)
+![Melc v2 Decode RTX 5090 Linux](docs/v0.3.0/12-kl-decode-qwen4-5090-linux.png)
+![Balt v2 Prefill 32k RTX 3080 Win](docs/v0.3.0/13-kl-prefill32k-balt-3080-windows.png)
+![Balt v2 Prefill 32k RTX 5090 Linux](docs/v0.3.0/15-kl-prefill32k-balt-5090-linux.png)
+![Sync v2 Prefill 32k RTX 3080 Win](docs/v0.3.0/16-kl-prefill32k-flashnext-3080-windows.png)
+![Sync v2 Prefill 32k RTX 5090 Linux](docs/v0.3.0/18-kl-prefill32k-flashnext-5090-linux.png)
+![Melc v2 Prefill 32k RTX 3080 Win](docs/v0.3.0/19-kl-prefill32k-qwen4-3080-windows.png)
+![Melc v2 Prefill 32k RTX 5090 Linux](docs/v0.3.0/21-kl-prefill32k-qwen4-5090-linux.png)
+
+</details>
 
 | Model | KL | decode | prefill 4k | prefill 32k |
 |---|---:|---:|---:|---:|
-| Melc-L | 0.1457 | 248.3 | 4,005 | 4,198 |
-| Sync-XS | 0.2851 | 135.7 | 1,985 | 2,344 |
-| Sync-S | 0.2268 | 128.2 | 1,884 | 2,315 |
-| Sync-M | 0.1642 | 111.6 | 1,424 | 2,147 |
-| Sync-L | 0.1025 | 37.4 | 974 | 1,955 |
+| **Balt-v2-S** | 0.0886 | 234.8 | 2,691 | 3,718 |
+| **Balt-v2-M** *(32 GB rec.)* | 0.0400 | 191.4 | 2,115 | 3,572 |
+| **Balt-v2-L** | 0.0164 | 80.8 | 726 | 2,858 |
+| **Balt-v2-XL** | 0.0068 | 35.3 | 502 | 2,004 |
+| **Sync-v2-S** *(32 GB rec.)* | 0.2543 | 155.7 | 1,882 | 2,723 |
+| **Sync-v2-M** | 0.1719 | 101.5 | 1,415 | 2,738 |
+| **Sync-v2-L** | 0.1066 | 57.4† | 807† | 2,301† |
+| **Sync-v2-XL** | 0.0734 | 33.9 | 535 | 1,916 |
+| **Melc-v2-S** | 0.3428 | 370.7 | 4,650 | 5,739 |
+| **Melc-v2-M** | 0.2314 | 305.9 | 4,627 | 5,580 |
+| **Melc-v2-L** | 0.1426 | 302.1 | 5,196 | 5,751 |
+| **Melc-v2-XL** | 0.0962 | 242.5 | 3,763 | 5,368 |
 
-- Environment: Ryzen 7 7800X3D, 32 GB of RAM, RTX 3080 12 GB, Ubuntu 24.04.
-- Settings: R10 (tail skip 0, no layers skipped). STRATA_AUX_CPUS=auto (the 0.2.0 default on Linux).
-- Speed method: jbench. decode is the geometric mean of 10 items: five kinds of generation (English text, Japanese text, code, JSON, copying a text) at temperature 0 and 0.7. prefill is reading 4k and 32k tokens. Each value is the median of 3 runs (2 for Sync-M's prefill), by the engine's clock.
-- KL: the same text is given to the original model (Q8_0) and to each model, and the probabilities they give are compared (smaller is closer to the original). The Sync models (Qwen3.8-Flash-Next) were measured on 1,400 places in 8 areas, Melc-L (Qwen4-35B-A3B) on 320 places. The original models differ, so the KL of Melc-L and of the Sync models cannot be compared.
-- Values on an RTX 5090 (Linux) are in the release notes.
-- Speed depends a lot on the PC, especially the amount of RAM, the SSD and what else is running.
+- Protocol: `R10` (`tail_skip=0`), `--refusal-reduction off`, 3-round medians. Decode is the 10-case geometric mean (5 tasks × 2 temperatures); prefill is uncached 4k / 32k prompt ingestion.
+- KL measures next-token divergence against each family's teacher (`Balt v2`: BF16 320w, `Sync v2`: Q8_0 1,400w, `Melc v2`: Q8_0 320w); KL values cannot be compared across different base models.
+- †`Sync-v2-L` Win 3080 figure was measured with 16 GB free RAM (`68.8 tok/s` decode / `2,548` PF32k with 19.75 GB free RAM).
+- Other verified silicon highlights: Linux RTX 3060 Ti 8 GB (`Melc-v2-S` `182.3 tok/s`), AMD R9700 32 GB HIP (`Balt-v2-M` `122.4 tok/s`), AMD RX 9060 XT 16 GB HIP (`Balt-v2-M` 32k prefill `883 tok/s`, **3.50×** with C26), RTX 3080 Vulkan Option C1 (`Balt-v2-M` 4k prefill `490 tok/s`, **3.66×**).
 
 ## Limitations and known issues
 
-- The GPUs checked are the NVIDIA RTX 30/40 series and the RTX 5090 (Linux). RTX 20, GTX 16, the RTX 50 series on Windows, GTX 10, V100, Titan V and Radeon are not checked on real hardware (table above). Mac, Intel GPUs and integrated GPUs are not supported (only the integrated Radeon of Ryzen AI Max, i.e. Strix Halo such as the 8060S, is supported experimentally on both Windows and Linux). An integrated Radeon on Windows stops the GPU at the start of text generation. On a PC with both a discrete Radeon and an integrated Radeon, the discrete one is used.
-- The image-reading part is optional; to use it, download it from the app (about 1 GB). Images are read on the CPU by default. The first image takes a few seconds, because the image-reading part is started for it.
-- In long conversations, R10 can become much slower than R4 and R7 (we are still looking into this).
-- Since 0.2.1, the memory push-out only asks each app to return its working memory to Windows (rarely, Windows could stop after the earlier step that pushed other apps' memory out). If the app is slower than before on a PC with little RAM, set the user environment variable SYNC_RAM_SQUEEZE_STAGE2 to 1 (in Command Prompt: setx SYNC_RAM_SQUEEZE_STAGE2 1) and start the app again to go back to the previous push-out.
-- Apps that use a lot of GPU or memory bandwidth slow it down a lot (CPU contention is handled automatically). `sync doctor` shows which apps are using them.
-- Running on the GPU that also drives your display leaves less VRAM.
-- On Radeon (the HIP engine), a test on an unsupported integrated Radeon (Ryzen 7000 series) on Linux showed that GPU work can run out of order and corrupt replies (for example, all zeros). Until this is fixed, Sync-Strata turns on a setting that waits for each GPU step to finish (`AMD_SERIALIZE_KERNEL=2`) on Radeon on Linux by default; reading prompts can be a little slower. Whether this happens on discrete Radeon cards and Strix Halo is not checked.
-- On Radeon on Windows, users' RX 9070 XT and RX 9060 XT showed that the setting above stops at the first message, and that the RX 9000 series cannot start because GPU virtual memory (VMM) fails. From 0.1.2, Radeon on Windows uses `AMD_SERIALIZE_KERNEL=0`, `STRATA_HIP_VMM=0` and `STRATA_QL_DMA_GPUFLAG=0` by default (the author has no Radeon running Windows and has not tested this).
-- Do not use `STRATA_HIP_PROMPT_F16=1`, which the engine suggests on Radeon: with the Sync models it corrupts replies.
-- Part of the calibration text was made from the author's own chat logs (see "Calibration" below).
+- **Vision on Vulkan**: Image input (`strata-vision`) is not yet supported on the Vulkan backend (Vulkan systems automatically skip downloading `mmproj` files).
+- **`Sync-v2-XL` initial disk headroom**: Downloading and merging the 2-part split pack (`.part00` + `.part01`) before removing part files requires ~115 GiB of free space during first install.
+- **FITQ v2.0.0 compatibility**: v0.3.0 packs cannot be loaded by v0.2.x engines.
+- Heavy GPU or memory-bandwidth usage from other apps lowers speed (`sync doctor` helps diagnose).
+- Part of the calibration text was built from public datasets plus excerpts from the author's own chat logs (not distributed).
 
 ## Calibration
 
-The models were calibrated on public text (code, documentation, encyclopedia articles, several languages, agent traces) and on some text made from the author's own chat logs. The calibration text is not distributed.
+Models were calibrated on public text (code, documentation, encyclopedia articles, multilingual text, agent traces) and selected excerpts from the author's own chat logs. Calibration text is not distributed.
 
 ## Support (optional)
 
 Sync-Strata is free and will stay free. If you would like to support it, there is a donation page ([Ko-fi](https://ko-fi.com/hiruhiru2005)).
 
-- A donation is a thank-you only. You get nothing in return: no perks, no priority support, no feature promises.
-- Development and support are the same whether or not you donate.
-- Donations are meant for development and learning costs, but there is no promise on how they are used.
-- Donations are generally non-refundable.
-- Donating does not change the license terms of the app, the models or any component (including the Qwen Community License 1.0).
+- Donations are a thank-you only (no perks, priority support, or feature promises).
+- Development and support are identical regardless of donations.
+- Donations are generally non-refundable and do not alter any software or model license terms.
 
 ## Credits
 
-- [Strata](https://github.com/Niko1221/Strata) by Niko1221 and the Strata contributors (MIT): the engine and the app are a fork of it.
-- Web search uses [RustXNG](https://github.com/RustXNG/RustXNG) (AGPL-3.0). It is not in the release: the first time you search, a pinned file is downloaded from the GitLab page its developer publishes and checked against its SHA-256. The dsh plug-in that connects it, [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng), is MIT.
-- [agentionai](https://huggingface.co/agentionai): the Gyro format and kernels, and the Gyro-S weights (the shared parts are cut from them).
-- [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next): the original models, Qwen3.8-Flash-Next and [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B).
-- [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (Apache-2.0): the Qwen4-35B-A3B GGUF. The shared parts of Melc-L ([Melc-shared](https://huggingface.co/hiru2005/Melc-shared)) include two of its files as they are (the second file of UD-Q4_K_XL, and the image-reading part mmproj-BF16).
-- [dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) by DeepSeek (MIT): the chat app.
+- [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (MIT): engine and app foundation.
+- Web search uses [RustXNG](https://github.com/RustXNG/RustXNG) (AGPL-3.0), downloaded on first search from official GitHub Releases (`v1.0.0`) and checked against its pinned SHA-256 (thanks to `@rima-sayan` for PR #30). The dsh plug-in [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng) is MIT.
+- [Mistral AI](https://mistral.ai/) (Apache-2.0, Attribution: `2026 - Mistral`): base model `Mistral-5-Nano` for Balt v2.
+- [Qwen](https://huggingface.co/Qwen): base models `Qwen3.8-Flash-Next` (Sync v2) and `Qwen4-35B-A3B` (Melc v2).
+- [agentionai](https://huggingface.co/agentionai): Gyro format, kernels, and shared components.
+- [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (Apache-2.0): Qwen4-35B-A3B GGUF (PLE table & mmproj).
+- [dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) by DeepSeek (MIT): chat UI.
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT), [Project Maya](https://github.com/mw00/project-maya) (MIT), [Tauri](https://tauri.app/) (MIT / Apache-2.0), [Zen Kaku Gothic New](https://github.com/googlefonts/zen-kakugothic) (SIL OFL 1.1).
-- Every bundled part and its license: [LICENSES.md](LICENSES.md).
+- Community testers who ran hardware verification and provided RX 9060 XT testing & optimization feedback.
+- Full bundled dependency list and licenses: [LICENSES.md](LICENSES.md).
 
 ## License
 
-- Sync-Strata's code: [MIT](LICENSE), the same as upstream Strata.
-- The Sync models (Sync-XS, Sync-S, Sync-M, Sync-L and the shared parts): the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) of the original model. It requires the model name to be shown in commercial products with more than 100 million monthly active users or US$20 million monthly revenue, and a separate license from Qwen for commercial use in a Model-as-a-Service or AI work assistant (coding or office) business. Read the full text on the [Qwen3.8-Flash-Next page](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).
-- Melc-L and its shared parts (Melc-shared): Apache-2.0, the license of the original model [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). The Unsloth files in Melc-shared are also under Apache-2.0.
-- Bundled parts: their own licenses ([LICENSES.md](LICENSES.md)).
+- Sync-Strata code: [MIT](LICENSE).
+- **Balt v2** and `Balt-v2-shared`: **Apache-2.0** (Attribution: **`2026 - Mistral`**).
+- **Sync v2** (and legacy v1 Sync) and shared parts: [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next). Read the full license text on the [Qwen3.8-Flash-Next page](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).
+- **Melc v2** (and legacy Melc-L) and shared parts: **Apache-2.0** ([Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)).
+- Bundled components: their respective licenses ([LICENSES.md](LICENSES.md)).
