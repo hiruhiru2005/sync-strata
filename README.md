@@ -116,7 +116,7 @@ In the app: "Start settings", then "Context settings"; it shows "up to about N t
 
 - **Memory squeeze**: at start, and once each time you switch models, the app asks each app to return its working memory to Windows and gives it to the model (Windows; on by default). It does not close any app. The amount is shown in the start reason. Turn it off with the `ram_squeeze` setting (see also "Limitations and known issues" below).
 - **Chat saves**: the saved state (K/V) that lets a chat resume quickly is kept on the same drive as the models. The total is capped at the smaller of 20 GiB and 10% of the free space on that drive by default. When long chats make large saves, the cap is raised up to 6 times the largest save (at least 10 GiB of the drive is kept free). Beyond the cap, the oldest are deleted. Change the folder and the cap with the `sessions_dir` and `sessions_max_gib` settings.
-- **Web search**: the chat screen can search the web. The search engine, [RustXNG](https://github.com/sahenjp/RustXNG) (AGPL-3.0), is not in the release: the first time you search, it is downloaded from the GitLab page its developer publishes and checked against a fixed SHA-256. The dsh plug-in that connects it, [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng), is MIT.
+- **Web search**: the chat screen can search the web. The search engine, [RustXNG](https://github.com/RustXNG/RustXNG) (AGPL-3.0), is not in the release: the first time you search, it is downloaded from the GitLab page its developer publishes and checked against a fixed SHA-256. The dsh plug-in that connects it, [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng), is MIT.
 
 ## Update and uninstall
 
@@ -174,7 +174,7 @@ Sync-Strata is free and will stay free. If you would like to support it, there i
 ## Credits
 
 - [Strata](https://github.com/Niko1221/Strata) by Niko1221 and the Strata contributors (MIT): the engine and the app are a fork of it.
-- Web search uses [RustXNG](https://github.com/sahenjp/RustXNG) (AGPL-3.0). It is not in the release: the first time you search, a pinned file is downloaded from the GitLab page its developer publishes and checked against its SHA-256. The dsh plug-in that connects it, [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng), is MIT.
+- Web search uses [RustXNG](https://github.com/RustXNG/RustXNG) (AGPL-3.0). It is not in the release: the first time you search, a pinned file is downloaded from the GitLab page its developer publishes and checked against its SHA-256. The dsh plug-in that connects it, [dsh-rustxng](https://github.com/kgmkm/dsh-rustxng), is MIT.
 - [agentionai](https://huggingface.co/agentionai): the Gyro format and kernels, and the Gyro-S weights (the shared parts are cut from them).
 - [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next): the original models, Qwen3.8-Flash-Next and [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B).
 - [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (Apache-2.0): the Qwen4-35B-A3B GGUF. The shared parts of Melc-L ([Melc-shared](https://huggingface.co/hiru2005/Melc-shared)) include two of its files as they are (the second file of UD-Q4_K_XL, and the image-reading part mmproj-BF16).
