@@ -108,8 +108,8 @@ document.addEventListener("keydown", (e) => {
 });
 
 // A sheet with one text field. onSubmit(value) may throw: the message is shown under the field and the sheet stays.
-function openPrompt({ title, value = "", placeholder = "", okLabel = null, note = "", onSubmit }) {
-  const input = h("input", { class: "text-input", type: "text", value, placeholder, maxlength: 200, enterkeyhint: "done", autocomplete: "off" });
+function openPrompt({ title, value = "", placeholder = "", okLabel = null, note = "", extraAction = null, onSubmit }) {
+  const input = h("input", { class: "text-input", type: "text", value, placeholder, maxlength: 400, enterkeyhint: "done", autocomplete: "off" });
   const err = h("div", { class: "form-error bad hidden" });
   const ok = h("button", { class: "btn primary", type: "button" }, okLabel || tr("Save"));
   async function submit() {
@@ -128,10 +128,21 @@ function openPrompt({ title, value = "", placeholder = "", okLabel = null, note 
   }
   ok.addEventListener("click", submit);
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); submit(); } });
+  let fieldEl = input;
+  if (extraAction && typeof extraAction.onClick === "function") {
+    const xBtn = h("button", { class: "btn slim ghost browse-btn", type: "button" }, extraAction.label || tr("Browse…"));
+    xBtn.addEventListener("click", async () => {
+      if (xBtn.disabled) return;
+      xBtn.disabled = true;
+      try { await extraAction.onClick(input); } catch (e) { err.textContent = errorText(e); err.classList.remove("hidden"); }
+      finally { xBtn.disabled = false; }
+    });
+    fieldEl = h("div", { class: "input-row" }, input, xBtn);
+  }
   const s = openSheet([
     h("div", { class: "sheet-title" }, title),
     note ? h("div", { class: "sheet-note muted" }, note) : null,
-    input, err,
+    fieldEl, err,
     h("div", { class: "form-actions" }, h("button", { class: "btn ghost", type: "button", onclick: () => s.close() }, tr("Cancel")), ok),
   ]);
   setTimeout(() => { input.focus(); input.select(); }, 80);

@@ -1,4 +1,4 @@
-# Sync-Strata v0.3.0（Linux）の導入・更新・削除
+# Sync-Strata v0.3.1（Linux）の導入・更新・削除
 
 Sync-Strata は、自分の PC の GPU で動くローカルの LLM のアプリです。会話の画面（dsh）と FITQ v2.0.0 エンジンが一緒に入っています。
 
@@ -16,7 +16,7 @@ Sync-Strata は、自分の PC の GPU で動くローカルの LLM のアプリ
 
 ## 2. 導入（初回・修復・別の PC への導入は同じ手順）
 
-1. 落とした `SyncStrata-0.3.0-linux.zip` を展開する（例: `~/Downloads/SyncStrata-0.3.0-linux/`）。
+1. 落とした `SyncStrata-0.3.1-linux.zip` を展開する（例: `~/Downloads/SyncStrata-0.3.1-linux/`）。
 2. 端末でそのフォルダーに入り `./setup.sh`（実行できないときは `sh setup.sh`）。`./setup.sh --help` で使い方。
    - すでに入っている物を調べ、**足りない物・古い物・壊れた物だけ**を入れます。何度流しても同じ結果になります。
    - アプリは `~/.local/share/SyncStrata` に、設定と会話は `~/.config/SyncStrata` に入ります。別の場所にするときは `./setup.sh --app-dir ~/apps/SyncStrata`。

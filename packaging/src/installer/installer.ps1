@@ -33,6 +33,7 @@ param(
     [string]$MoveTo,        # engines: GPU 別のエンジンの部品の置き場を，このフォルダーに移す（12/19 P3b．記録 state.json の engines_dir）
     [string]$ShortcutDir,   # 試し用: アイコンをデスクトップとスタートメニューではなく，このフォルダーの下に作る
     [switch]$NoShortcuts,   # アイコンを作らない
+    [switch]$NoPath,        # ユーザー PATH へ app\launcher を登録しない（試し用など）
     [switch]$NoModelSearch, # モデルの置き場を探さない
     [switch]$Full,          # 入っている部品の全ファイルの sha256 を計り直す（既定は大きさか時刻が変わった物だけ）
     [switch]$Force,         # 12/13 #17 から使わない（戻した版も入れるのが既定．前の版の更新の道具が渡すので受ける）
@@ -1206,6 +1207,102 @@ function Set-Stubs {
     if ($made.Count) { Add-Result '作った' ('入口 {0}' -f ($made -join '，')) }
 }
 
+# ---------------------------------------------------------------- ユーザー PATH 登録（0.3.1 P1-2: sync コマンド）
+function Send-EnvChangeBroadcast {
+    try {
+        if (-not ('SyncStrata.NativeEnv' -as [type])) {
+            Add-Type -Namespace SyncStrata -Name NativeEnv -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeoutW(
+    System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
+'@ -ErrorAction Stop | Out-Null
+        }
+        $res = [UIntPtr]::Zero
+        [void][SyncStrata.NativeEnv]::SendMessageTimeoutW([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 2000, [ref]$res)
+    } catch { }
+}
+
+function Set-UserPath {
+    $launcherDir = [IO.Path]::GetFullPath((Join-Path $AppBin 'launcher')).TrimEnd('\')
+    $syncCmd = Join-Path $launcherDir 'sync.cmd'
+    if (-not (Test-Path -LiteralPath $launcherDir)) { return }
+    if ($NoPath) {
+        Add-Result '飛ばした' ("ユーザー PATH への登録（-NoPath 指定．コマンド実行はフルパス: `"$syncCmd`"）")
+        return
+    }
+    try {
+        $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if ($null -eq $regKey) { $regKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
+        try {
+            $raw = [string]$regKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            if ($regKey.GetValueNames() -contains 'Path') {
+                try { $kind = $regKey.GetValueKind('Path') } catch { $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+            }
+            $parts = @($raw -split ';' | Where-Object { $_ -and $_.Trim() -ne '' })
+            $normTarget = $launcherDir.ToLowerInvariant()
+            $exists = $false
+            foreach ($p in $parts) {
+                $exp = [Environment]::ExpandEnvironmentVariables($p.Trim()).TrimEnd('\').ToLowerInvariant()
+                if ($exp -eq $normTarget) { $exists = $true; break }
+            }
+            if (-not $exists) {
+                $newParts = @($parts) + @($launcherDir)
+                $newVal = ($newParts -join ';')
+                if ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString -and $newVal.Contains('%')) {
+                    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+                }
+                $regKey.SetValue('Path', $newVal, $kind)
+                Send-EnvChangeBroadcast
+                Set-Prop $State 'path_entry' $launcherDir
+                Add-Result '登録した' ("ユーザー PATH に追加: $launcherDir（新しいコマンドプロンプト / PowerShell を開き直すと sync が使えます。今すぐ使う場合はフルパス: `"$syncCmd`"）")
+            } else {
+                Set-Prop $State 'path_entry' $launcherDir
+                Add-Result '確認' ("ユーザー PATH 登録済み: $launcherDir（新しいコマンドプロンプト / PowerShell を開き直すと sync が使えます。今すぐ使う場合はフルパス: `"$syncCmd`"）")
+            }
+        } finally {
+            $regKey.Close()
+        }
+    } catch {
+        Add-Result '注意' ("ユーザー PATH への登録を飛ばしました（$($_.Exception.Message)）。sync を使う場合はフルパスで実行してください: `"$syncCmd`"")
+    }
+}
+
+function Remove-UserPath {
+    $entry = [string](Get-Prop $State 'path_entry' '')
+    if (-not $entry) { $entry = Join-Path $AppBin 'launcher' }
+    if (-not $entry) { return }
+    try {
+        $normTarget = [IO.Path]::GetFullPath($entry).TrimEnd('\').ToLowerInvariant()
+        $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if ($null -eq $regKey) { return }
+        try {
+            if (-not ($regKey.GetValueNames() -contains 'Path')) { return }
+            $raw = [string]$regKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            try { $kind = $regKey.GetValueKind('Path') } catch { }
+            $parts = @($raw -split ';' | Where-Object { $_ -and $_.Trim() -ne '' })
+            $kept = @()
+            $removed = $false
+            foreach ($p in $parts) {
+                $exp = [Environment]::ExpandEnvironmentVariables($p.Trim()).TrimEnd('\').ToLowerInvariant()
+                if ($exp -eq $normTarget) { $removed = $true; continue }
+                $kept += $p
+            }
+            if ($removed) {
+                $regKey.SetValue('Path', ($kept -join ';'), $kind)
+                Send-EnvChangeBroadcast
+                Add-Result '消した' "ユーザー PATH から削除: $entry"
+            }
+        } finally {
+            $regKey.Close()
+        }
+    } catch {
+        Add-Result '注意' ("ユーザー PATH の片づけを飛ばしました: $($_.Exception.Message)")
+    }
+}
+
 function Clear-RollbackArtifacts([string]$targetRelease) {
     # 12/30 (P0-3): Strip legacy persistent dsh-pwsh-pool block from cordis.patch.yml so v0.2.x never sees disabled pwsh-sandbox / missing plugin.
     try {
@@ -1318,6 +1415,7 @@ try {
                 if (-not $script:ExitCode) { $State.release = [string]$feed.m.release; [void]$State.PSObject.Properties.Remove('rolled_back'); Save-Manifest $feed }     # 12/01: 途中で失敗した回は，版の名前を新しくしない．12/13 #17: 入れ直したら「戻した版」の印も消す
                 if ($script:ExitCode -ne 7) {
                     Set-Stubs
+                    Set-UserPath
                     $State.feed = Get-Prop $feed.m 'update_feed' ''
                     if (-not $NoShortcuts) { Set-Shortcuts $feed.m }
                     New-Item -ItemType Directory -Force $SyncHome | Out-Null
@@ -1516,6 +1614,7 @@ try {
             if ($mvj -and $mvj.dest) { Add-Result '注意' ('データの置き場の移動が途中でした．新しい置き場に写しかけが残っています（消していません）: {0}' -f $mvj.dest) }
             foreach ($l in @($State.shortcuts)) { if ($l -and (Test-Path -LiteralPath $l)) { Remove-Item -LiteralPath $l -Force } }
             Add-Result '消した' ('アイコン {0} 個' -f @($State.shortcuts).Count)
+            Remove-UserPath
             foreach ($d in (Get-ShortcutDirs).Values) {
                 if ((Split-Path -Leaf $d) -eq 'Sync-Strata' -and (Test-Path -LiteralPath $d) -and -not (Get-ChildItem -LiteralPath $d -Force)) { Remove-Item -LiteralPath $d -Force }
             }

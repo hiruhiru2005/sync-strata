@@ -3,7 +3,7 @@
 
   sync              （引数なし．sync.cmd のダブルクリック）番号で選ぶ: 始める（品質・速度）／API だけ／止める／状態／調べ
   sync up   [--gui|--no-gui|--api-only] [--open] [--json] [--preset speed|quality] [--model auto|<id>] [--ram-max-gib N]
-            [--vram-reserve-mib N] [--context N] [--port 8080] [--host 127.0.0.1]
+            [--vram-reserve-mib N] [--context N] [--gpu-device auto|cuda:N|hip:N|vulkan:N] [--port 8080] [--host 127.0.0.1]
             [--api-key KEY] [--engine EXE] [--env K=V ...] [--dry]
                     設定ファイル → 引数の順で決め（auto は PC を調べる），エンジンと dsh を起こす．窓は --open のときだけ開く．--api-only は API だけ．
                     --no-gui は dsh は起こすが画面は開かない（スマホから使う人向け）．何も付けなければ GUI まで開く．
@@ -194,9 +194,16 @@ def cmd_doctor(argv):
         print(" × " + sync_env.text(it, sync_i18n.lang()))
     for it in ev["warnings"] + ev["notes"]:
         print(" ・" + sync_env.text(it, sync_i18n.lang()))
+    # 0.3.1 P0-1: Prominent Windows HAGS OFF check in `sync doctor` for CUDA PCs
+    if wintune.IS_WIN and ev["gpu"].get("vendor") == "nvidia" and d.get("hags_mode") is not None and d.get("hags_mode") != 2:
+        for _hl in wintune.hags_warning_lines(d.get("hags_mode"), lang=sync_i18n.lang()):
+            print(" ！" + _hl)
     for x in d["advice"]:
         if ev["gpu"].get("vendor") == "amd" and (x.startswith("Sync-M は") or x.startswith("ただし，")):
             continue    # 11/26（レビュー #15）: VRAM の席を 0 とみた pack の見立ては出さない（勧める pack は起動と同じ決め方で上に出した）
+        if wintune.IS_WIN and ev["gpu"].get("vendor") == "nvidia" and d.get("hags_mode") is not None and d.get("hags_mode") != 2:
+            if "HAGS" in x or "GPU スケジューリング" in x or "Hardware-Accelerated GPU Scheduling" in x:
+                continue    # Avoid duplicate printing (already highlighted with `！` above)
         print(" ・" + x)
     try:     # 0.2.2 段 2 の安全版（12/18 総点検の F4）: 前の起動で段 2 を途中で止めた印があれば，その事と戻し方を出す
         _off = L.ramsqueeze.stage2_off_path(L.ROOT) if hasattr(L.ramsqueeze, "stage2_off_path") else None
@@ -287,20 +294,21 @@ def _move_lock(what, js=False):
 
 
 def cmd_down(argv):
-    """down [--engine|--dsh|--all]（既定 --all）．dsh は自分で起こした物だけ止める（この PC の常駐の dsh には触れない）"""
+    """down [--engine|--dsh|--all] [--fast|--force] [--json]（既定 --all）．dsh は自分で起こした物だけ止める（この PC の常駐の dsh には触れない）"""
     # 11/25 0.1.5（不具合の直し．エンジン 2）: 知らない引数は読み捨てずに断り，何も止めない（前は `down --help` が既定の
-    # --all で日常を止めた）．画面・中継・更新が渡すのは --engine・--all だけ
-    bad = [a for a in argv if a not in ("--engine", "--dsh", "--all", "--json")]
+    # --all で日常を止めた）．画面・中継・更新が渡すのは --engine・--all だけ（0.3.1 P1-9: --fast / --force を追加）
+    bad = [a for a in argv if a not in ("--engine", "--dsh", "--all", "--fast", "--force", "--json")]
     if bad:
         print(("sync down: unknown option " if sync_i18n.use_en() else "sync down の知らない引数: ") + " ".join(bad)
               + (" (nothing was stopped)" if sync_i18n.use_en() else "（何も止めていません）"), file=sys.stderr)
         _usage()
         return 2
     what = "engine" if "--engine" in argv else "dsh" if "--dsh" in argv else "all"
+    fast = ("--fast" in argv) or ("--force" in argv)
     s = _settings()
     out = {"engine": None, "dsh": None}
     if what in ("engine", "all"):
-        code = L.stop_engine(s["api_port"])
+        code = L.stop_engine(s["api_port"], fast=fast)
         out["engine"] = "stopped" if code == 0 else f"failed ({code})"
         print("エンジンを止めました．" if code == 0 else f"エンジンを止められませんでした（{code}）", file=sys.stderr if "--json" in argv else sys.stdout)
     if what in ("dsh", "all"):
@@ -462,7 +470,7 @@ def main():
 
 
 EN_USAGE = """sync up [--gui|--no-gui|--api-only] [--open] [--json] [--preset speed|quality] [--model auto|<id>] [--ram-max-gib N] [--vram-reserve-mib N]
-        [--context N] [--port 8080] [--host 127.0.0.1] [--api-key KEY] [--dry]     start the engine (and dsh); auto settings from this PC
+        [--context N] [--gpu-device auto|cuda:N|hip:N|vulkan:N] [--port 8080] [--host 127.0.0.1] [--api-key KEY] [--dry]     start the engine (and dsh); auto settings from this PC
 sync down [--engine|--dsh|--all]    stop        sync status [--json]    running? model, recent speed
 sync settings get|set <name> <value|auto>       sync gui-url    sync api    how to connect other tools    sync doctor    PC check and advice
 sync update check [--json] [--local]     look for a new version (downloads nothing)     sync update apply    close, update, start again

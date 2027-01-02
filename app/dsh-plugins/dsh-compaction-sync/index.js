@@ -44,11 +44,12 @@
 //     its usage baseline is left alone (the real count plus a small estimate since; fix 2's margin covers that estimate).
 import { createRequire } from "node:module";
 import { realpathSync, appendFileSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-/** Import a package of the running dsh: from this file's place first (app/dsh/plugins/<this>/ -> app/dsh/node_modules), then
- *  from dsh's own entry point (a copy of this folder elsewhere, as dsh-rustxng does). */
+/** Import a package of the running dsh: from this file's place first (app/dsh/plugins/<this>/ -> app/dsh/node_modules),
+ *  then from dsh's own entry point, SYNC_DSH_ROOT, or sibling app/dsh/package.json (when shipped in app/pack/plugins/). */
 async function importHost(specifier) {
   try {
     return await import(specifier);
@@ -58,6 +59,12 @@ async function importHost(specifier) {
       bases.push(process.argv[1]);
       try { bases.push(realpathSync(process.argv[1])); } catch { /* no real path */ }
     }
+    if (typeof process.env.SYNC_DSH_ROOT === "string" && process.env.SYNC_DSH_ROOT !== "") {
+      bases.push(join(process.env.SYNC_DSH_ROOT, "package.json"));
+    }
+    const here = fileURLToPath(import.meta.url);
+    bases.push(join(here, "..", "..", "..", "package.json"));
+    bases.push(join(here, "..", "..", "..", "..", "dsh", "package.json"));
     for (const base of bases) {
       try {
         const resolved = createRequire(pathToFileURL(base)).resolve(specifier);
@@ -653,11 +660,31 @@ export default class SyncCompactionEngine extends Base {
     // 11/27: one line at start, so a log tells that this plugin (not dsh's own compaction) runs (the launcher's check reads it too)
     ctx.logger?.info?.(`compaction-sync: started (replay ${options.replay})`);
   }
-  /** The trigger is remembered while the base class compacts, so summarize() knows a context overflow. */
+  /** The trigger is remembered while the base class compacts, so summarize() knows a context overflow.
+   *  0.3.1 (P1-7): On `pressure` compaction, hide `toolResultPruner` from Base.compactIfNeeded() so past tool
+   *  results are never rewritten in-place (which invalidates the local KV prefix cache and skips LLM summarization).
+   *  `context-overflow` recovery keeps the base class's pruner fallback intact. */
   async compactIfNeeded(agent, trigger, signal) {
     this._syncTriggers.set(agent, trigger);
     try {
-      const result = await super.compactIfNeeded(agent, trigger, signal);
+      let result;
+      if (trigger === "pressure" && this.ctx && typeof this.ctx.get === "function") {
+        const origCtx = this.ctx;
+        const noPrunerCtx = new Proxy(origCtx, {
+          get(target, prop) {
+            if (prop === "get") {
+              return (key, ...rest) => (key === "toolResultPruner" ? undefined : target.get(key, ...rest));
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const shadow = Object.create(this);
+        Object.defineProperty(shadow, "ctx", { value: noPrunerCtx, configurable: true, writable: true });
+        result = await Base.prototype.compactIfNeeded.call(shadow, agent, trigger, signal);
+      } else {
+        result = await super.compactIfNeeded(agent, trigger, signal);
+      }
       if (result !== null || trigger !== "pressure" || signal?.aborted) return result;
       // D (11/30): dsh found nothing to do; when its meter is not on the engine's usage, price the conversation the safe way
       const p = await safePressure(this, agent, signal);

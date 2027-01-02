@@ -625,23 +625,67 @@ function openRunningSheet(go, cands, probe) {
     sheetItem("power", tr("Start / stop Strata"), () => { sh.close(true); openStrataSheet(); })]);
 }
 
-// 0.2.0（11/27 本人の頼み ③）: the pill always opens one sheet: the chats that run or wait their turn - a parent with a running
-// subagent too (before, a parent with a running subagent was left out of the list), its subagents under it - each row opens its chat;
-// below them, the button to the Strata sheet (start / stop, the models).  Which chat Strata works for and which wait come from the
-// relay (st.chat, st.waiting); an older relay leaves them out and the rows say "running".
+// 0.3.1 P2-7: live proxy active/queued inspection & force-cancel helper (also cancels dsh session turns)
+const ProxyControl = (() => {
+  async function active() {
+    try {
+      const r = await fetch("/m/api/proxy/active", { credentials: "same-origin", cache: "no-store" });
+      const b = await r.json().catch(() => null);
+      return r.ok && b && b.ok ? { active: b.active || [], queued: b.queued || [] } : { active: [], queued: [] };
+    } catch { return { active: [], queued: [] }; }
+  }
+  async function cancel(payload) {
+    let r;
+    try {
+      r = await fetch("/m/api/proxy/cancel", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-dsh-mobile": "1" },
+        credentials: "same-origin",
+        cache: "no-store",
+        body: JSON.stringify(payload || {}),
+      });
+    } catch {
+      throw new Error(tr("Cannot reach the PC"));
+    }
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok || !b.ok) throw new Error(b.error || tr("Failed (HTTP {0})", [r.status]));
+    return b;
+  }
+  async function forceStopChat(chatId, reqId = null) {
+    const tasks = [];
+    if (reqId || chatId) tasks.push(cancel(reqId ? { id: reqId, ...(chatId ? { chat: chatId } : {}) } : { chat: chatId }).catch(() => null));
+    if (chatId && typeof Api !== "undefined" && Api.cancel) tasks.push(Api.cancel(chatId).catch(() => null));
+    await Promise.all(tasks);
+  }
+  async function forceStopAll() {
+    const runningIds = Store.runningAll().map((s) => s.sessionId);
+    const tasks = [cancel({ all: true, chats: runningIds }).catch(() => null)];
+    if (typeof Api !== "undefined" && Api.cancel) {
+      for (const sid of runningIds) tasks.push(Api.cancel(sid).catch(() => null));
+    }
+    await Promise.all(tasks);
+  }
+  return { active, cancel, forceStopChat, forceStopAll };
+})();
+
+// 0.2.0（11/27 本人の頼み ③）+ 0.3.1 P2-7: status sheet shows running/queued sessions & proxy requests with individual and bulk force-stop.
 function openStatusSheet(go) {
-  // 11/27 (the real check's photo 34): the sheet follows Strata's state while it is open (before, its texts were those of the moment it
-  // opened, and said "書き込み中" after the pill had gone back to "待機").  The rows are made again only when which chats are listed, their
-  // order, depth or names change; otherwise only each row's state text is set, so a tap on a row is not lost to a redraw every second.
   const box = h("div", { class: "status-rows" });
+  const forceBar = h("div", { class: "proxy-force-bar hidden" });
   let lastKey = null;
-  let spans = new Map();          // sessionId -> the row's state span
-  // 12/02: the state of a row now (the running chat's numbers move every frame: StageLive)
+  let spans = new Map();
+  let proxySnap = { active: [], queued: [] };
+  let closed = false;
+  let pollTimer = null;
   const stateNow = (id) => {
     const st = Store.S.strata || {};
     const waiting = Array.isArray(st.waiting) ? st.waiting : [];
     return id === st.chat ? stageText(st) || tr("Running") : waiting.includes(id) ? tr("Waiting its turn") : tr("Running");
   };
+  async function refreshProxy() {
+    proxySnap = await ProxyControl.active();
+    if (!closed) build();
+  }
   const build = () => {
     const st = Store.S.strata || {};
     const waiting = Array.isArray(st.waiting) ? st.waiting : [];
@@ -670,8 +714,41 @@ function openStatusSheet(go) {
       for (const c of (kids.get(s.sessionId) || []).slice().sort((a, b) => rankOf(a) - rankOf(b))) walk(c, d + 1);
     };
     for (const r of all.filter((s) => !(s.parentSessionId && ids.has(s.parentSessionId))).sort((a, b) => rankOf(a) - rankOf(b))) walk(r, 0);
+
+    const pReqs = [...(proxySnap.active || []), ...(proxySnap.queued || [])];
+    const reqByChat = new Map();
+    const orphanReqs = [];
+    for (const rq of pReqs) {
+      if (rq.chat && seen.has(rq.chat) && !reqByChat.has(rq.chat)) reqByChat.set(rq.chat, rq);
+      else if (!rq.chat || !seen.has(rq.chat)) orphanReqs.push(rq);
+    }
+    const totalActiveQueued = pReqs.length || order.length;
+    forceBar.classList.toggle("hidden", totalActiveQueued === 0);
+    if (totalActiveQueued > 0) {
+      forceBar.replaceChildren(
+        h("span", { class: "muted small" }, tr("Running / Queued ({0})", [totalActiveQueued])),
+        h("button", {
+          class: "btn slim danger", type: "button",
+          onclick: async () => {
+            const ok = await confirmSheet({
+              title: tr("Force stop all running tasks?"),
+              message: tr("All active and queued requests (including subagents) will be cancelled immediately."),
+              okLabel: tr("Force stop all"), danger: true,
+            });
+            if (!ok) return;
+            await ProxyControl.forceStopAll();
+            toast(tr("Cancelled all active and queued tasks"));
+            refreshProxy();
+          },
+        }, tr("Force stop all")),
+      );
+    }
+
     const stop = stopText(st.last_stop);
-    const key = JSON.stringify([order.map((o) => [o.s.sessionId, o.d, o.name]), stop]);
+    const lowDiskFloor = st.ssd_save_paused_low_disk
+      ? Math.max(1, Math.round(((st.ssd_save_paused_info && st.ssd_save_paused_info.floor_bytes) || (10 * 2 ** 30)) / (2 ** 30)))
+      : 0;
+    const key = JSON.stringify([order.map((o) => [o.s.sessionId, o.d, o.name]), orphanReqs.map((q) => [q.id, q.state, q.kind]), stop, lowDiskFloor]);
     if (key !== lastKey) {
       lastKey = key;
       spans = new Map();
@@ -679,14 +756,42 @@ function openStatusSheet(go) {
         const span = h("span", { class: "run-pick-state" });
         spans.set(s.sessionId, span);
         StageLive.bind(span, () => stateNow(s.sessionId));
-        return h("button", { class: `sheet-item with-icon run-pick${d ? ` run-pick-d${Math.min(d, 3)}` : ""}`, type: "button",
-          onclick: () => { sh.close(true); go(Store.routeOf(s.sessionId)); } },
-          icon(child ? "tool" : "code"),
-          h("span", { class: "run-pick-text" }, h("span", { class: "run-pick-name" }, name)),
-          span);
+        const rq = reqByChat.get(s.sessionId);
+        return h("div", { class: `run-pick-wrap${d ? ` run-pick-d${Math.min(d, 3)}` : ""}` },
+          h("button", { class: "sheet-item with-icon run-pick grow", type: "button",
+            onclick: () => { sh.close(true); go(Store.routeOf(s.sessionId)); } },
+            icon(child ? "tool" : "code"),
+            h("span", { class: "run-pick-text" }, h("span", { class: "run-pick-name" }, name)),
+            span),
+          h("button", {
+            class: "btn slim danger-outline run-pick-stop", type: "button", "aria-label": tr("Force stop"),
+            onclick: async (e) => {
+              e.stopPropagation();
+              await ProxyControl.forceStopChat(s.sessionId, rq ? rq.id : null);
+              toast(tr("Stopped “{0}”", [name]));
+              refreshProxy();
+            },
+          }, tr("Stop")));
       });
+      for (const rq of orphanReqs) {
+        rows.push(h("div", { class: "run-pick-wrap" },
+          h("div", { class: "sheet-item with-icon run-pick grow" },
+            icon("tool"),
+            h("span", { class: "run-pick-text" }, h("span", { class: "run-pick-name" }, rq.chat ? rq.chat.slice(-8) : `#${rq.id} (${rq.kind})`)),
+            h("span", { class: `run-pick-state${rq.state === "running" ? " on" : ""}` }, rq.state === "running" ? tr("Running") : tr("Waiting its turn"))),
+          h("button", {
+            class: "btn slim danger-outline run-pick-stop", type: "button",
+            onclick: async (e) => {
+              e.stopPropagation();
+              await ProxyControl.forceStopChat(rq.chat || null, rq.id);
+              toast(tr("Cancelled request #{0}", [rq.id]));
+              refreshProxy();
+            },
+          }, tr("Stop"))));
+      }
       box.replaceChildren(...(rows.length ? rows : [h("div", { class: "sheet-note muted" }, tr("No sessions are running"))]),
-        ...(stop ? [h("div", { class: "sheet-note stop-note" }, tr("Stop since this start: {0}", [stop]))] : []));
+        ...(stop ? [h("div", { class: "sheet-note stop-note" }, tr("Stop since this start: {0}", [stop]))] : []),
+        ...(lowDiskFloor ? [h("div", { class: "sheet-note fit-warn" }, tr("Session cache saving is paused because free disk space is under {0} GiB.", [lowDiskFloor]))] : []));
     }
     for (const [id, span] of spans) {
       const t = stateOf(id);
@@ -695,9 +800,12 @@ function openStatusSheet(go) {
     }
   };
   const off = Store.on((topic) => { if (topic === "strata" || topic === "sessions") build(); });
-  const sh = openSheet([h("div", { class: "sheet-title" }, tr("Running sessions")), box,
-    sheetItem("power", tr("Start / stop Strata"), () => { sh.close(true); openStrataSheet(); })], { onClose: () => off() });
+  const sh = openSheet([h("div", { class: "sheet-title" }, tr("Running sessions")), forceBar, box,
+    sheetItem("power", tr("Start / stop Strata"), () => { sh.close(true); openStrataSheet(); })],
+    { onClose: () => { closed = true; clearInterval(pollTimer); off(); } });
   build();
+  refreshProxy();
+  pollTimer = setInterval(refreshProxy, 1500);
 }
 
 // 0.2.0（11/27 P5，本人 OK 17:0x）: why the engine last stopped itself since the launcher's last start (/m/strata's last_stop, from the
@@ -1267,7 +1375,18 @@ const ModelFamilies = (() => {
     return { id: pick.m.id, model: pick.m, fits: pick.fit.fits, fit: pick.fit };
   }
 
-  return { RAM_TIERS, ramTierMin, specOf, fitInfo, inferTier, tierRank, inferFamilyId, classify, recommendInFamily };
+  // 0.3.1 P2-4: show upgrade banner iff user has >=1 v1 legacy model installed and 0 v2 models installed (and not dismissed)
+  function shouldShowV2UpgradeBanner(modelsList, dismissed = false) {
+    if (dismissed || !modelsList || !Array.isArray(modelsList.models)) return false;
+    const ms = modelsList.models.filter((m) => m && !m.pending);
+    const hasV2InCatalog = ms.some((m) => !m.legacy);
+    if (!hasV2InCatalog) return false;
+    const v1Installed = ms.some((m) => !!m.legacy && m.local && m.local.complete);
+    const v2Installed = ms.some((m) => !m.legacy && m.local && m.local.complete);
+    return v1Installed && !v2Installed;
+  }
+
+  return { RAM_TIERS, ramTierMin, specOf, fitInfo, inferTier, tierRank, inferFamilyId, classify, recommendInFamily, shouldShowV2UpgradeBanner };
 })();
 
 function openStrataSheet(opts) {
@@ -1323,8 +1442,8 @@ function openStrataSheet(opts) {
     redraw();
     try {
       const r = await removeFetch("POST", `${rmvQuery()}&expect=${encodeURIComponent(going.join(","))}` + (keep.length ? `&keep=${encodeURIComponent(keep.join(","))}` : ""));
-      if (r.kind === "changed" && r.plan && rmv === mine) {   // something changed while the panel was open: nothing was removed; show the new plan
-        toast(tr("The contents changed. Please check again."));
+      if ((r.kind === "changed" || r.kind === "blocked") && r.plan && rmv === mine) {   // something changed or blocked: show updated plan & blockers
+        toast(r.error || (r.kind === "blocked" ? tr("Cannot be deleted now") : tr("The contents changed. Please check again.")));
         rmv.plan = r.plan;
         rmv.busy = false;
         await loadModels();
@@ -1424,9 +1543,10 @@ function openStrataSheet(opts) {
     if (m.running) tags.push(h("span", { class: "mini model-tag" }, tr("Running")));
     const lines = desc ? [h("div", { class: "msel-note" }, desc)] : [];
     const loc = m.local;
+    const onDiskBytes = (loc.have_bytes || 0) + (loc.partial_bytes || 0) + (loc.junk_bytes || 0);
     let have = loc.complete
       ? tr("Downloaded · {0}", [fmtGiB(loc.total_bytes)]) + (loc.verified ? tr(" · files checked") : "")
-      : loc.have_bytes + loc.partial_bytes > 0 ? tr("Partly downloaded · {0} of {1}", [fmtGiB(loc.have_bytes + loc.partial_bytes), fmtGiB(loc.total_bytes)])
+      : onDiskBytes > 0 ? tr("Partly downloaded · {0} of {1}", [fmtGiB(onDiskBytes), fmtGiB(loc.total_bytes)])
         : tr("Not downloaded · {0}", [fmtGiB(loc.total_bytes)]);
     lines.push(h("div", { class: "msel-note" }, have));
     lines.push(h("div", { class: `msel-note${m.fits ? "" : " fit-warn"}` }, m.fits
@@ -1491,8 +1611,8 @@ function openStrataSheet(opts) {
         }
         if (!loc.verified && !m.running) acts.push(h("button", { class: "btn slim ghost", type: "button", disabled: busyOther, onclick: act(() => modelsPost("verify", m.id)) }, tr("Check the files")));
       }
-      // 12/19 (0.3.0 P2c): something of this model is on the PC and it does not run: it can be removed (the panel opens in this row)
-      if (canRemove(L) && !m.running && loc.have_bytes + loc.partial_bytes > 0 && !(rmv && rmv.key === m.id)) {
+      // 12/19 (0.3.0 P2c) + 0.3.1 P1-3: anything of this model on disk (including partial/junk/truncated files) is deletable when not running
+      if (canRemove(L) && !m.running && onDiskBytes > 0 && !(rmv && rmv.key === m.id)) {
         acts.push(h("button", { class: "btn slim ghost", type: "button", onclick: (e) => { e.stopPropagation(); openRemove({ id: m.id }); } }, tr("Delete from this PC")));
       }
     }
@@ -1541,7 +1661,7 @@ function openStrataSheet(opts) {
     }
     const key = JSON.stringify([sel, [...openGroups].sort(), legacyOpen, rmv && rmv.key, rmv && rmv.busy, !!(rmv && rmv.plan), rmv && rmv.error,
       Spec.v && Spec.v.recommended_r, Spec.v && Spec.v.recommended_r_melc, L.active, L.ram_gib, L.vram_gib, L.running, canRemove(L), L.unused,
-      L.models.map((m) => [m.id, m.local.complete, m.local.verified, m.local.have_bytes + m.local.partial_bytes > 0,
+      L.models.map((m) => [m.id, m.local.complete, m.local.verified, (m.local.have_bytes || 0) + (m.local.partial_bytes || 0) + (m.local.junk_bytes || 0) > 0,
         m.download && m.download.state, m.download && m.download.mode, m.download && m.download.error, m.running, m.recommended, m.fits, m.short, m.shared_missing,
         m.shared_pending, m.shared_bytes]), (L.queue || []).map((q) => [q.id, q.active]),
       (L.shared || []).map((x) => [x.id, x.local.complete, x.download && x.download.state, x.download && x.download.error])]);
@@ -1746,6 +1866,10 @@ function openStrataSheet(opts) {
       : tr("Starting takes 1–2 minutes, and the PC is slow meanwhile.");
     if (L && L.vision_available === false && L.backend === "vulkan") {
       note.textContent += `\n${tr("Image reading is not available with the Vulkan backend on this PC (text chat works normally).")}`;
+    }
+    if (st && st.ssd_save_paused_low_disk) {
+      const floorGiB = Math.max(1, Math.round(((st.ssd_save_paused_info && st.ssd_save_paused_info.floor_bytes) || (10 * 2 ** 30)) / (2 ** 30)));
+      note.textContent += `\n${tr("Session cache saving is paused because free disk space is under {0} GiB.", [floorGiB])}`;
     }
     if (m && !m.local.complete) note.textContent += tr(" {0} is not downloaded.", [m.name]);
     if (m && m.short === "ram" && m.fits_ram_gib) note.textContent += `

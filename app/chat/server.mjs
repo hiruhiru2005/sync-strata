@@ -397,7 +397,12 @@ async function pollStrata() {
       stage_tok_s: chat ? live.stage_tok_s ?? null : null, stage_s: chat ? live.stage_s ?? null : null,
       read_pct: chat ? live.read_pct ?? null : null, placement: placementOf(m.placement),   // 11/27 (engine 2): 12
       // 12/15 (draft-cvec-cache-1215 (b), engine 3): the proxy's "the chat in flight is read again from the start" ({why, tokens, images})
-      reread: chat && cur && cur.reread && typeof cur.reread === "object" ? cur.reread : null });
+      reread: chat && cur && cur.reread && typeof cur.reread === "object" ? cur.reread : null,
+      // 0.3.1 P1-8 & P2-7: surface low-disk SSD cache pause flag & live proxy counts to Web UI
+      ssd_save_paused_low_disk: !!(cur && cur.ssd_save_paused_low_disk),
+      ssd_save_paused_info: cur && cur.ssd_save_paused_info && typeof cur.ssd_save_paused_info === "object" ? cur.ssd_save_paused_info : null,
+      active_count: cur && Number.isFinite(Number(cur.active_count)) ? Number(cur.active_count) : 0,
+      queued_count: cur && Number.isFinite(Number(cur.queued_count)) ? Number(cur.queued_count) : 0 });
     Object.assign(snapshot, noteLive(live, chat));   // 12/26: the same fields by the newest look (and tok_mean)
     // 0.2.2 #16 part 3 (12/16 engine 3; the author's decision 10:0x, agreed with engine 1 10:15): serve's live.image_read while it
     // reads a picture of the turn on the CPU reader ({on: "cpu", why, n, of}; null on the GPU or when it reads none).  For the
@@ -846,12 +851,19 @@ async function settingsRoute(req, res) {
     if (Object.hasOwn(body, "lan_api") && !isPcRequest(req)) return sendJson(res, { ok: false, kind: "pc_only", error: "この設定は PC からのみ操作できます。" }, 403);   // 11/27 本人の OK（確認箱 gui-extra-texts-1127．s0616 と同じ文）
     for (const [k, v] of Object.entries(body)) {
       if (!/^[a-z_]{2,32}$/.test(k) || (typeof v !== "string" && typeof v !== "number")) return sendJson(res, { ok: false, error: `${k} の値が読めません` }, 400);
-      const r = await launcher(["settings", "set", k, String(v), "--json"]);
+      const val = k === "gpu_device" && String(v).trim() === "" ? "auto" : String(v);
+      const r = await launcher(["settings", "set", k, val, "--json"]);
       if (r.code !== 0) return sendJson(res, { ok: false, error: (r.err || r.out).trim() || `${k} を変えられませんでした` });
     }
   }
   const r = await launcher(["settings", "get", "--json"]);
-  try { return sendJson(res, { ok: true, ...JSON.parse(r.out) }); } catch { return sendJson(res, { ok: false, error: (r.err || "設定を読めませんでした").trim() }); }
+  let out;
+  try { out = JSON.parse(r.out); } catch { return sendJson(res, { ok: false, error: (r.err || "設定を読めませんでした").trim() }); }
+  if (!Array.isArray(out.gpu_choices)) {
+    const ed = await launcherEnv().catch(() => null);
+    if (ed && Array.isArray(ed.gpu_choices)) out.gpu_choices = ed.gpu_choices;
+  }
+  return sendJson(res, { ok: true, ...out });
 }
 
 // 11/27 (0.2.0, m1127-gui-delete): POST /m/chat/purge?id=<chat> - the screen archives the chat first (stopActivity), then calls this.
@@ -1026,6 +1038,7 @@ function localState(m) {
   let whole = 0;
   let total = 0;
   let partial = 0;
+  let junk = 0;
   const files = m.files || [];
   for (const f of files) {
     const want = Number(f.bytes) || 0;
@@ -1039,13 +1052,26 @@ function localState(m) {
         doneFile = true;
       } else {
         total += want;
+        if (sz > 0) junk += sz;   // 0.3.1 P1-3: count truncated/wrong-size file so it remains deletable in UI
       }
     } catch {
       total += want;
     }
     if (!doneFile) partial += partialBytes(m, f);
+    try {
+      const tmpSz = fs.statSync(path.join(m.local_dir, `${f.path}.tmp`)).size;
+      if (tmpSz > 0) junk += tmpSz;
+    } catch { /* no .tmp */ }
+    if (doneFile && isSplitFile(f)) {
+      for (const p of splitPartsOf(m, f) || []) {
+        try {
+          const pSz = fs.statSync(path.join(m.local_dir, p.path)).size;
+          if (pSz > 0) junk += pSz;
+        } catch { /* absent */ }
+      }
+    }
   }
-  return { complete: files.length > 0 && whole === files.length, have_bytes: have, partial_bytes: partial, total_bytes: total, verified: verifiedOk(m) };
+  return { complete: files.length > 0 && whole === files.length, have_bytes: have, partial_bytes: partial, junk_bytes: junk, total_bytes: total, verified: verifiedOk(m) };
 }
 
 function verifiedOk(m) {
@@ -1199,7 +1225,8 @@ let specInitP = null;
 async function specView() {
   if (!process.env.DSH_SPEC_OVERRIDE && (!specCache || Date.now() - specCache.at > 10 * 60000)) {
     const amd = await engineAmd();
-    const envGpu = gpuFromLauncherEnv(await launcherEnv());
+    const rawEnv = await launcherEnv();
+    const envGpu = gpuFromLauncherEnv(rawEnv);
     let g;
     if (amd) {
       g = {
@@ -1224,6 +1251,7 @@ async function specView() {
       at: Date.now(), ram_gib: Math.round((os.totalmem() / GIB) * 10) / 10,
       vram_gib: g.vram_gib, gpu: g.gpu, vendor: g.vendor, vram_dedicated_gib: g.vram_dedicated_gib,
       integrated: !!g.integrated, shared_memory: !!g.shared_memory, engine: g.engine, backend: g.backend,
+      ...(rawEnv && Array.isArray(rawEnv.gpu_choices) ? { gpu_choices: rawEnv.gpu_choices } : {}),
       cpu: cpus[0] ? cpus[0].model.trim() : null, threads: cpus.length,
     };
   }
@@ -1234,6 +1262,7 @@ async function specView() {
     ...(sp.integrated ? { integrated: true } : {}),
     ...(sp.shared_memory ? { shared_memory: true } : {}),
     ...(sp.vram_dedicated_gib != null ? { vram_dedicated_gib: sp.vram_dedicated_gib } : {}),
+    ...(Array.isArray(sp.gpu_choices) ? { gpu_choices: sp.gpu_choices } : {}),
     ...vis,
   };
   const rSync = syncR(sp);   // 12/19 engine 3 (the owner's decision, via the manager 09:07): Sync and Balt, three steps (R4 / R7 / R10)
@@ -1726,9 +1755,10 @@ function modelsView() {
   // 12/19 (P2c): a hint for the page's "unused data" row: the shared parts on this PC that no model here (or on its way: being downloaded,
   // on the list) uses, and the installed engines no such model needs.  What really goes is the launcher's plan
   const using = new Set();
+  const itemDiskBytes = (loc) => (loc ? (loc.have_bytes || 0) + (loc.partial_bytes || 0) + (loc.junk_bytes || 0) : 0);
   for (const m of cat.models || []) {
     const v = models.find((x) => x.id === m.id);
-    if (v && (v.local.have_bytes + v.local.partial_bytes > 0 || inQueue.has(m.id) || (v.download && DL_ACTIVE.has(v.download.state)))) {
+    if (v && (itemDiskBytes(v.local) > 0 || inQueue.has(m.id) || (v.download && DL_ACTIVE.has(v.download.state)))) {
       for (const s of partsOf(cat, m)) {
         using.add(s.id);
         if (s.reused_from) using.add(s.reused_from);
@@ -1738,9 +1768,10 @@ function modelsView() {
   for (const s of cat.shared || []) {
     if (s.reused_from && using.has(s.reused_from)) using.add(s.id);
   }
-  const loose = shared.filter((x) => !x.engine && x.local.have_bytes > 0 && !using.has(x.id) && !inQueue.has(x.id));
+  // 0.3.1 P1-3: include unused shared parts that only have partial/junk bytes (.incomplete, .part*, .tmp, wrong-size)
+  const loose = shared.filter((x) => !x.engine && itemDiskBytes(x.local) > 0 && !using.has(x.id) && !inQueue.has(x.id));
   const looseEng = LAUNCHER && engCache.data ? engCache.data.engines.filter((e) => e && e.installed && !using.has(e.id) && !inQueue.has(e.id)) : [];
-  const unused = { count: loose.length + looseEng.length, bytes: loose.reduce((a, x) => a + x.local.have_bytes, 0) + looseEng.reduce((a, e) => a + (e.installed_bytes || 0), 0) };
+  const unused = { count: loose.length + looseEng.length, bytes: loose.reduce((a, x) => a + itemDiskBytes(x.local), 0) + looseEng.reduce((a, e) => a + (e.installed_bytes || 0), 0) };
   const normFamilies = Array.isArray(cat.families)
     ? cat.families
     : (cat.families && typeof cat.families === "object"
@@ -2031,7 +2062,7 @@ async function removePlan(url) {
   if (!args) return { ok: false, error: "一覧にないモデルです" };
   const r = await launcher(["models", "rm", ...args, "--json"], 120000);
   const j = lastJsonLine(r.out);
-  if (!j || !j.plan) return { ok: false, kind: "failed" };
+  if (!j || !j.plan) return { ok: false, kind: "failed", ...(r.err && r.err.trim() ? { error: r.err.trim().slice(0, 240) } : {}) };
   return { ok: true, plan: removePlanView(j.plan) };
 }
 async function removeRun(url) {
@@ -2045,13 +2076,16 @@ async function removeRun(url) {
   try {
     const r = await launcher(["models", "rm", ...args, "--yes", "--json"], 600000);
     const j = lastJsonLine(r.out);
-    if (!j) return { ok: false, kind: "failed" };
+    if (!j) return { ok: false, kind: "failed", ...(r.err && r.err.trim() ? { error: r.err.trim().slice(0, 240) } : {}) };
     if (j.changed) return { ok: false, kind: "changed", plan: j.plan ? removePlanView(j.plan) : null };   // not what the screen showed: nothing was removed
     if (j.nothing) return { ok: true, nothing: true, removed_bytes: 0, freed_bytes: 0, engines: [] };
     if (!j.applied) return { ok: false, kind: "blocked", plan: j.plan ? removePlanView(j.plan) : null };
     const res = j.result || {};
+    const failedList = Array.isArray(res.failed) ? res.failed : [];
+    const failDetail = failedList.length ? failedList.slice(0, 3).map((x) => (typeof x === "string" ? x : (x && (x.error || x.reason || x.kind || x.id)) || "")).filter(Boolean).join("; ") : "";
     return {
-      ok: !!res.ok, kind: res.ok ? undefined : "failed", removed_bytes: res.removed_bytes || 0, freed_bytes: res.freed_bytes ?? null, failed: (res.failed || []).length,
+      ok: !!res.ok, kind: res.ok ? undefined : "failed", removed_bytes: res.removed_bytes || 0, freed_bytes: res.freed_bytes ?? null, failed: failedList.length,
+      ...(failDetail ? { error: failDetail.slice(0, 240) } : {}),
       engines: (res.engines || []).map((e) => ({ id: e.part, ok: !!e.ok, kind: e.kind || null })),
     };
   } finally {
@@ -2104,12 +2138,15 @@ function proxy(req, res) {
     out["content-security-policy"] = csp ? [].concat(csp, DSH_CSP) : DSH_CSP;
     if (!out["x-frame-options"]) out["x-frame-options"] = "SAMEORIGIN";
     res.writeHead(r.statusCode, r.statusMessage, out);
+    r.on("error", () => { if (!res.writableEnded) res.end(); });
     r.pipe(res);
   });
   up.on("error", () => {
     if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
-    res.end("dsh web is not running");
+    if (!res.writableEnded) res.end("dsh web is not running");
   });
+  req.on("error", () => { up.destroy(); });
+  res.on("close", () => { if (!res.writableFinished) up.destroy(); });
   req.pipe(up);
 }
 
@@ -2255,7 +2292,198 @@ async function envRoute(req, res) {
   try { d = JSON.parse(r.out); } catch { return sendJson(res, { ok: false, error: (r.err || "対応環境を調べられませんでした").trim() }); }
   const pick = (it) => Object.fromEntries(["key", "gpu", "driver", "need", "vram_gib", "ram_gib"].filter((k) => it && it[k] != null).map((k) => [k, it[k]]));
   const blockers = (d.blockers || []).map(pick);
-  return sendJson(res, { ok: true, supported: !blockers.length, blockers, warnings: (d.warnings || []).map(pick) });
+  const gpu_choices = Array.isArray(d.gpu_choices) ? d.gpu_choices : [];
+  return sendJson(res, { ok: true, supported: !blockers.length, blockers, warnings: (d.warnings || []).map(pick), gpu_choices });
+}
+
+// --- 0.3.1 P2-1: Workspace folder picker (native OS dialog on localhost + cross-platform /api/fs/list fallback) ---
+function listWinDrives() {
+  const roots = [];
+  for (let c = 65; c <= 90; c++) {
+    const drive = `${String.fromCharCode(c)}:\\`;
+    try {
+      if (fs.existsSync(drive)) roots.push({ name: drive, path: drive });
+    } catch { /* unreadable drive */ }
+  }
+  return roots;
+}
+async function fsListRoute(req, res, url) {
+  if (!(await dshCookieOk(req))) { logAccess(req, res); return sendJson(res, { ok: false, auth: false }, 401); }
+  const home = os.homedir();
+  const raw = String(url.searchParams.get("path") || "").trim();
+  const showHidden = url.searchParams.get("hidden") === "1";
+  if (!raw && process.platform === "win32") {
+    return sendJson(res, { ok: true, path: "", parent: null, home, roots: true, dirs: listWinDrives(), truncated: false });
+  }
+  const target = path.resolve(raw || home || "/");
+  let st;
+  try { st = fs.statSync(target); } catch (e) {
+    return sendJson(res, { ok: false, error: `フォルダーを開けません（${e.code || e.message}）` }, 400);
+  }
+  if (!st.isDirectory()) return sendJson(res, { ok: false, error: "指定されたパスはフォルダーではありません" }, 400);
+  let dirents;
+  try { dirents = fs.readdirSync(target, { withFileTypes: true }); } catch (e) {
+    return sendJson(res, { ok: false, error: `フォルダー一覧を読めません（${e.code || e.message}）` }, 403);
+  }
+  const SKIP_WIN = new Set(["$recycle.bin", "system volume information", "recovery", "msocache"]);
+  const dirs = [];
+  for (const d of dirents) {
+    if (!showHidden && d.name.startsWith(".")) continue;
+    if (process.platform === "win32" && SKIP_WIN.has(d.name.toLowerCase())) continue;
+    let isDir = d.isDirectory();
+    if (!isDir && d.isSymbolicLink()) {
+      try { isDir = fs.statSync(path.join(target, d.name)).isDirectory(); } catch { isDir = false; }
+    }
+    if (isDir) dirs.push({ name: d.name, path: path.join(target, d.name) });
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  const truncated = dirs.length > 500;
+  const sliced = truncated ? dirs.slice(0, 500) : dirs;
+  const parsed = path.parse(target);
+  const atRoot = target === parsed.root;
+  const parent = atRoot ? (process.platform === "win32" ? "" : null) : path.dirname(target);
+  return sendJson(res, { ok: true, path: target, parent, home, roots: false, dirs: sliced, truncated });
+}
+function runNativeFolderPicker(initialPath = "") {
+  const mode = String(process.env.DSH_PICKER_MODE || "").trim().toLowerCase();
+  if (mode === "fallback" || mode === "off") return Promise.resolve({ ok: false, fallback: "browse", reason: "disabled" });
+  const init = initialPath && fs.existsSync(initialPath) ? path.resolve(initialPath) : "";
+  if (process.platform === "win32") {
+    const ps = [
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      "Add-Type -AssemblyName System.Windows.Forms | Out-Null",
+      "$f = New-Object System.Windows.Forms.Form",
+      "$f.TopMost = $true; $f.StartPosition = 'CenterScreen'; $f.Width = 0; $f.Height = 0",
+      "$d = New-Object System.Windows.Forms.FolderBrowserDialog",
+      "$d.ShowNewFolderButton = $true",
+      "$d.Description = 'Sync-Strata Workspace Folder'",
+      "if ($env:SYNC_PICK_INIT -and (Test-Path -LiteralPath $env:SYNC_PICK_INIT)) { $d.SelectedPath = $env:SYNC_PICK_INIT }",
+      "$res = $d.ShowDialog($f)",
+      "$f.Dispose()",
+      "if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) { [Console]::Out.Write($d.SelectedPath) } else { exit 2 }",
+    ].join("; ");
+    return new Promise((resolve) => {
+      execFile("powershell.exe", ["-NoProfile", "-STA", "-Command", ps],
+        { windowsHide: true, timeout: 120000, env: { ...process.env, SYNC_PICK_INIT: init } },
+        (err, out) => {
+          const picked = String(out || "").trim();
+          if (!err && picked) return resolve({ ok: true, path: picked });
+          if (err && err.code === 2) return resolve({ ok: false, cancelled: true });
+          return resolve({ ok: false, fallback: "browse", reason: (err && err.code) || "picker_failed" });
+        });
+    });
+  }
+  if (process.platform === "darwin") {
+    return new Promise((resolve) => {
+      execFile("osascript", ["-e", 'POSIX path of (choose folder with prompt "Select Workspace Folder")'], { timeout: 120000 }, (err, out) => {
+        const picked = String(out || "").trim().replace(/\/+$/, "") || "/";
+        if (!err && String(out || "").trim()) return resolve({ ok: true, path: picked });
+        if (err && /User canceled|-128/i.test(String(err.message || ""))) return resolve({ ok: false, cancelled: true });
+        return resolve({ ok: false, fallback: "browse", reason: "osascript_failed" });
+      });
+    });
+  }
+  // Linux: try zenity, then kdialog; if headless / neither installed, fall back to built-in /api/fs/list browser
+  if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    return Promise.resolve({ ok: false, fallback: "browse", reason: "no_display" });
+  }
+  const tryCmd = (cmd, args) => new Promise((resolve) => {
+    execFile(cmd, args, { timeout: 120000 }, (err, out) => {
+      const picked = String(out || "").trim();
+      if (!err && picked) return resolve({ ok: true, path: picked });
+      if (err && err.code === "ENOENT") return resolve(null);
+      if (err && err.code === 1) return resolve({ ok: false, cancelled: true });
+      return resolve(null);
+    });
+  });
+  return (async () => {
+    const zArgs = ["--file-selection", "--directory", ...(init ? [`--filename=${init}/`] : [])];
+    const r1 = await tryCmd("zenity", zArgs);
+    if (r1) return r1;
+    const r2 = await tryCmd("kdialog", ["--getexistingdirectory", init || os.homedir()]);
+    if (r2) return r2;
+    return { ok: false, fallback: "browse", reason: "no_gui_picker" };
+  })();
+}
+async function workspacePickRoute(req, res) {
+  if (!(await dshLoggedIn(req))) return sendJson(res, { ok: false, error: "dsh にログインしていません" }, 403);
+  logAccess(req, res);
+  if (!isPcRequest(req)) return sendJson(res, { ok: false, fallback: "browse", reason: "remote" });
+  let body = {};
+  try { const raw = await readBody(req); if (raw) body = JSON.parse(raw); } catch { /* ignore */ }
+  const initialPath = body && typeof body.initialPath === "string" ? body.initialPath.trim() : "";
+  const out = await runNativeFolderPicker(initialPath);
+  return sendJson(res, out);
+}
+
+// --- 0.3.1 P2-7: Proxy active/queued inspection & force-cancel (+ best-effort dsh session/cancel) ---
+async function proxyActiveRoute(req, res) {
+  if (!(await dshCookieOk(req))) { logAccess(req, res); return sendJson(res, { ok: false, auth: false, active: [], queued: [] }, 401); }
+  if (!PROXY_URL) return sendJson(res, { ok: true, active: [], queued: [] });
+  try {
+    const r = await fetch(`${PROXY_URL}/proxy/active`, { signal: AbortSignal.timeout(3000) });
+    if (!r.ok) return sendJson(res, { ok: false, active: [], queued: [], error: `proxy ${r.status}` });
+    return sendJson(res, await r.json());
+  } catch (e) {
+    return sendJson(res, { ok: false, active: [], queued: [], error: e.message });
+  }
+}
+function cancelDshSessionBestEffort(req, sessionId) {
+  if (!sessionId || typeof sessionId !== "string") return Promise.resolve(false);
+  const payload = Buffer.from(JSON.stringify({
+    type: "client-request",
+    rpcId: crypto.randomUUID(),
+    method: "session/cancel",
+    payload: { args: { request: { sessionId } } },
+  }), "utf8");
+  return new Promise((resolve) => {
+    const q = http.request({
+      ...DSH, method: "POST", path: "/api/session/cancel", timeout: 2500,
+      headers: {
+        host: req.headers.host || "",
+        cookie: req.headers.cookie || "",
+        "content-type": "application/json",
+        "content-length": payload.length,
+      },
+    }, (r) => { r.resume(); resolve(r.statusCode === 200); });
+    q.on("timeout", () => { q.destroy(); resolve(false); });
+    q.on("error", () => resolve(false));
+    q.end(payload);
+  });
+}
+async function proxyCancelRoute(req, res) {
+  if (!(await dshLoggedIn(req))) return sendJson(res, { ok: false, error: "dsh にログインしていません" }, 403);
+  logAccess(req, res);
+  let body = {};
+  try { const raw = await readBody(req); if (raw) body = JSON.parse(raw); } catch {
+    return sendJson(res, { ok: false, error: "invalid JSON" }, 400);
+  }
+  let proxyRes = { ok: true, cancelled: [], active_remaining: 0, queued_remaining: 0 };
+  if (PROXY_URL) {
+    try {
+      const r = await fetch(`${PROXY_URL}/proxy/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(5000),
+      });
+      proxyRes = await r.json().catch(() => ({ ok: r.ok, cancelled: [] }));
+      if (!r.ok) return sendJson(res, proxyRes, r.status);
+    } catch (e) {
+      return sendJson(res, { ok: false, error: `proxy cancel failed: ${e.message}` }, 502);
+    }
+  }
+  const chatIds = new Set();
+  if (typeof body.chat === "string" && body.chat) chatIds.add(body.chat);
+  if (Array.isArray(body.chats)) for (const c of body.chats) if (typeof c === "string" && c) chatIds.add(c);
+  if (Array.isArray(proxyRes.cancelled)) for (const item of proxyRes.cancelled) if (item && item.chat) chatIds.add(item.chat);
+  const dshCancelled = [];
+  if (chatIds.size) {
+    await Promise.all([...chatIds].slice(0, 32).map(async (cid) => {
+      if (await cancelDshSessionBestEffort(req, cid)) dshCancelled.push(cid);
+    }));
+  }
+  return sendJson(res, { ...proxyRes, dsh_cancelled: dshCancelled });
 }
 
 // --- 11/17 係 W5: how much memory the other apps use (GET /m/sysmem = sync.py mem --json) ---
@@ -2362,6 +2590,9 @@ const server = http.createServer((req, res) => {
     res.writeHead(301, { location: "/m/" });
     return res.end();
   }
+  // 0.3.1 P2-1: intercept workspace folder picker & safe directory browser before proxying /api/* to dsh
+  if (url.pathname === "/api/workspace/pick" && req.method === "POST") return workspacePickRoute(req, res);
+  if (url.pathname === "/api/fs/list" && req.method === "GET") return fsListRoute(req, res, url);
   if (url.pathname.startsWith("/m/")) {
     const name = url.pathname.slice(3);
     const control = name.match(/^strata\/(guard|start|stop)$/);
@@ -2371,6 +2602,8 @@ const server = http.createServer((req, res) => {
     if (Remote && name === "settings" && req.method === "POST") return Remote.settingsGuard(req, res, settingsRoute);   // 11/15 係 R: lan_remote は PC からだけ
     if (name === "settings" && (req.method === "GET" || req.method === "POST")) return settingsRoute(req, res);   // 11/15 app1115
     if (name === "shutdown" && req.method === "POST") return shutdownRoute(req, res, url);
+    if (name === "api/proxy/active" && req.method === "GET") return proxyActiveRoute(req, res);   // 0.3.1 P2-7
+    if (name === "api/proxy/cancel" && req.method === "POST") return proxyCancelRoute(req, res);   // 0.3.1 P2-7
     if (name === "chat/purge" && req.method === "POST") return chatPurgeRoute(req, res, url);   // 11/27 engine 3 (m1127-gui-delete)
     if (name === "chat/dsh-health" && req.method === "GET") return dshHealthRoute(req, res);   // 12/07 engine 3 (m1207-dsh-guard)
     if (name === "chat/purged" && req.method === "GET") {   // 11/27: the chats deleted, which dsh may still list until it restarts

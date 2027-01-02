@@ -1063,11 +1063,41 @@ function ChatView(go, sessionId, subInfo) {
     const seen = new Map([...subs.keys()].map((k, i) => [k, i]));
     const ids = [...allSubIds()].sort((a, b) => ((info(b).running ? 1 : 0) - (info(a).running ? 1 : 0))
       || ((info(b).updatedAt || 0) - (info(a).updatedAt || 0)) || ((seen.get(b) ?? -1) - (seen.get(a) ?? -1)));
-    const n = ids.filter((cid) => info(cid).running).length;
-    const rows = ids.map((cid) => h("button", { class: "sheet-item with-icon run-pick", type: "button", onclick: () => { s.close(true); go(subHash(cid)); } },
-      icon("tool"), h("span", { class: "run-pick-text" }, h("span", { class: "run-pick-name" }, labelOf(cid) || cid.slice(0, 8))),
-      info(cid).running ? h("span", { class: "run-pick-state on" }, tr("Running")) : null));
+    const runningIds = ids.filter((cid) => info(cid).running);
+    const n = runningIds.length;
+    const stopOne = async (cid) => {
+      if (typeof ProxyControl !== "undefined") await ProxyControl.forceStopChat(cid);
+      else await Api.cancel(cid).catch(() => {});
+      toast(tr("Stopped “{0}”", [labelOf(cid) || cid.slice(0, 8)]));
+    };
+    const rows = ids.map((cid) => {
+      const isRun = !!info(cid).running;
+      const openBtn = h("button", { class: "sheet-item with-icon run-pick grow", type: "button", onclick: () => { s.close(true); go(subHash(cid)); } },
+        icon("tool"), h("span", { class: "run-pick-text" }, h("span", { class: "run-pick-name" }, labelOf(cid) || cid.slice(0, 8))),
+        isRun ? h("span", { class: "run-pick-state on" }, tr("Running")) : null);
+      if (!isRun) return openBtn;
+      return h("div", { class: "run-pick-wrap" }, openBtn,
+        h("button", { class: "btn slim danger-outline run-pick-stop", type: "button", onclick: (e) => { e.stopPropagation(); stopOne(cid).then(() => s.close(true)); } }, tr("Stop")));
+    });
+    const bulkStop = n > 0 ? h("div", { class: "proxy-force-bar" },
+      h("span", { class: "muted small" }, trp("{0} subagent running", "{0} subagents running", n)),
+      h("button", {
+        class: "btn slim danger", type: "button",
+        onclick: async () => {
+          const ok = await confirmSheet({
+            title: tr("Force stop all subagents?"),
+            message: tr("All running and queued subagent requests will be cancelled immediately."),
+            okLabel: tr("Force stop all"), danger: true,
+          });
+          if (!ok) return;
+          if (typeof ProxyControl !== "undefined") await ProxyControl.cancel({ chats: runningIds }).catch(() => {});
+          await Promise.all(runningIds.map((cid) => Api.cancel(cid).catch(() => {})));
+          toast(tr("Stopped {0} subagent(s)", [runningIds.length]));
+          s.close(true);
+        },
+      }, tr("Force stop all"))) : null;
     const s = openSheet([h("div", { class: "sheet-title" }, n ? tr("Subagents ({0}, {1} running)", [ids.length, n]) : tr("Subagents ({0})", [ids.length])),
+      bulkStop,
       ids.length ? null : h("div", { class: "sheet-note muted" }, tr("No subagents.")), ...rows]);
   }
   // the 実行中 marks on the links follow the subagents' state
@@ -1093,7 +1123,26 @@ function ChatView(go, sessionId, subInfo) {
       const sp = h("span", { class: "spinner small" });
       if (typeof Fx !== "undefined" && Fx.phase) Fx.phase(sp, 900);
       subBarText = h("span", { class: "grow" }, label);
-      subBar.replaceChildren(sp, subBarText, icon("chevron", "small turn"));
+      const stopBtn = h("span", {
+        class: "sub-bar-stop", role: "button", tabindex: "0",
+        onclick: (e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          const runningIds = Store.childrenOf(sessionId).filter((c) => c.running).map((c) => c.sessionId);
+          if (!runningIds.length) return;
+          confirmSheet({
+            title: tr("Force stop all subagents?"),
+            message: tr("All running and queued subagent requests will be cancelled immediately."),
+            okLabel: tr("Force stop all"), danger: true,
+          }).then(async (ok) => {
+            if (!ok) return;
+            if (typeof ProxyControl !== "undefined") await ProxyControl.cancel({ chats: runningIds }).catch(() => {});
+            await Promise.all(runningIds.map((cid) => Api.cancel(cid).catch(() => {})));
+            toast(tr("Stopped {0} subagent(s)", [runningIds.length]));
+          });
+        },
+      }, tr("Force stop"));
+      subBar.replaceChildren(sp, subBarText, stopBtn, icon("chevron", "small turn"));
     }
   }
 

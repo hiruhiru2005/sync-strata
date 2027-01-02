@@ -7,9 +7,7 @@
 //    以前は #expired が付かない入り方（ブラウザーが 303 でフラグメントを落とした場合・再読み込み）で /m/ ↔ pair.html を行き来し続けた．
 //  - 文は最初の 1 コマ目から見える（#msg の入りのアニメーションを止める）．
 "use strict";
-(async () => {
-  const m = /(?:^#|&)c=([A-Za-z0-9_-]+)/.exec(location.hash);
-  history.replaceState(null, "", location.pathname);
+(() => {
   const T = {
     connecting: ["Connecting to the PC…", "PC につないでいます…", "正在连接电脑…"],
     connected: ["Connected. Opening the chat…", "つながりました。会話の画面を開きます…", "已连接，正在打开对话页面…"],
@@ -37,25 +35,54 @@
     el.textContent = T[k][L];
     el.style.animation = "none";   // visible at once (app.css fades it in 0.2 s late)
   };
-  if (!m) {
-    // no code: an expired / taken-back / never-paired phone gets the message; a live login (or the PC itself) goes on to the chat
-    let st = 0;
-    try { st = (await fetch("/m/remote/me", { credentials: "same-origin", cache: "no-store" })).status; } catch { /* below */ }
-    if (st === 401) { say("expired"); return; }
-    if (st === 0) { say("noreach"); return; }
-    location.replace("/m/");
-    return;
+
+  // 0.3.1 P2-3: extract pairing code from #c=... or #token=... and support pasting a new URL into an open tab via hashchange.
+  const extractCode = (hash) => {
+    const m = /(?:^#|&)(?:c|token)=([A-Za-z0-9_-]+)/.exec(String(hash || ""));
+    return m ? m[1] : null;
+  };
+
+  let inFlight = false;
+  async function handleHash(initial) {
+    const code = extractCode(location.hash);
+    if (location.hash) {
+      history.replaceState(null, "", location.pathname + (location.search || ""));
+    }
+    if (!code) {
+      if (!initial) return;
+      // no code: an expired / taken-back / never-paired phone gets the message; a live login (or the PC itself) goes on to the chat
+      let st = 0;
+      try { st = (await fetch("/m/remote/me", { credentials: "same-origin", cache: "no-store" })).status; } catch { /* below */ }
+      if (st === 401) { say("expired"); return; }
+      if (st === 0) { say("noreach"); return; }
+      location.replace("/m/");
+      return;
+    }
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      say("connecting");
+      let r = null;
+      try {
+        r = await fetch("/m/remote/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          credentials: "same-origin",
+          cache: "no-store",
+          body: JSON.stringify({ c: code }),
+        });
+      } catch { /* below */ }
+      if (r && r.ok) {
+        say("connected");
+        location.replace("/m/");
+        return;
+      }
+      say(!r ? "noreach" : r.status === 403 ? "used" : "failed");
+    } finally {
+      inFlight = false;
+    }
   }
-  say("connecting");
-  let r = null;
-  try {
-    r = await fetch("/m/remote/claim", { method: "POST", headers: { "content-type": "application/json" }, credentials: "same-origin",
-      cache: "no-store", body: JSON.stringify({ c: m[1] }) });
-  } catch { /* below */ }
-  if (r && r.ok) {
-    say("connected");
-    location.replace("/m/");
-    return;
-  }
-  say(!r ? "noreach" : r.status === 403 ? "used" : "failed");
+
+  window.addEventListener("hashchange", () => { handleHash(false); });
+  handleHash(true);
 })();

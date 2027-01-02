@@ -92,6 +92,243 @@ LEGACY_NV_ADAPTER_RE = re.compile(
 )
 INTEL_DISCRETE_ARC_RE = re.compile(r"\barc(?:\(tm\))?\s+(?:pro\s+)?[ab]\d{3}\b", re.I)
 INTEL_DISCRETE_ARC_RANGES = ((0x5690, 0x56CF), (0xE200, 0xE22F))
+GPU_DEVICE_RE = re.compile(r"^(cuda|hip|vulkan):(\d+)$")
+
+
+def _opt_vram(v):
+    if v is None:
+        return None
+    try:
+        f = float(v)
+        return round(f, 1) if f > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_gpu_device(value):
+    """Parse persistent/CLI `gpu_device` ('auto'|''|'cuda:0'|'hip:0'|'vulkan:0') -> (backend, index) or None."""
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if s in ("", "auto"):
+        return None
+    m = GPU_DEVICE_RE.fullmatch(s)
+    if not m:
+        raise ValueError("auto または cuda:0・hip:0・vulkan:0 の形で指定してください")
+    return m.group(1), int(m.group(2))
+
+
+def gpu_choices(facts=None):
+    """Enumerate every usable GPU/backend choice on the host using the shared JSON contract:
+    [{"id": "<backend>:<index>", "backend": "cuda"|"hip"|"vulkan", "vendor": "nvidia"|"amd"|"intel",
+      "index": <int>, "name": "<gpu name>", "vram_gib": <float|null>, "integrated": <bool>}]."""
+    f = facts if facts is not None else probe()
+    win = f.get("os", "windows" if os.name == "nt" else "linux") == "windows"
+    choices = []
+    seen_ids = set()
+
+    def _add(backend, vendor, index, name, vram_gib, integrated):
+        idx = int(index)
+        cid = f"{backend}:{idx}"
+        if cid in seen_ids:
+            return
+        seen_ids.add(cid)
+        choices.append({
+            "id": cid,
+            "backend": backend,
+            "vendor": vendor,
+            "index": idx,
+            "name": str(name or f"{vendor.upper()} GPU {idx}"),
+            "vram_gib": _opt_vram(vram_gib),
+            "integrated": bool(integrated),
+        })
+
+    # 1. Runnable CUDA NVIDIA GPUs
+    gpus = f.get("gpus") or []
+    for pos, g in enumerate(gpus):
+        if _is_virtual_adapter(g):
+            continue
+        try:
+            cc = float(g.get("cc", 0))
+        except (TypeError, ValueError):
+            cc = 0.0
+        eng = next((e for lo, hi, e, _ in ENGINE_BY_CC if lo <= cc < hi), None)
+        if not eng:
+            continue
+        ok, _ = _nvidia_cuda_runnable(g, eng, f)
+        if not ok:
+            continue
+        g_nv = dict(g, vendor="nvidia", integrated=False)
+        if _too_small(g_nv, eng, f) and not low_vram(eng, g_nv, f):
+            continue
+        idx = int(g.get("index")) if g.get("index") is not None else pos
+        _add("cuda", "nvidia", idx, g.get("name"), g.get("vram_gib"), False)
+
+    # 2. Runnable AMD HIP GPUs (when HIP runtime is available)
+    adapters = f.get("adapters") or []
+    hip_ok = f.get("hip_runtime_ok", True) is not False
+    if hip_ok:
+        hip_cands = []
+        for a in adapters:
+            if _is_virtual_adapter(a):
+                continue
+            ven = str(a.get("vendor_id") or "").strip().lower()
+            nm = str(a.get("name") or "")
+            is_amd = (ven == "0x1002") or bool(re.search(r"radeon|\bamd\b", nm, re.I))
+            if not is_amd:
+                continue
+            eng, _, integrated = amd_class(a, win)
+            if not eng:
+                continue
+            g_amd = dict(a, vendor="amd", integrated=bool(integrated))
+            if _too_small(g_amd, eng, f):
+                continue
+            hip_cands.append((bool(integrated), a))
+        # Discrete AMD HIP cards first (matching pick_hip_ordinal / strata-device preference)
+        hip_cands.sort(key=lambda item: item[0])
+        for pos, (integrated, a) in enumerate(hip_cands):
+            idx = int(a["hip_index"]) if isinstance(a.get("hip_index"), int) else pos
+            _add("hip", "amd", idx, a.get("name"), a.get("vram_gib"), integrated)
+
+    # 3. Vulkan-capable physical GPUs (deduplicated across gpus + adapters; discrete before integrated)
+    vk_enabled = bool(engine_caps("vulkan", f)) or requested_backend(f) == "vulkan"
+    if vk_enabled:
+        vk_cands = []
+        nv_from_gpus = False
+        for g in gpus:
+            if _is_virtual_adapter(g):
+                continue
+            nv_from_gpus = True
+            try:
+                cc_val = float(g.get("cc")) if g.get("cc") is not None else None
+            except (TypeError, ValueError):
+                cc_val = None
+            if cc_val is not None and cc_val < 6.1:
+                continue
+            vk_cands.append((False, "nvidia", g.get("name"), g.get("vram_gib")))
+        for a in adapters:
+            if _is_virtual_adapter(a):
+                continue
+            nm = str(a.get("name") or "")
+            ven = str(a.get("vendor_id") or "").strip().lower()
+            is_nv = (ven == "0x10de") or bool(re.search(r"nvidia|geforce|quadro|tesla|rtx|gtx", nm, re.I))
+            if is_nv:
+                if nv_from_gpus or LEGACY_NV_ADAPTER_RE.search(nm):
+                    continue
+                vk_cands.append((False, "nvidia", nm, a.get("vram_gib")))
+                continue
+            is_amd = (ven == "0x1002") or bool(re.search(r"radeon|\bamd\b", nm, re.I))
+            if is_amd:
+                _, _, integrated = amd_class(a, win)
+                vk_cands.append((bool(integrated), "amd", nm, a.get("vram_gib")))
+                continue
+            if _is_intel_adapter(a):
+                vk_cands.append((_is_intel_integrated(a), "intel", nm, a.get("vram_gib")))
+                continue
+        vk_cands.sort(key=lambda item: item[0])
+        for pos, (integrated, vendor, name, vram) in enumerate(vk_cands):
+            _add("vulkan", vendor, pos, name, vram, integrated)
+
+    return choices
+
+
+def resolve_gpu_choice(gpu_device, choices=None, facts=None):
+    """Match a `gpu_device` string against `gpu_choices`.
+    Returns (choice_dict_or_None, warning_or_None). Missing/invalid device falls back cleanly to auto."""
+    try:
+        parsed = parse_gpu_device(gpu_device)
+    except ValueError as e:
+        return None, f"gpu_device={gpu_device!r} is invalid ({e}); falling back to auto"
+    if parsed is None:
+        return None, None
+    want_id = f"{parsed[0]}:{parsed[1]}"
+    avail = list(choices) if choices is not None else gpu_choices(facts)
+    for ch in avail:
+        if ch.get("id") == want_id:
+            return dict(ch), None
+    avail_ids = ", ".join(c.get("id", "") for c in avail) or "none"
+    return None, f"gpu_device={want_id!r} was not found on this PC (available: {avail_ids}); falling back to auto"
+
+
+def engine_kind_for_choice(choice, facts=None):
+    """Resolve the engine component kind ('cuda13'|'cuda12'|'hip-rx9070'|'hip-rdna3'|'hip-rdna2'|'vulkan') for a gpu_choice."""
+    if not isinstance(choice, dict):
+        return None
+    bk = choice.get("backend")
+    if bk == "vulkan":
+        return "vulkan"
+    f = facts if isinstance(facts, dict) else {}
+    if bk == "cuda":
+        idx = choice.get("index")
+        for pos, g in enumerate(f.get("gpus") or []):
+            gi = int(g.get("index")) if g.get("index") is not None else pos
+            if gi == idx:
+                try:
+                    cc = float(g.get("cc", 0))
+                except (TypeError, ValueError):
+                    cc = 0.0
+                for lo, hi, eng, _ in ENGINE_BY_CC:
+                    if lo <= cc < hi:
+                        return eng
+        return "cuda13"
+    if bk == "hip":
+        win = f.get("os", "windows" if os.name == "nt" else "linux") == "windows"
+        want_name = str(choice.get("name") or "").strip().lower()
+        hip_matches = []
+        for a in f.get("adapters") or []:
+            if _is_virtual_adapter(a):
+                continue
+            ven = str(a.get("vendor_id") or "").strip().lower()
+            nm = str(a.get("name") or "")
+            if (ven == "0x1002") or re.search(r"radeon|\bamd\b", nm, re.I):
+                eng, _, integrated = amd_class(a, win)
+                if eng:
+                    hip_matches.append((bool(integrated), nm.strip().lower(), eng))
+        hip_matches.sort(key=lambda item: item[0])
+        idx = choice.get("index")
+        if isinstance(idx, int) and 0 <= idx < len(hip_matches):
+            return hip_matches[idx][2]
+        for _, nm, eng in hip_matches:
+            if nm == want_name:
+                return eng
+        return "hip-rdna3"
+    return None
+
+
+def apply_gpu_device(ev, gpu_device):
+    """Apply persistent/CLI `gpu_device` onto an existing `check()` result dict.
+    Returns (updated_ev, matched_choice_or_None, warning_or_None). Never mutates `ev` in place."""
+    if not isinstance(ev, dict):
+        return ev, None, None
+    choices = ev.get("gpu_choices")
+    if choices is None:
+        choices = gpu_choices(ev.get("facts"))
+    ch, warn = resolve_gpu_choice(gpu_device, choices=choices, facts=ev.get("facts"))
+    if ch is None:
+        return ev, None, warn
+    eng = engine_kind_for_choice(ch, ev.get("facts"))
+    out = dict(ev)
+    out["ok"] = bool(ev.get("facts", {}).get("avx2", True))
+    out["blockers"] = [b for b in (ev.get("blockers") or []) if b.get("key") == "no_avx2"]
+    out["engine"] = eng
+    out["backend"] = ch["backend"]
+    out["gpu_device"] = ch["id"]
+    out["gpu_choices"] = choices
+    g_out = {
+        "name": ch["name"],
+        "vendor": ch["vendor"],
+        "kind": "manual",
+        "vram_gib": ch["vram_gib"],
+        "engine": eng,
+        "backend": ch["backend"],
+        "integrated": bool(ch["integrated"]),
+        "index": int(ch["index"]),
+    }
+    if ch["integrated"] and ch["vram_gib"] is not None and float(ch["vram_gib"]) < _min_vram_gib() and shared_memory_ok(eng, ev.get("facts")):
+        g_out["vram_dedicated_gib"] = ch["vram_gib"]
+        g_out["vram_gib"] = None
+    out["gpu"] = g_out
+    return out, ch, None
 
 
 def requested_backend(facts=None):
@@ -1026,6 +1263,7 @@ def check(facts=None):
                                                               # sync_launch の「選んだ GPU を先頭に・エンジンをその番号で」が働かず，
                                                               # GPU が 2 枚の PC でいつも 0 番で動いた（4060＋3060 で 3060 を選んでも 4060）
                                                               "index": (g or {}).get("index") if (g or {}).get("vendor") == "nvidia" else None},
+            "gpu_choices": gpu_choices(f),
             "facts": f}
     if low:           # 12/27: この 2 つの欄は，当たる PC にだけ付く（ほかの PC の答えは前と同じ）
         r["gpu"]["low_vram"] = low

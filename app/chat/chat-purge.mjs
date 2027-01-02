@@ -49,7 +49,7 @@ export function recordHeader(file) {
   } catch { return null; }
 }
 
-/** Every chat on disk: [{id, dir, header}]. */
+/** Every chat on disk: [{id, dir, file, header}]. Includes empty/corrupt junk chat folders lacking session.v4.jsonl.zstd. */
 export function listChats(home) {
   const root = path.join(home, "sessions");
   const out = [];
@@ -61,8 +61,8 @@ export function listChats(home) {
     for (const c of chats) {
       const dir = path.join(root, ws.name, c.name);
       const file = path.join(dir, RECORD);
-      if (!fs.existsSync(file)) continue;
-      out.push({ id: c.name, dir, file, header: recordHeader(file) });
+      const hasFile = fs.existsSync(file);
+      out.push({ id: c.name, dir, file: hasFile ? file : null, header: hasFile ? recordHeader(file) : null });
     }
   }
   return out;
@@ -88,17 +88,59 @@ export function isArchived(home, id) {
   } catch { return false; }
 }
 
+// 0.3.1 P1-3: dsh may flush storages/workspace.json slightly asynchronously after workspace/archiveSession returns;
+// poll briefly before returning 409 not-archived.
+async function waitArchived(home, id, timeoutMs = 2000) {
+  if (isArchived(home, id)) return true;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 80));
+    if (isArchived(home, id)) return true;
+  }
+  return false;
+}
+
 const refsOf = (text) => new Set([...text.matchAll(SHA_RE)].map((m) => m[1]));
 function inside(root, p) { const r = path.relative(root, p); return r && !r.startsWith("..") && !path.isAbsolute(r); }
-function removeTree(p) {
-  // dsh makes attachments read-only: on Windows a read-only file cannot be removed until it is writable again
+function makeWritableTree(p) {
   try {
     const st = fs.lstatSync(p);
-    if (st.isDirectory()) for (const n of fs.readdirSync(p)) removeTree(path.join(p, n));
-    else fs.chmodSync(p, 0o666);
-  } catch { return false; }
-  fs.rmSync(p, { recursive: true, force: true });
-  return true;
+    if (st.isDirectory()) {
+      try { fs.chmodSync(p, 0o777); } catch { /* ignore */ }
+      for (const n of fs.readdirSync(p)) makeWritableTree(path.join(p, n));
+    } else if (!st.isSymbolicLink()) {
+      try { fs.chmodSync(p, 0o666); } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+function removeTree(p) {
+  // dsh makes attachments read-only: on Windows read-only files/dirs cannot be removed until writable again.
+  if (!fs.existsSync(p)) return false;
+  makeWritableTree(p);
+  try {
+    fs.rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function renameWithRetry(from, to, attempts = 5) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      lastErr = e;
+      if (e && (e.code === "EPERM" || e.code === "EBUSY" || e.code === "EACCES") && i + 1 < attempts) {
+        makeWritableTree(from);
+        await new Promise((r) => setTimeout(r, 80 * (i + 1)));
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw lastErr;
 }
 
 function forgetKv(proxyUrl, ids, timeoutMs = 130000) {
@@ -138,18 +180,18 @@ export function forgetOffline(sessionsDir, ids) {
  * @returns {Promise<{ok: boolean, code?: string, error?: string, chats?: number, records?: number, attachments?: number,
  *   cache_cleared?: boolean, kv?: object, kv_error?: string}>}
  */
-export async function purgeChat({ home, proxyUrl, id, sessionsDir = "" }) {
+export async function purgeChat({ home, proxyUrl, id, sessionsDir = "", archiveWaitMs = 2000 }) {
   if (!home || !fs.existsSync(path.join(home, "sessions"))) return { ok: false, code: "no-home", error: "dsh's home is not known" };
   if (typeof id !== "string" || !CHAT_ID_RE.test(id)) return { ok: false, code: "bad-id", error: "not a dsh chat id" };
-  if (!isArchived(home, id)) return { ok: false, code: "not-archived", error: "archive the chat first (its work stops then)" };
+  if (!(await waitArchived(home, id, archiveWaitMs))) return { ok: false, code: "not-archived", error: "archive the chat first (its work stops then)" };
   const chats = listChats(home);
   const fam = familyOf(chats, id);
   const mine = chats.filter((c) => fam.has(c.id));
   const others = chats.filter((c) => !fam.has(c.id));
   // the attachments: those the family names and no other chat names
   const want = new Set();
-  for (const c of mine) { try { for (const s of refsOf(recordText(c.file))) want.add(s); } catch { /* a record that does not decode names none */ } }
-  if (want.size) for (const c of others) { try { for (const s of refsOf(recordText(c.file))) want.delete(s); } catch { /* as above */ } if (!want.size) break; }
+  for (const c of mine) { if (c.file) { try { for (const s of refsOf(recordText(c.file))) want.add(s); } catch { /* a record that does not decode names none */ } } }
+  if (want.size) for (const c of others) { if (c.file) { try { for (const s of refsOf(recordText(c.file))) want.delete(s); } catch { /* as above */ } if (!want.size) break; } }
   const sessionsRoot = path.join(home, "sessions");
   // 12/07 engine 3 (0.2.0, m1207-dsh-guard): out of sessions/ first, one rename per chat folder (the same drive), and removed only
   // after that.  A removal cut in the middle (the PC went down: a user's report, 12/06) left a half-removed folder in sessions/,
@@ -163,7 +205,7 @@ export async function purgeChat({ home, proxyUrl, id, sessionsDir = "" }) {
     if (!inside(sessionsRoot, c.dir)) continue;
     // 12/07 (review R2): a number, not the project folder's name (up to 255 characters: with __<id> over NTFS's 255 a part)
     const to = path.join(trash, `${String(done.length).padStart(3, "0")}__${path.basename(c.dir)}`);
-    try { fs.mkdirSync(trash, { recursive: true }); fs.renameSync(c.dir, to); done.push([c.dir, to]); } catch (e) { moveError = e; break; }
+    try { fs.mkdirSync(trash, { recursive: true }); await renameWithRetry(c.dir, to); done.push([c.dir, to]); } catch (e) { moveError = e; break; }
   }
   if (moveError) {
     let back = 0;
@@ -183,7 +225,7 @@ export async function purgeChat({ home, proxyUrl, id, sessionsDir = "" }) {
   let cacheCleared = false;
   const cache = path.join(home, "cache", "attachments");
   if (attachments && fs.existsSync(cache)) cacheCleared = removeTree(cache);
-  removeTree(trash);   // 12/07: what cannot be removed now (a file in use) is removed by the launcher before dsh next starts
+  try { removeTree(trash); } catch { /* 12/07: what cannot be removed now (a file in use) is removed by the launcher before dsh next starts */ }
   const ids = [...fam];
   let kv = proxyUrl ? await forgetKv(proxyUrl, ids) : { error: "no proxy address" };
   if (kv.error === "the session proxy is not running" && sessionsDir && fs.existsSync(sessionsDir)) {

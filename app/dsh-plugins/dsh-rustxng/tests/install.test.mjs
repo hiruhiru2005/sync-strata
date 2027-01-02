@@ -9,10 +9,10 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PINNED_VERSION, assetName, installBinary, resolveTarget } from '../lib/install-binary.js';
+import { PINNED_VERSION, RELEASE_BASE, assetName, assetUrl, installBinary, readSearchSource, resolveTarget } from '../lib/install-binary.js';
 
 let failures = 0;
 const check = async (name, fn) => {
@@ -87,11 +87,13 @@ try {
     assert.ok((statSync(installed.path).mode & 0o111) !== 0, 'expected an executable bit');
   });
 
-  // Sync-Strata (11/26): GitHub is gone; no "latest" lookup, the pinned version from GitLab's package registry
-  await check('asks no API and downloads the pinned version from GitLab', () => {
-    assert.ok(!calls.some((url) => url.includes('api.github.com') || url.includes('/releases/latest')), calls.join('\n'));
+  // Sync-Strata (0.3.1, GH #33): pinned v1.0.0 from GitHub RustXNG/RustXNG Releases (no API call, no dead GitLab 404)
+  await check('asks no API and downloads the pinned v1.0.0 version from GitHub RustXNG/RustXNG', () => {
+    assert.equal(PINNED_VERSION, '1.0.0');
+    assert.equal(RELEASE_BASE, 'https://github.com/RustXNG/RustXNG/releases/download');
+    assert.ok(!calls.some((url) => url.includes('api.github.com') || url.includes('/releases/latest') || url.includes('gitlab.com')), calls.join('\n'));
     assert.ok(
-      calls.some((url) => url === `https://gitlab.com/api/v4/projects/89398191/packages/generic/rustxng/${PINNED_VERSION}/rustxng-v${PINNED_VERSION}-aarch64-apple-darwin`),
+      calls.some((url) => url === `https://github.com/RustXNG/RustXNG/releases/download/v${PINNED_VERSION}/rustxng-v${PINNED_VERSION}-aarch64-apple-darwin`),
       calls.join('\n'),
     );
   });
@@ -128,13 +130,94 @@ try {
     log: () => {},
   });
 
-  await check('uses the pinned version without any API (GitLab URL)', () => {
+  await check('uses the pinned version without any API (GitHub RustXNG/RustXNG URL)', () => {
     assert.equal(offline.ok, true, JSON.stringify(offline));
     assert.equal(offline.tag, `v${PINNED_VERSION}`);
     assert.ok(
-      offlineCalls.some((url) => url.includes(`/packages/generic/rustxng/${PINNED_VERSION}/`)),
+      offlineCalls.some((url) => url.includes(`/RustXNG/RustXNG/releases/download/v${PINNED_VERSION}/`)),
       offlineCalls.join('\n'),
     );
+  });
+
+  // --- 3. GH #33 regression tests: search-source.json + atomic rollback on 404/checksum ---
+  const ssHome = join(root, 'ss-home');
+  const ssRun = join(ssHome, 'run');
+  const ssBin = join(ssHome, 'dsh-home', 'bin');
+  mkdirSync(ssRun, { recursive: true });
+  mkdirSync(ssBin, { recursive: true });
+  const ssFile = join(ssRun, 'search-source.json');
+  writeFileSync(
+    ssFile,
+    JSON.stringify({
+      url: 'https://github.com/RustXNG/RustXNG/releases/download/v1.0.0/rustxng-v1.0.0-x86_64-pc-windows-msvc.exe',
+      kind: 'ok',
+      at: Date.now() / 1000,
+    }),
+  );
+  const ssCalls = [];
+  const ssRes = await installBinary({
+    dir: ssBin,
+    version: '1.0.0',
+    platform: 'win32',
+    arch: 'x64',
+    env: { SYNC_HOME: ssHome },
+    fetchImpl: stubFetch({ calls: ssCalls }),
+    log: () => {},
+  });
+  await check('reads search-source.json and resolves GitHub v1.0.0 Windows URL', () => {
+    const parsed = readSearchSource({ dir: ssBin, env: { SYNC_HOME: ssHome } });
+    assert.equal(parsed?.base, 'https://github.com/RustXNG/RustXNG/releases/download');
+    assert.equal(ssRes.ok, true, JSON.stringify(ssRes));
+    assert.ok(
+      ssCalls.includes('https://github.com/RustXNG/RustXNG/releases/download/v1.0.0/rustxng-v1.0.0-x86_64-pc-windows-msvc.exe'),
+      ssCalls.join('\n'),
+    );
+    assert.equal(
+      assetUrl('v1.0.0', 'rustxng-v1.0.0-x86_64-pc-windows-msvc.exe'),
+      'https://github.com/RustXNG/RustXNG/releases/download/v1.0.0/rustxng-v1.0.0-x86_64-pc-windows-msvc.exe',
+    );
+  });
+
+  // Rollback test A: stranded .old backup is automatically restored when download returns 404
+  const rb404Dir = join(root, 'rb-404');
+  mkdirSync(rb404Dir, { recursive: true });
+  const rbExe = join(rb404Dir, 'rustxng.exe');
+  const rbOld = `${rbExe}.old`;
+  writeFileSync(rbOld, 'OLD-WORKING-RUSTXNG-0.32');
+  const fail404 = await installBinary({
+    dir: rb404Dir,
+    version: '1.0.0',
+    platform: 'win32',
+    arch: 'x64',
+    fetchImpl: async () => ({ ok: false, status: 404, text: async () => 'Not Found' }),
+    log: () => {},
+  });
+  await check('restores .old backup on HTTP 404 instead of stranding user without rustxng.exe', () => {
+    assert.equal(fail404.ok, false);
+    assert.equal(fail404.code, 'network');
+    assert.equal(fail404.restored, true);
+    assert.equal(existsSync(rbExe), true, 'rustxng.exe must be restored from .old');
+    assert.equal(readFileSync(rbExe, 'utf8'), 'OLD-WORKING-RUSTXNG-0.32');
+  });
+
+  // Rollback test B: force=true upgrade failure keeps existing rustxng.exe completely intact
+  const keepDir = join(root, 'keep-existing');
+  mkdirSync(keepDir, { recursive: true });
+  const keepExe = join(keepDir, 'rustxng.exe');
+  writeFileSync(keepExe, 'EXISTING-WORKING-BINARY');
+  const force404 = await installBinary({
+    dir: keepDir,
+    version: '1.0.0',
+    force: true,
+    platform: 'win32',
+    arch: 'x64',
+    fetchImpl: async () => ({ ok: false, status: 404, text: async () => 'Not Found' }),
+    log: () => {},
+  });
+  await check('keeps existing binary intact when force upgrade fails with 404', () => {
+    assert.equal(force404.ok, false);
+    assert.equal(existsSync(keepExe), true);
+    assert.equal(readFileSync(keepExe, 'utf8'), 'EXISTING-WORKING-BINARY');
   });
 
   // Sync-Strata (11/26): the launcher's pinned checksum

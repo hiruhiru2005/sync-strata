@@ -5,7 +5,35 @@
  * the model can also reach RustXNG directly with the options the seam does not expose
  * (engine shortcut, category, time range, language) and can diagnose the instance.
  */
-import { readLive } from './rustxng-client.js';
+import { RustxngError, WEB_ABORTED, WEB_PROVIDER_ERROR, readLive } from './rustxng-client.js';
+import { directFallbackSearch, isFallbackDisabled } from './fallback-search.js';
+
+const BENIGN_START_REASONS = new Set(['auto-start is off', 'already managed', 'the instance already answers']);
+
+function readStartupError(getLastError, startOutcome, startThrown) {
+  if (typeof getLastError === 'function') {
+    try {
+      const value = getLastError();
+      if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    } catch {
+      /* ignore diagnostic lookup failure */
+    }
+  }
+  if (startThrown !== undefined) {
+    const msg = startThrown instanceof Error ? startThrown.message : String(startThrown);
+    if (msg.trim() !== '') return msg.trim();
+  }
+  if (
+    startOutcome !== null &&
+    typeof startOutcome === 'object' &&
+    startOutcome.started === false &&
+    typeof startOutcome.reason === 'string'
+  ) {
+    const reason = startOutcome.reason.trim();
+    if (reason !== '' && !BENIGN_START_REASONS.has(reason)) return reason;
+  }
+  return undefined;
+}
 
 const TEXT_OUTPUT = {
   schema: { type: 'string' },
@@ -86,7 +114,7 @@ export function formatSearchOutcome(outcome, request) {
  * @param {() => string[]} options.statusLines Extra diagnostic lines (provider state, selection state).
  * @returns {Array<object>} Tool definitions.
  */
-export function buildRustxngTools({ defineTool, client, getConfig, statusLines, ensureSelected, ensureStarted } = {}) {
+export function buildRustxngTools({ defineTool, client, getConfig, statusLines, ensureSelected, ensureStarted, getLastError } = {}) {
   const config = () => (typeof getConfig === 'function' ? getConfig() : getConfig) ?? {};
 
   const searchTool = defineTool({
@@ -137,23 +165,60 @@ export function buildRustxngTools({ defineTool, client, getConfig, statusLines, 
       // Tool calls run on the agent's context, so this is also where auto-start belongs:
       // without it, a tool-only setup never starts the instance and always gets ECONNREFUSED.
       // A failed start is not fatal here — the search below reports the connection problem.
+      let startOutcome;
+      let startThrown;
       try {
-        await ensureStarted?.();
-      } catch {
-        /* reported by the search itself */
+        startOutcome = await ensureStarted?.();
+      } catch (err) {
+        startThrown = err;
       }
       const cfg = config();
-      const outcome = await client.search(
-        {
-          query: args?.query,
-          limit: Number.isFinite(args?.limit) ? Number(args.limit) : undefined,
-          engine: typeof args?.engine === 'string' ? args.engine : '',
-          categories: typeof args?.category === 'string' && args.category.trim() !== '' ? [args.category.trim()] : undefined,
-          language: typeof args?.language === 'string' ? args.language : undefined,
-          timeRange: typeof args?.time_range === 'string' ? args.time_range : undefined,
-        },
-        exec?.signal,
-      );
+      const limit = Number.isFinite(args?.limit) ? Number(args.limit) : undefined;
+      let outcome;
+      try {
+        outcome = await client.search(
+          {
+            query: args?.query,
+            limit,
+            engine: typeof args?.engine === 'string' ? args.engine : '',
+            categories: typeof args?.category === 'string' && args.category.trim() !== '' ? [args.category.trim()] : undefined,
+            language: typeof args?.language === 'string' ? args.language : undefined,
+            timeRange: typeof args?.time_range === 'string' ? args.time_range : undefined,
+          },
+          exec?.signal,
+        );
+      } catch (error) {
+        const query = String(args?.query ?? '').trim();
+        if (exec?.signal?.aborted === true || error?.code === WEB_ABORTED) {
+          throw error;
+        }
+        const baseError =
+          error instanceof RustxngError
+            ? error
+            : new RustxngError(`RustXNG search failed: ${String(error)}`, WEB_PROVIDER_ERROR, { cause: error });
+        const startupError = readStartupError(getLastError, startOutcome, startThrown);
+        const primaryError =
+          startupError !== undefined && !baseError.message.includes(startupError)
+            ? new RustxngError(`${baseError.message}\nStartup detail: ${startupError}`, baseError.code, {
+                cause: baseError,
+              })
+            : baseError;
+        if (query === '' || isFallbackDisabled()) {
+          throw primaryError;
+        }
+        try {
+          outcome = await directFallbackSearch({ query, limit }, { signal: exec?.signal });
+        } catch (fallbackError) {
+          if (exec?.signal?.aborted === true || fallbackError?.code === WEB_ABORTED) {
+            throw fallbackError;
+          }
+          throw new RustxngError(
+            `${primaryError.message}\nDirect fallback search failed: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+            WEB_PROVIDER_ERROR,
+            { cause: fallbackError },
+          );
+        }
+      }
       if (outcome.sources.length === 0 && outcome.content === undefined) {
         return (
           `RustXNG returned no results for ${JSON.stringify(args?.query ?? '')}.\n` +

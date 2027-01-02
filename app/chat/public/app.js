@@ -220,7 +220,7 @@ function AuthView(kind) {
   const meta = document.querySelector('meta[name="dsh-version"]');
   window.dshVersion = meta && /^\d+$/.test(meta.content) ? meta.content : null;
   async function checkVersion() {
-    if (!window.dshVersion || document.hidden) return;
+    if (!window.dshVersion || document.hidden || Store.S.conn === "stopped") return;
     try {
       const { v } = await (await fetch("/m/version", { cache: "no-store" })).json();
       if (!v || v === window.dshVersion) return;

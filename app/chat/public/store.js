@@ -5,7 +5,7 @@
 
 const Store = (() => {
   const S = {
-    conn: "connecting", // connecting | online | offline | unauthorized | forbidden
+    conn: "connecting", // connecting | online | offline | unauthorized | forbidden | stopped
     connError: "",
     clientId: null,
     sessions: new Map(), // sessionId -> SessionSummary
@@ -22,6 +22,9 @@ const Store = (() => {
   const listeners = new Set();
   let stops = [];
   let retry = null;
+  let strataTimer = null;
+  let liveTimer = null;
+  let stopped = false;
   let backoff = 1000;
   let generation = 0;
 
@@ -55,7 +58,27 @@ const Store = (() => {
     emit("conn");
   }
 
+  // 0.3.1 Issue #36: once the user asks to stop everything, halt all reconnect/polling loops cleanly
+  // so the window never spins on "Waiting to reconnect (Failed to fetch)".
+  function markStopped() {
+    if (stopped) return;
+    stopped = true;
+    generation++;
+    clearTimeout(retry);
+    retry = null;
+    clearTimeout(strataTimer);
+    strataTimer = null;
+    clearTimeout(liveTimer);
+    liveTimer = null;
+    stopStreams();
+    if (typeof Api !== "undefined" && Api && Api.mux && typeof Api.mux.close === "function") Api.mux.close();
+    S.strata = null;
+    setConn("stopped", "");
+    emit("strata");
+  }
+
   function fail(e) {
+    if (stopped) return;
     // 11/16 係 G2: the relay's own 401 for a phone whose login was taken back / ended carries {"device": …}: go to the pairing page,
     // which says so (dsh's own 401, a missing dsh login, goes on to the "log in to dsh" screen as before)
     if (e.status === 401 && /"device"\s*:/.test(String(e.message || ""))) { location.replace("/m/pair.html#expired"); return; }
@@ -66,12 +89,13 @@ const Store = (() => {
   }
 
   function scheduleRetry() {
-    if (retry || document.hidden) return;
+    if (stopped || retry || document.hidden) return;
     retry = setTimeout(() => { retry = null; start(); }, backoff);
     backoff = Math.min(backoff * 2, 15000);
   }
 
   async function start() {
+    if (stopped) return;
     const gen = ++generation;
     clearTimeout(retry);
     retry = null;
@@ -81,10 +105,10 @@ const Store = (() => {
     try {
       [list] = await Promise.all([Api.listSessions(), loadPurged()]);
     } catch (e) {
-      if (gen === generation) fail(e);
+      if (!stopped && gen === generation) fail(e);
       return;
     }
-    if (gen !== generation) return;
+    if (stopped || gen !== generation) return;
     S.sessions = new Map(list.items.filter(isTop).filter(shown).map((s) => [s.sessionId, s]));
     S.children = new Map(list.items.filter((s) => !isTop(s)).filter(shown).map((s) => [s.sessionId, s]));
     if (!S.catalog) Api.modelCatalog().then((c) => { S.catalog = c; emit("catalog"); }).catch(() => {});
@@ -181,19 +205,24 @@ const Store = (() => {
   // Every second while something moves (Strata reading or writing, a session running, Strata starting or stopping),
   // so the counts beside "考え中" keep up; every 3 s otherwise.
   async function pollStrata() {
+    strataTimer = null;
+    if (stopped) return;
     if (!document.hidden) {
       try {
         const got = await (await fetch("/m/strata", { cache: "no-store" })).json();
+        if (stopped) return;
         S.strata = got && got.online ? newerLive(got) : got;
       } catch {
+        if (stopped) return;
         S.strata = null;
       }
       emit("strata");
     }
+    if (stopped) return;
     const st = S.strata;
     const moving = (st && st.online && (st.state === "reading" || st.state === "generating"))
       || (st && st.job && !st.job.endedAt) || runningAll().length > 0;
-    setTimeout(pollStrata, moving ? 1000 : 3000);
+    strataTimer = setTimeout(pollStrata, moving ? 1000 : 3000);
   }
 
   // 12/26 engine 3 (the owner: the live tok/s moved once a second): while something is read or written, the moving numbers alone, a few times a
@@ -210,13 +239,17 @@ const Store = (() => {
     return st;
   }
   async function pollLive() {
+    liveTimer = null;
+    if (stopped) return;
     const st = S.strata;
     const on = !document.hidden && liveMs > 0 && !!st && st.online
       && (st.state === "reading" || st.state === "generating" || runningAll().length > 0);
     if (on) {
       try {
         const r = await fetch("/m/strata/live", { cache: "no-store" });
+        if (stopped) return;
         const v = r.ok ? await r.json() : null;
+        if (stopped) return;
         if (r.status === 404 || (v && v.every === 0)) liveMs = 0;
         else if (v && v.every > 0) liveMs = v.every;
         const cur = S.strata;
@@ -227,18 +260,20 @@ const Store = (() => {
         }
       } catch { /* the relay is away: pollStrata says so */ }
     }
-    if (liveMs > 0) setTimeout(pollLive, on ? liveMs : 500);
+    if (!stopped && liveMs > 0) liveTimer = setTimeout(pollLive, on ? liveMs : 500);
   }
-  setTimeout(pollLive, 1000);
+  liveTimer = setTimeout(pollLive, 1000);
 
   Api.mux.onDown = () => {
+    if (stopped) return;
     if (S.conn === "online") setConn("offline", tr("Connection lost"));
     scheduleRetry();
   };
   document.addEventListener("visibilitychange", () => {
+    if (stopped) return;
     if (!document.hidden && (S.conn === "offline" || !Api.mux.connected())) start();
   });
-  window.addEventListener("online", () => start());
+  window.addEventListener("online", () => { if (!stopped) start(); });
 
   // --- read helpers used by the views ---
   function title(id) {
@@ -345,9 +380,13 @@ const Store = (() => {
     emit("projections", id);
   }
 
+  function removeWorkspace(workspaceId) {
+    onWorkspace({ type: "remove", workspaceId });
+  }
+
   return {
-    S, start, pollStrata, title, workspaceOf, workspaceName, pendingFor, selection, modelInfo, sortedSessions,
-    groupedSessions, archivedSessions, isPinned, isArchived, applyRegistry, setTitle, forget,
+    S, start, markStopped, pollStrata, title, workspaceOf, workspaceName, pendingFor, selection, modelInfo, sortedSessions,
+    groupedSessions, archivedSessions, isPinned, isArchived, applyRegistry, setTitle, forget, removeWorkspace,
     runningAll, childrenOf, runningUnder, subLabel, isChild, routeOf,
     on(f) { listeners.add(f); return () => listeners.delete(f); },
   };
@@ -408,5 +447,6 @@ const ICONS = {
   gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>',
   phone: '<svg viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.5" /><path d="M10.5 18.5h3" /></svg>',
   shield: '<svg viewBox="0 0 24 24"><path d="M12 3.5l7 2.8v5.2c0 4.3-2.9 7.6-7 9-4.1-1.4-7-4.7-7-9V6.3z" /></svg>',
+  download: '<svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 19.5h14" /></svg>',
 };
 const icon = (name, cls = "") => h("span", { class: `icon ${cls}`, html: ICONS[name] });

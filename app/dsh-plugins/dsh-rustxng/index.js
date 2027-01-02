@@ -12,7 +12,7 @@
  * Nothing here patches DSH: the provider and the selection field are the documented
  * extension points, which is why the plugin survives Harness upgrades.
  *
- * RustXNG: https://github.com/sahenjp/RustXNG (AGPL-3.0-or-later). This plugin only
+ * RustXNG: https://github.com/RustXNG/RustXNG (AGPL-3.0-or-later). This plugin only
  * talks to a separately installed instance over HTTP; it does not embed RustXNG code.
  */
 import { createRequire } from 'node:module';
@@ -84,8 +84,14 @@ export function hostResolutionBases(entry = process.argv[1]) {
       /* an entry point that cannot be resolved simply contributes no base */
     }
   }
+  if (typeof process.env.SYNC_DSH_ROOT === 'string' && process.env.SYNC_DSH_ROOT !== '') {
+    bases.push(join(process.env.SYNC_DSH_ROOT, 'package.json'));
+  }
   try {
-    bases.push(fileURLToPath(import.meta.url));
+    const here = fileURLToPath(import.meta.url);
+    bases.push(here);
+    bases.push(join(here, '..', '..', '..', 'package.json'));
+    bases.push(join(here, '..', '..', '..', '..', 'dsh', 'package.json'));
   } catch {
     /* not a file: module (a bundler) — skip this base */
   }
@@ -511,6 +517,7 @@ export function apply(ctx, config) {
           getSelection: selectionState,
           ensureStarted: ensureInstance,
           canStart: () => processManager.config().enabled === true,
+          getLastError: () => processManager.status().lastError,
           handOver: tryHandOver,
           log: (message) => {
             try {
@@ -766,6 +773,7 @@ export function apply(ctx, config) {
                 getConfig,
                 ensureSelected: tryHandOver,
                 ensureStarted: ensureInstance,
+                getLastError: () => processManager.status().lastError,
                 statusLines: () => [
                   `Provider: ${webState}`,
                   `Fetch provider: ${fetchState}`,

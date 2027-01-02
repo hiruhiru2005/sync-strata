@@ -187,16 +187,18 @@ function openSessionActions(id, opts = {}) {
 // --- workspaces ---
 
 // onPick(workspace | {workspaceId: "all"}) after a row is tapped. includeAll adds the "すべて" row used as a list filter.
-function openWorkspaceSheet({ currentId, includeAll = false, title = tr("Workspace"), onPick, onAdded }) {
+function openWorkspaceSheet({ currentId, includeAll = false, title = tr("Workspace"), onPick, onAdded, onRemoved }) {
   const list = h("div", { class: "ws-list" });
+  let activeId = currentId;
 
   function row(id, name, sub, w) {
-    const cur = id === currentId;
+    const cur = id === activeId;
     return h("div", { class: `ws-row${cur ? " current" : ""}` },
       h("button", { class: "ws-main", type: "button", onclick: () => { s.close(); onPick(w || { workspaceId: id }); } },
         h("div", { class: "ws-name" }, name, cur ? icon("check", "small") : null),
         sub ? h("div", { class: "ws-path muted small" }, sub) : null),
-      w ? h("button", { class: "icon-btn small", type: "button", "aria-label": tr("Rename"), html: ICONS.edit, onclick: () => renameWorkspace(w) }) : null);
+      w ? h("button", { class: "icon-btn small", type: "button", "aria-label": tr("Rename"), html: ICONS.edit, onclick: () => renameWorkspace(w) }) : null,
+      w ? h("button", { class: "icon-btn small danger-icon", type: "button", "aria-label": tr("Remove workspace"), html: ICONS.trash, onclick: () => removeWorkspace(w) }) : null);
   }
 
   function render() {
@@ -215,6 +217,20 @@ function openWorkspaceSheet({ currentId, includeAll = false, title = tr("Workspa
     });
   }
 
+  async function removeWorkspace(w) {
+    const ok = await confirmRemoveWorkspace(w);
+    if (!ok) return;
+    if (activeId === w.workspaceId) {
+      const next = includeAll ? { workspaceId: "all" } : (Store.S.workspaces[0] || null);
+      activeId = next ? next.workspaceId : null;
+      if (onRemoved) onRemoved(w, next);
+      else if (next && onPick) onPick(next);
+    } else if (onRemoved) {
+      onRemoved(w, null);
+    }
+    render();
+  }
+
   const off = Store.on((topic) => { if (topic === "workspaces") render(); });
   const s = openSheet([
     h("div", { class: "sheet-title" }, title),
@@ -224,12 +240,125 @@ function openWorkspaceSheet({ currentId, includeAll = false, title = tr("Workspa
   render();
 }
 
-// dsh composes its folder browser only for remote setups; on this PC it offers a native dialog that opens on the
-// PC's own screen, which a phone cannot use. So the folder is typed as a path and dsh checks that it exists.
+// 0.3.1 P1-3 + P2-2: shared non-destructive workspace unregister helper (used by both Workspace sheet & sidebar project header)
+async function confirmRemoveWorkspace(w) {
+  const name = Store.workspaceName(w);
+  const ok = await confirmSheet({
+    title: tr("Remove “{0}” from workspaces?", [name]),
+    message: [tr("Only the registration is removed. The folder and files on your PC are not deleted."), w.path || ""].filter(Boolean).join("\n"),
+    okLabel: tr("Remove"), danger: true,
+  });
+  if (!ok) return false;
+  try {
+    await Api.deleteWorkspace(w.workspaceId);
+    if (Store.removeWorkspace) Store.removeWorkspace(w.workspaceId);
+    try {
+      if (localStorage.getItem("dsh-mobile-filter") === w.workspaceId) localStorage.setItem("dsh-mobile-filter", "all");
+      if (localStorage.getItem("dsh-mobile-workspace") === w.workspaceId) localStorage.removeItem("dsh-mobile-workspace");
+    } catch { /* private mode */ }
+    toast(tr("Workspace removed"));
+    return true;
+  } catch (e) {
+    toast(errorText(e));
+    return false;
+  }
+}
+
+// 0.3.1 P2-1: fallback directory browser sheet powered by GET /api/fs/list (works on remote browsers and headless Linux)
+function openFolderBrowser({ initialPath = "", onChoose }) {
+  let curPath = initialPath || "";
+  let parentPath = null;
+  let homePath = "";
+  const pathEl = h("div", { class: "fs-path muted small" }, curPath || tr("Loading…"));
+  const navBar = h("div", { class: "fs-nav" });
+  const listEl = h("div", { class: "fs-list" });
+  const pickBtn = h("button", { class: "btn primary", type: "button", disabled: true }, tr("Select this folder"));
+  let seq = 0;
+
+  async function load(p) {
+    const my = ++seq;
+    listEl.replaceChildren(h("div", { class: "sheet-note muted" }, tr("Loading…")));
+    try {
+      const q = p ? `?path=${encodeURIComponent(p)}` : "";
+      const r = await fetch(`/api/fs/list${q}`, { credentials: "same-origin", cache: "no-store" });
+      const b = await r.json().catch(() => ({}));
+      if (my !== seq) return;
+      if (!r.ok || !b.ok) throw new Error(b.error || tr("Failed (HTTP {0})", [r.status]));
+      curPath = b.path || "";
+      parentPath = b.parent !== undefined ? b.parent : null;
+      homePath = b.home || homePath;
+      pathEl.textContent = curPath || tr("Drives");
+      pickBtn.disabled = !curPath;
+      navBar.replaceChildren(
+        parentPath !== null
+          ? h("button", { class: "btn slim ghost", type: "button", onclick: () => load(parentPath) }, tr("Up"))
+          : null,
+        homePath && homePath !== curPath
+          ? h("button", { class: "btn slim ghost", type: "button", onclick: () => load(homePath) }, tr("Home"))
+          : null,
+      );
+      const dirs = Array.isArray(b.dirs) ? b.dirs : [];
+      if (!dirs.length) {
+        listEl.replaceChildren(h("div", { class: "sheet-note muted" }, tr("No subfolders")));
+      } else {
+        listEl.replaceChildren(...dirs.map((d) => h("button", { class: "sheet-item with-icon fs-row", type: "button", onclick: () => load(d.path) },
+          icon("folder", "small"), h("span", { class: "fs-name ellipsis" }, d.name))));
+      }
+    } catch (e) {
+      if (my !== seq) return;
+      listEl.replaceChildren(h("div", { class: "sheet-note fit-warn" }, errorText(e)));
+    }
+  }
+
+  pickBtn.addEventListener("click", () => {
+    if (!curPath) return;
+    s.close();
+    if (onChoose) onChoose(curPath);
+  });
+  const s = openSheet([
+    h("div", { class: "sheet-title" }, tr("Choose a folder")),
+    pathEl,
+    navBar,
+    listEl,
+    h("div", { class: "form-actions" },
+      h("button", { class: "btn ghost", type: "button", onclick: () => s.close() }, tr("Cancel")),
+      pickBtn),
+  ]);
+  load(curPath);
+}
+
+// 0.3.1 P2-1: try native OS folder dialog first (localhost PC); automatically fall back to built-in /api/fs/list browser.
+async function pickFolderInto(input) {
+  const initialPath = (input && input.value ? input.value.trim() : "");
+  let b = null;
+  try {
+    const r = await fetch("/api/workspace/pick", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-dsh-mobile": "1" },
+      credentials: "same-origin",
+      cache: "no-store",
+      body: JSON.stringify({ initialPath }),
+    });
+    b = await r.json().catch(() => null);
+  } catch { b = { ok: false, fallback: "browse" }; }
+  if (b && b.ok && b.path) {
+    input.value = b.path;
+    input.focus();
+    return;
+  }
+  if (b && b.cancelled) return;
+  openFolderBrowser({
+    initialPath,
+    onChoose: (p) => { input.value = p; input.focus(); },
+  });
+}
+
+// 0.3.1 P2-1: supports typing a path, native OS folder picker ("Browse…"), and fallback server directory browser.
 function openAddWorkspace({ onAdded }) {
   openPrompt({
     title: tr("Add a folder"), placeholder: tr("e.g. {0}", [DSH_CONFIG.workspacePathExample]), okLabel: tr("Add"),
-    note: tr("Type the path of a folder on this PC. It becomes a workspace, and work happens there."),
+    note: tr("Type the path of a folder on this PC, or press Browse to pick one."),
+    extraAction: { label: tr("Browse…"), onClick: pickFolderInto },
     onSubmit: async (v) => {
       const r = await Api.createWorkspace(v.replace(/^["']+|["']+$/g, "").trim());
       toast(r.created ? tr("Added as a workspace") : tr("This folder is already registered"));

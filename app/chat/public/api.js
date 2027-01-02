@@ -163,5 +163,6 @@ const Api = (() => {
     unarchive: (sessionId) => call("workspace/unarchiveSession", { request: { sessionId } }),
     createWorkspace: (path) => call("workspace/create", { request: { path } }),
     renameWorkspace: (workspaceId, title) => call("workspace/rename", { request: { workspaceId, title } }),
+    deleteWorkspace: (workspaceId) => call("workspace/delete", { request: { workspaceId } }),
   };
 })();

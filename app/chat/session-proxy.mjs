@@ -76,20 +76,21 @@ const MAX_BYTES = Number(process.env.MAX_GIB || 24) * 2 ** 30;
 // written) free.  Without CAP_LARGEST (the setting has a value, or no launcher) MAX_GIB is the cap, as before.
 const CAP_LARGEST = Number(process.env.CAP_LARGEST || 0);
 const CAP_FREE_FLOOR = Number(process.env.CAP_FREE_FLOOR_GIB || 10) * 2 ** 30;
-// 12/04 engine 3 (the long-context type; the manager's decision 17:31, 6): a conversation over LONG_TOKENS (262,144) is "long" (Melc-L's
-// 1M context; about 10 GB a file at 9,440 B a token).  long_sessions off (the default) = not saved; one = saved, and the other long file dropped (one is
-// kept).  The setting is read from the launcher's settings.json (SYNC_SETTINGS_FILE) at each save, so a change takes effect at once;
-// LONG_SAVE is the value at the start (and the value without the file).  A long file is written only when the drive keeps
-// CAP_FREE_FLOOR free after it (its size guessed from the files' bytes per token, else LONG_BYTES_PER_TOKEN).  Long files stay out of
-// the normal cap (capBytes, prune): they neither grow it nor make the normal files go.
+// 0.3.1 P1-6 (GH#26): defer synchronous SSD saves on RAM-parkable multi-agent switches; flush periodically / on idle / on clean shutdown.
+const SSD_FLUSH_INTERVAL_MS = Math.max(0, Number(process.env.SSD_FLUSH_INTERVAL_MS ?? 300000));
+const SSD_IDLE_FLUSH_MS = Math.max(0, Number(process.env.SSD_IDLE_FLUSH_MS ?? 30000));
+// 0.3.1 P1-9: fast save-live grace timeout + drain hold window so shutdown never hangs 120s or lets queued turns race in.
+const SAVE_LIVE_GRACE_MS = Math.max(0, Math.min(120000, Number(process.env.SAVE_LIVE_GRACE_MS ?? 8000)));
+const SAVE_LIVE_CANCEL_WAIT_MS = Math.max(500, Math.min(15000, Number(process.env.SAVE_LIVE_CANCEL_WAIT_MS ?? 2500)));
+const SAVE_LIVE_DRAIN_HOLD_MS = Math.max(0, Math.min(30000, Number(process.env.SAVE_LIVE_DRAIN_HOLD_MS ?? 3000)));
+// 0.3.1 P1-10: startup warm-up gate max duration (bounds how long held requests wait for launcher boot + warm/warm-head).
+const WARM_GATE_DEFAULT_MS = Math.max(1000, Math.min(300000, Number(process.env.WARM_GATE_MS ?? 180000)));
+// 0.3.1 P1-8: unified file-size + CAP_FREE_FLOOR (10 GiB) + total-cache-budget LRU eviction replaces the hardcoded 1-long-file cap.
 const LONG_TOKENS = Number(process.env.LONG_TOKENS || 262144);
-// 12/04 (engine 2's review 18:33, 1): 10240 - on the safe side of Melc-L's 9,440 B a token (engine 1 18:36, conversation_snapshot.cpp:
-// a full-attention layer and cell = the int8 K 512 + its scales 16 + the q4 V 288 + the index keys 128 = 944 B, 10 layers), about 8% over
 const LONG_BYTES_PER_TOKEN = 10240;
-const LONG_REF_MIN_TOKENS = 32768;   // 12/04 (engine 2's review 18:35): the least tokens of a file whose bytes a token are used for the guess
+const LONG_REF_MIN_TOKENS = 16384;
 const SETTINGS_FILE = process.env.SYNC_SETTINGS_FILE || "";
 function longSave() {
-  // 12/07 (engine 3): sync up --long-sessions - the start's value while this proxy runs, before the settings file
   if (process.env.LONG_SAVE_ONCE === "1") return process.env.LONG_SAVE === "one" ? "one" : "off";
   if (SETTINGS_FILE) {
     try {
@@ -99,11 +100,8 @@ function longSave() {
   }
   return process.env.LONG_SAVE === "one" ? "one" : "off";
 }
-// 12/22 GH#26: RAM conversation cache priority mode (auto | ssd | ram-only), hot-reloaded from settings.json like long_sessions.
-//   auto (default): use engine RAM conversation cache first; skip SSD save/restore while parked in RAM; fall back to SSD when RAM cache is off, evicted, or after restart.
-//   ssd: legacy behavior (always SSD save/restore on switch).
-//   ram-only: never write or restore SSD session files on conversation switches (strictly zero SSD wear during active switching).
-const normRamMode = (v) => (v === "ssd" || v === "ram-only" ? v : "auto");
+// 12/22 GH#26 + 0.3.1 P1-6: RAM conversation cache priority mode (auto | ssd | ram-only), hot-reloaded from settings.json.
+const normRamMode = (v) => (v === "ssd" || v === "ssd-only" ? "ssd" : v === "ram-only" ? "ram-only" : "auto");
 function ramCacheMode() {
   if (process.env.RAM_CACHE_MODE_ONCE === "1") return normRamMode(process.env.RAM_CACHE_MODE);
   if (SETTINGS_FILE) {
@@ -518,55 +516,96 @@ function drop(e, why) {
   log(`dropped ${e.file} (${why})`);
 }
 const totalBytes = () => entries.reduce((s, e) => s + (e.bytes || 0), 0);
-// 12/04 (the long-context type): the normal files (a long one stays out of the cap: see LONG_TOKENS)
-const normalEntries = () => entries.filter((e) => !isLong(e.tokens));
-const normalBytes = () => normalEntries().reduce((s, e) => s + (e.bytes || 0), 0);
-// 11/27: the cap now (see CAP_LARGEST).  The drive's room counts the files' total as theirs: free now + the files - the floor.
-// When the free space cannot be read, MAX_GIB alone (as before).  12/04: of the normal files (the largest normal one; the room counts
-// the normal files' total as theirs, a long file's bytes as taken)
+// 0.3.1 P1-8: unified actual byte-size + CAP_FREE_FLOOR (10 GiB) + total-cache-budget LRU policy.
+// Free space helper (supports deterministic test overrides via PROXY_FREE_BYTES_FILE / PROXY_FREE_BYTES_OVERRIDE).
+function freeBytesOf(dir = DIR) {
+  if (process.env.PROXY_FREE_BYTES_FILE) {
+    try {
+      const v = Number(fs.readFileSync(process.env.PROXY_FREE_BYTES_FILE, "utf8").trim());
+      if (Number.isFinite(v) && v >= 0) return v;
+    } catch { /* fall through */ }
+  }
+  if (process.env.PROXY_FREE_BYTES_OVERRIDE !== undefined && process.env.PROXY_FREE_BYTES_OVERRIDE !== "") {
+    const v = Number(process.env.PROXY_FREE_BYTES_OVERRIDE);
+    if (Number.isFinite(v) && v >= 0) return v;
+  }
+  try {
+    const st = fs.statfsSync(dir);
+    return Number(st.bavail) * Number(st.bsize);
+  } catch { return null; }
+}
+let ssdSavePausedLowDisk = false;
+let ssdSavePausedInfo = null;
+function guessSaveBytes(tokens, ck = "") {
+  const known = entries.filter((e) => (e.tokens || 0) >= LONG_REF_MIN_TOKENS && (e.bytes || 0) > 0);
+  const sameKey = ck ? known.filter((e) => keyOk(e, ck)) : [];
+  const pool = sameKey.length ? sameKey : known;
+  let per = 0;
+  if (pool.length) {
+    const ref = pool.reduce((m, e) => (e.tokens > m.tokens ? e : m));
+    per = ref.bytes / ref.tokens;
+  } else if (ramLastCc && Number(ramLastCc.bytes_per_token) > 0) {
+    per = Number(ramLastCc.bytes_per_token);
+  } else {
+    per = LONG_BYTES_PER_TOKEN;
+  }
+  return Math.max(1024 * 1024, Math.round((tokens || 0) * per));
+}
 function capBytes() {
-  if (!(CAP_LARGEST > 0)) return MAX_BYTES;
-  const largest = normalEntries().reduce((m, e) => Math.max(m, e.bytes || 0), 0);
-  let room = 0;
-  try {
-    const st = fs.statfsSync(DIR);
-    room = Number(st.bavail) * Number(st.bsize) + normalBytes() - CAP_FREE_FLOOR;
-  } catch { /* free space unknown */ }
-  return Math.max(MAX_BYTES, Math.min(CAP_LARGEST * largest, room));
+  const free = freeBytesOf(DIR);
+  const room = free != null ? Math.max(0, free + totalBytes() - CAP_FREE_FLOOR) : null;
+  if (!(CAP_LARGEST > 0)) return room != null ? Math.min(MAX_BYTES, room) : MAX_BYTES;
+  const largest = entries.reduce((m, e) => Math.max(m, e.bytes || 0), 0);
+  const base = Math.max(MAX_BYTES, CAP_LARGEST * largest);
+  return room != null ? Math.min(base, room) : base;
 }
-// 12/04 (the long-context type): may a long conversation of this many tokens be saved now - the setting, and the drive's room after it
-function longSaveOk(tokens) {
-  if (longSave() !== "one") return { ok: false, why: `long (${fmt(tokens)} tokens): not kept (the setting long_sessions is off)` };
-  // 12/04 (engine 2's review 18:33, 1): the bytes a token from the long files (none: the file with the most tokens) only - a file also
-  // holds a part that does not grow with its length (the GDN state, about 63 MB for Melc-L), so a short file's bytes a token are far too
-  // many (70 KB at 1,000 tokens: 21 GB guessed for 300,000) and would refuse every long save
-  // 12/04 (engine 2's review 18:35, recommended): a file under LONG_REF_MIN_TOKENS is not used at all (its fixed part is too large a share:
-  // with only short files, the first long save would always be refused) - then the default, until a long file gives the measured value
-  const known = entries.filter((e) => e.tokens >= LONG_REF_MIN_TOKENS && e.bytes > 0);
-  const longs = known.filter((e) => isLong(e.tokens));
-  const ref = longs.length ? longs : known.length ? [known.reduce((m, e) => (e.tokens > m.tokens ? e : m))] : [];
-  const per = ref.reduce((m, e) => Math.max(m, e.bytes / e.tokens), 0) || LONG_BYTES_PER_TOKEN;
-  const guess = tokens * per;
-  const old = entries.filter((e) => isLong(e.tokens)).reduce((s, e) => s + (e.bytes || 0), 0);   // the long file it replaces
-  try {
-    const st = fs.statfsSync(DIR);
-    const free = Number(st.bavail) * Number(st.bsize) + old;
-    if (free - guess < CAP_FREE_FLOOR) return { ok: false, why: `long (${fmt(tokens)} tokens, about ${gib(guess)} GiB): the drive would keep less than ${gib(CAP_FREE_FLOOR)} GiB free` };
-  } catch { /* free space unknown: as for the normal files */ }
-  return { ok: true };
+function diskRoomOk(tokens, ck = "", keep = [], sameEntries = [], evictNow = false) {
+  const guess = guessSaveBytes(tokens, ck);
+  const free = freeBytesOf(DIR);
+  if (free == null) {
+    ssdSavePausedLowDisk = false;
+    ssdSavePausedInfo = null;
+    return { ok: true, guess, free: null };
+  }
+  const sameBytes = sameEntries.reduce((s, e) => s + (e.bytes || 0), 0);
+  if (free + sameBytes - guess >= CAP_FREE_FLOOR) {
+    ssdSavePausedLowDisk = false;
+    ssdSavePausedInfo = null;
+    return { ok: true, guess, free };
+  }
+  // Check whether evicting oldest unkept LRU entries can satisfy CAP_FREE_FLOOR without pausing saves.
+  const held = new Set([...keep, ...sameEntries].filter(Boolean));
+  const evictable = entries.filter((e) => !held.has(e)).sort((a, b) => a.usedAt - b.usedAt);
+  let reclaim = 0;
+  const victims = [];
+  for (const e of evictable) {
+    victims.push(e);
+    reclaim += e.bytes || 0;
+    if (free + sameBytes + reclaim - guess >= CAP_FREE_FLOOR) break;
+  }
+  if (free + sameBytes + reclaim - guess >= CAP_FREE_FLOOR) {
+    if (evictNow && victims.length) {
+      for (const v of victims) drop(v, `freeing room to keep ${gib(CAP_FREE_FLOOR)} GiB drive floor`);
+      writeIndex();
+    }
+    ssdSavePausedLowDisk = false;
+    ssdSavePausedInfo = null;
+    return { ok: true, guess, free: free + reclaim, evicted: victims.length };
+  }
+  const whyText = `low disk: free ${gib(free)} GiB would drop below ${gib(CAP_FREE_FLOOR)} GiB floor (need ~${gib(guess)} GiB)`;
+  ssdSavePausedLowDisk = true;
+  ssdSavePausedInfo = { free_bytes: free, floor_bytes: CAP_FREE_FLOOR, needed_bytes: guess, at: Date.now(), why: whyText };
+  return { ok: false, lowDisk: true, why: whyText, guess, free };
 }
-// keep: files no rule drops now (11/27: the file prepare() is about to restore, and the one save() just wrote).  Otherwise the
-// oldest used goes first, and the newest one stays even over the cap, as before.
+// keep: files no rule drops now (prepare's target restore and the file save() just wrote).
 function prune(keep = []) {
   const now = Date.now();
   const held = new Set(keep.filter(Boolean));
   for (const e of [...entries]) if (!held.has(e) && now - e.usedAt > MAX_AGE_MS) drop(e, "unused for 2 days");
   const oldest = () => entries.filter((e) => !held.has(e)).sort((a, b) => a.usedAt - b.usedAt)[0];
   while (entries.length > MAX_FILES && oldest()) drop(oldest(), `more than ${MAX_FILES} files`);
-  // 12/04 (the long-context type): the cap is of the normal files, and only they go for it (a long file has its own rule: one at most)
   const cap = capBytes();
-  const oldestNormal = () => normalEntries().filter((e) => !held.has(e)).sort((a, b) => a.usedAt - b.usedAt)[0];
-  while (normalEntries().length > 1 && normalBytes() > cap && oldestNormal()) drop(oldestNormal(), `more than ${gib(cap)} GiB`);
+  while (entries.length > 1 && totalBytes() > cap && oldest()) drop(oldest(), `more than ${gib(cap)} GiB`);
   writeIndex();
 }
 
@@ -628,7 +667,109 @@ function isTitleOfThinker(j, job) {
   return /\btitle\b/i.test(sys.slice(0, 400));
 }
 const stats = { requests: 0, continued: 0, saves: 0, restores: 0, refusals: 0, save_ms: 0, restore_ms: 0, warms: 0, warms_dropped: 0,
-  ram_hits: 0, ram_borrows: 0, ram_skips: 0, ram_evictions: 0, ram_misses: 0, ram_park_refused: 0, ram_disk_backups: 0, fork_pins: 0, decode_prewarms: 0 };
+  ram_hits: 0, ram_borrows: 0, ram_skips: 0, ram_deferred_saves: 0, idle_flushes: 0, ram_evictions: 0, ram_misses: 0, ram_park_refused: 0, ram_disk_backups: 0, fork_pins: 0, decode_prewarms: 0 };
+// 0.3.1 P1-6: track per-conversation dirty/last-SSD-save times so hot RAM-parkable switches skip synchronous SSD writes.
+const ssdFlushTrack = new Map();
+function convTrackKey(obj) {
+  if (!obj) return "";
+  if (obj.chat) return `chat:${obj.chat}`;
+  if (Array.isArray(obj.seq) && obj.seq.length >= 3) return `seq:${obj.seq.slice(0, 3).join("|")}`;
+  return "";
+}
+function noteConvDirty(obj) {
+  const k = convTrackKey(obj);
+  if (!k) return null;
+  let rec = ssdFlushTrack.get(k);
+  if (!rec) {
+    rec = { firstDirtyAt: Date.now(), lastSavedAt: 0 };
+    ssdFlushTrack.set(k, rec);
+    if (ssdFlushTrack.size > 256) ssdFlushTrack.delete(ssdFlushTrack.keys().next().value);
+  }
+  return rec;
+}
+function noteConvSaved(obj) {
+  const k = convTrackKey(obj);
+  if (!k) return;
+  const now = Date.now();
+  const rec = ssdFlushTrack.get(k) || { firstDirtyAt: now, lastSavedAt: now };
+  rec.lastSavedAt = now;
+  ssdFlushTrack.set(k, rec);
+}
+function shouldDeferSsdOnRamSwitch(entry) {
+  if (SSD_FLUSH_INTERVAL_MS <= 0) return false;
+  const rec = noteConvDirty(entry);
+  if (!rec) return true;
+  const ref = rec.lastSavedAt || rec.firstDirtyAt;
+  return (Date.now() - ref) < SSD_FLUSH_INTERVAL_MS;
+}
+let idleFlushTimer = null;
+function cancelIdleFlush() {
+  if (idleFlushTimer) { clearTimeout(idleFlushTimer); idleFlushTimer = null; }
+}
+function scheduleIdleFlush() {
+  cancelIdleFlush();
+  if (SSD_IDLE_FLUSH_MS <= 0 || draining || busy || queue.length) return;
+  if (ramCacheMode() !== "auto" || slotsOff()) return;
+  if (!live || live.fresh || live.noSave || (live.tokens || 0) < MIN_SAVE_TOKENS) return;
+  idleFlushTimer = setTimeout(async () => {
+    idleFlushTimer = null;
+    if (draining || busy || queue.length) return;
+    if (ramCacheMode() !== "auto" || slotsOff()) return;
+    if (!live || live.fresh || live.noSave || (live.tokens || 0) < MIN_SAVE_TOKENS) return;
+    busy = true;
+    try {
+      const top = await lastRequest();
+      if (top && top.id === lastId && !draining && !queue.length && live && !live.fresh && !live.noSave) {
+        log(`  idle SSD flush (${fmt(live.tokens)} tokens)`);
+        await save([]);
+        if (live && live.fresh) stats.idle_flushes++;
+      }
+    } catch (e) { log(`  idle SSD flush failed: ${e.message}`); }
+    busy = false;
+    if (!draining) pump();
+  }, SSD_IDLE_FLUSH_MS);
+  if (typeof idleFlushTimer.unref === "function") idleFlushTimer.unref();
+}
+// 0.3.1 P1-9: shutdown drain state; P1-10: engine generation & startup warm-up gate.
+let draining = false;
+let drainTimer = null;
+let engineGen = 1;
+let engineWasUp = false;
+let realRequestsThisEngine = 0;
+let realStartedThisEngine = false;
+let realInFlight = false;
+let warmGateActive = false;
+let warmGateUntil = 0;
+let lastEngineIdSeen = engineId();
+function noteEngineDown() {
+  if (engineWasUp || realRequestsThisEngine > 0 || realStartedThisEngine || live !== null || lastId !== null || warmed !== null || draining) {
+    engineWasUp = false;
+    realRequestsThisEngine = 0;
+    realStartedThisEngine = false;
+    live = null;
+    lastId = null;
+    warmed = null;
+    prefetchOff = false;
+    if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+    draining = false;
+    engineGen++;
+  }
+}
+function syncEngineIdReset() {
+  const cur = engineId();
+  if (cur && lastEngineIdSeen && cur !== lastEngineIdSeen) {
+    lastEngineIdSeen = cur;
+    noteEngineDown();
+  } else if (cur && !lastEngineIdSeen) {
+    lastEngineIdSeen = cur;
+  }
+}
+const hasLiveOrReal = () => !!(live || realRequestsThisEngine > 0 || realStartedThisEngine || realInFlight);
+const isWarmGateOpen = () => {
+  if (!warmGateActive) return false;
+  if (Date.now() >= warmGateUntil) { warmGateActive = false; warmGateUntil = 0; return false; }
+  return true;
+};
 // 12/22 GH#26: mirror of conversations parked in the engine's RAM cache (newest-used first, synced against GET /metrics conversation_cache)
 let ramParked = [];   // [{seq, tokens, chat, pinned, hn, ck, usedAt}]
 let ramEpoch = { parks: 0, restores: 0, evictions: 0, refused: 0 };
@@ -740,7 +881,17 @@ function call(method, pathname, body, timeoutMs, signal) {   // 16:1x: signal (t
 
 async function fetchMetrics() {
   const r = await call("GET", "/metrics", null, 5000);
-  if (r.status !== 200 || !r.body || !Array.isArray(r.body.requests)) return { top: undefined, cc: undefined };
+  if (r.status !== 200 || !r.body || !Array.isArray(r.body.requests)) {
+    if (r.status === 0) noteEngineDown();
+    return { top: undefined, cc: undefined };
+  }
+  const st = r.body.live && r.body.live.state;
+  if (!st || st === "unloaded") noteEngineDown();
+  else {
+    const top = r.body.requests[0] || null;
+    if (top === null && (lastId !== null || realRequestsThisEngine > 0 || realStartedThisEngine || live !== null)) noteEngineDown();
+    engineWasUp = true;
+  }
   return { top: r.body.requests[0] || null, cc: r.body.conversation_cache || null };
 }
 async function lastRequest() {
@@ -759,8 +910,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function strataState() {
   const r = await call("GET", "/metrics", null, 5000);
   const state = r.status === 200 && r.body && r.body.live && r.body.live.state;
-  if (!state) return "down";
-  return state === "unloaded" ? "off" : "up";
+  if (!state) { noteEngineDown(); return "down"; }
+  if (state === "unloaded") { noteEngineDown(); return "off"; }
+  engineWasUp = true;
+  return "up";
 }
 const canHold = (job) => !job.gone && Date.now() - (job.holdSince ??= Date.now()) < HOLD_MS;
 // 11/19 0.1.2: the server starts a stopped engine again only when a request reaches it, so holding requests while it was
@@ -775,6 +928,7 @@ async function holdUntilUp(job) {
   const t0 = Date.now();
   try {
     for (;;) {
+      if (draining) return "draining";
       const st = await strataState();
       if (st === "up") break;
       if (st === "off") {
@@ -788,6 +942,19 @@ async function holdUntilUp(job) {
       holding = job;
       if (!said) { log(`#${job.n} held: Strata is not answering; waiting for it (up to ${HOLD_MS / 60000} min)`); said = true; }
       await sleep(2000);
+    }
+    // 0.3.1 P1-10: while startup warm-up gate is open (and no real request has run on this engine yet),
+    // hold real requests briefly so launcher warm() + warm head finish cleanly without clobbering live KV.
+    if (!job.warm && !hasLiveOrReal() && isWarmGateOpen()) {
+      let gateSaid = false;
+      holding = job;
+      while (!job.gone && !draining && !hasLiveOrReal() && isWarmGateOpen()) {
+        if (queue.some((q) => !q.gone && q.warm)) return "yield_for_warm";
+        if (!gateSaid) { log(`#${job.n} held briefly for startup warm-up gate`); gateSaid = true; }
+        await sleep(100);
+      }
+      if (draining) return "draining";
+      if (!job.gone && queue.some((q) => !q.gone && q.warm) && !hasLiveOrReal()) return "yield_for_warm";
     }
   } finally {
     if (holding === job) holding = null;
@@ -817,16 +984,17 @@ async function slots(action, file) {
 
 // keep: the files the caller restores next (prepare); the prune after the save drops neither them nor the file just written.
 async function save(keep = []) {
-  // 12/04 (the long-context type): a long conversation only with the setting one and room on the drive
-  if (isLong(live.tokens)) {
-    const lo = longSaveOk(live.tokens);
-    if (!lo.ok) { log(`  not saved: ${lo.why}`); return; }
-  }
   // An older file of the same conversation is replaced (its messages are the start of what Strata holds now).
   // 12/10 (the move): a file holds at least its head (hn: 2 as before, or 1 + the head's messages) and the first user message
   // 12/15 (a): of the key the conversation was read under only (live.ck) - a file of other settings stays beside it
   const k = live.ck || "";
   const same = entries.filter((e) => e.seq.length >= (e.hn || 2) + 1 && isPrefix(e.seq, live.seq) && keyOk(e, k)).sort((a, b) => b.seq.length - a.seq.length);
+  // 0.3.1 P1-8: unified actual byte-size + CAP_FREE_FLOOR (10 GiB) + LRU pre-eviction check (no 1-long-file cap).
+  const room = diskRoomOk(live.tokens, k, keep, same, true);
+  if (!room.ok) {
+    log(`  not saved: ${room.why}`);
+    return;
+  }
   const e = same[0] || { file: `dsh-${crypto.randomBytes(4).toString("hex")}.bin` };
   const r = await slots("save", e.file);
   if (r.status !== 200) {
@@ -834,18 +1002,15 @@ async function save(keep = []) {
     log(`  save refused: ${why(r)} (${(r.ms / 1000).toFixed(1)} s)`);
     return;
   }
-  // 11/27: the chats whose conversation this file holds (dsh's ids; a file of an older proxy has none)
-  // 12/09 (fix 4, plan 3): pin - the conversation was read with a pin at the end of its head (Strata then keeps that checkpoint in the
-  // file too: restoring a file saved after fix 3 gave 6,869, one saved before it 5,622, 12/09 17:40).  true / false from this proxy on;
-  // a file of an older proxy has no pin field (unknown: taken as the root only)
   Object.assign(e, { seq: live.seq, tokens: r.body.n_saved, bytes: r.body.n_written, usedAt: Date.now(), chats: addChat(e.chats, live.chat),
-    pin: !!live.pinned && !live.forkPin, ...(live.hn && live.hn !== 2 ? { hn: live.hn } : {}) });   // 12/10 (the move): hn only when not 2 (the index stays as before)
-  if (k) { e.ck = k; delete e.refusedUnder; }   // 12/15 (a): written now under this key (without keys the index stays as before)
+    pin: !!live.pinned && !live.forkPin, ...(live.hn && live.hn !== 2 ? { hn: live.hn } : {}) });
+  if (k) { e.ck = k; delete e.refusedUnder; }
   if (!same[0]) entries.push(e);
   for (const old of same.slice(1)) drop(old, "superseded");
-  // 12/04 (the long-context type): one long file at most - the one just written stays
-  if (isLong(e.tokens)) for (const old of entries.filter((x) => x !== e && isLong(x.tokens))) drop(old, "one long conversation is kept");
   live.fresh = true;
+  noteConvSaved(live);
+  ssdSavePausedLowDisk = false;
+  ssdSavePausedInfo = null;
   stats.saves++;
   stats.save_ms += r.ms;
   log(`  saved ${e.file}: ${fmt(e.tokens)} tokens, ${gib(e.bytes)} GiB, ${(r.ms / 1000).toFixed(1)} s`);
@@ -908,7 +1073,7 @@ async function restore(e) {
 const HEAD_FILES = path.join(DIR, "head-files.json");
 const HEAD_FILES_MAX = HEAD_EFFORT_PREFETCH ? Math.max(4, Number(process.env.HEAD_FILES_MAX) || 6) : 4;   // 16:1x: 6 with the prefetch
 const HEAD_FILE_MIN_REUSED = 1000;
-const HEAD_FILE_GUESS = 512 * 2 ** 20;    // the room a head file needs, on the safe side (about 250-280 MB for Melc-L's head)
+const HEAD_FILE_GUESS = 256 * 2 ** 20;    // the room a head file needs, on the safe side (Balt ~91-112 MB, Melc-L ~250 MB)
 const HEAD_RUN = Date.now();             // this run: only a head file written in it is restored
 let headFiles = [];                      // [{file, mid, key, seq, hn, tokens, bytes, run, at, usedAt, bad}]
 // 14:2x (E2 14:16 mid 1): the first use (firstUseHeadFile) has a flag of its own: HEAD_FIRST_USE=0 = the head files of the warm-up only,
@@ -1311,7 +1476,10 @@ function withEffort(j, e) {
 }
 // pump(), when it ends with nothing queued
 function startPrefetch() {
-  if (!HEAD_EFFORT_PREFETCH || !HEAD_FILE_KEEP || ramCacheMode() === "ram-only" || prefetchOff || prefetchRun || !prefetchPending || busy || queue.length || slotsOff()) return;
+  if (!HEAD_EFFORT_PREFETCH || !HEAD_FILE_KEEP || ramCacheMode() === "ram-only" || prefetchOff || prefetchRun || !prefetchPending || busy || draining || hasLiveOrReal() || queue.length || slotsOff()) {
+    if (hasLiveOrReal()) prefetchPending = null;
+    return;
+  }
   const wjob = prefetchPending;
   prefetchPending = null;
   const ctl = { cancelled: false, by: null, at: 0, abort: null };
@@ -1559,6 +1727,12 @@ function applyForkPin(job, restoredMsgs = 0) {
 // Before a request: keep it as it is when it continues what Strata holds; otherwise save that and restore the longest
 // saved conversation the request continues, when that reaches further than what Strata would reuse anyway.
 async function prepare(job) {
+  if (job.startupWarm) {
+    job.note = "startup warm";
+    const { cc } = await fetchMetrics();
+    if (cc !== undefined) syncRamState(cc);
+    return;
+  }
   if (job.warm) {   // 11/18 W11: no save or restore around a warm-up (15:5x: but a usable head file of its head serves it)
     job.note = "warm head";
     // 0.3.0-beta.5.3 (E2-B53-2): populate ramLastCc before warm-up #1; inject strata_checkpoint=false on engines
@@ -1627,9 +1801,27 @@ async function prepare(job) {
     ? entries.filter((e) => keyOk(e, k) && e.seq.length < job.seq.length && isPrefix(e.seq, job.seq) && e.seq.length > common)   // 12/15 (a): of this key; 0.3.0-beta.5.4 (#32): strict prefix (< job.seq.length)
         .sort((a, b) => b.seq.length - a.seq.length)[0] || null
     : null;
-  // Case A: RAM cache hit (>= any SSD match) -> skip SSD restore; in auto mode, proactively back up `live`
-  // to SSD (~0.1s M5NS) ONLY when OS RAM headroom or eviction pressure puts parking at risk (0 SSD on ample RAM!).
-  if (ramOn && ramBest && (!ssdBest || ramBest.seq.length >= ssdBest.seq.length)) {
+  // Case A: RAM cache hit (>= any SSD match, OR SSD only leads by a small margin where RAM restore + delta prefill
+  // beats 2-28s SSD save+restore). 0.3.1 Linux multi-agent fix: breaks the 3-agent RAM<->SSD perpetual baton-relay
+  // where a single SSD restore leaves the evicted live chat 1 turn newer on SSD than in RAM (55-150 tok gap).
+  // 0.3.1 P1-6 (GH#26): skip synchronous SSD save blocking on hot RAM-parkable switches; flush periodically / on idle / saveLive().
+  const _rawMsgGap = Number(process.env.PROXY_RAM_PREFER_MAX_MSG_GAP ?? 6);
+  const _rawTokGap = Number(process.env.PROXY_RAM_PREFER_MAX_TOK_GAP ?? 4096);
+  const ramPreferMaxMsgGap = Number.isFinite(_rawMsgGap) ? Math.max(0, _rawMsgGap) : 6;
+  const ramPreferMaxTokGap = Number.isFinite(_rawTokGap) ? Math.max(0, _rawTokGap) : 4096;
+  let ramBeatsSsd = !ssdBest || (ramBest && ramBest.seq.length >= ssdBest.seq.length);
+  let ramSmallGapNote = null;
+  if (!ramBeatsSsd && ramOn && ramBest && ssdBest) {
+    const msgGap = ssdBest.seq.length - ramBest.seq.length;
+    const hasToks = Number(ssdBest.tokens) > 0 && Number(ramBest.tokens) > 0;
+    const tokGap = hasToks ? Math.max(0, Number(ssdBest.tokens) - Number(ramBest.tokens)) : Infinity;
+    if (hasToks && msgGap <= ramPreferMaxMsgGap && tokGap <= ramPreferMaxTokGap) {
+      ramBeatsSsd = true;
+      ramSmallGapNote = `  preferring RAM cache over slightly newer ${ssdBest.file} (gap +${msgGap} msgs / +${fmt(tokGap)} tok)`;
+    }
+  }
+  if (ramOn && ramBest && ramBeatsSsd) {
+    if (ramSmallGapNote) log(ramSmallGapNote);
     job.ramHit = ramBest;
     job.ramOutgoing = (live && !live.noSave && !job.compaction) ? { ...live } : null;
     job.ccBefore = cc ? { ...cc } : null;
@@ -1637,8 +1829,11 @@ async function prepare(job) {
     stats.ram_hits++;
     if (mode === "auto" && live && !live.fresh && !live.noSave && !job.compaction && live.tokens >= MIN_SAVE_TOKENS && !slotsOff()) {
       const risk = ramParkRisk(live, cc, ramBest);
-      if (risk.backup) {
-        log(`  hybrid RAM->disk backup before RAM switch (${risk.why})`);
+      if (risk.ok && shouldDeferSsdOnRamSwitch(live)) {
+        stats.ram_skips++;
+        stats.ram_deferred_saves++;
+      } else if (!risk.ok || risk.backup || (SSD_FLUSH_INTERVAL_MS > 0 && !shouldDeferSsdOnRamSwitch(live))) {
+        log(`  periodic/risk RAM->disk backup before RAM switch (${risk.ok ? `interval elapsed; ${risk.why}` : risk.why})`);
         await save(ssdBest ? [ssdBest] : []);
         if (live && live.fresh) stats.ram_disk_backups++;
       } else {
@@ -1713,10 +1908,17 @@ async function prepare(job) {
     : null;
   const ramParksLive = !!(parkRisk && parkRisk.ok);
   if (ramParksLive) {
-    if (mode === "auto" && parkRisk.backup && !live.fresh && live.tokens >= MIN_SAVE_TOKENS && !slotsOff()) {
-      log(`  hybrid RAM->disk backup (${parkRisk.why})`);
-      await save([best, partial]);
-      if (live && live.fresh) stats.ram_disk_backups++;
+    if (mode === "auto" && !live.fresh && live.tokens >= MIN_SAVE_TOKENS && !slotsOff()) {
+      if (shouldDeferSsdOnRamSwitch(live)) {
+        stats.ram_skips++;
+        stats.ram_deferred_saves++;
+      } else if (parkRisk.backup || (SSD_FLUSH_INTERVAL_MS > 0 && !shouldDeferSsdOnRamSwitch(live))) {
+        log(`  periodic RAM->disk backup (${parkRisk.why})`);
+        await save([best, partial]);
+        if (live && live.fresh) stats.ram_disk_backups++;
+      } else {
+        stats.ram_skips++;
+      }
     } else if (!live.fresh && live.tokens >= MIN_SAVE_TOKENS) {
       stats.ram_skips++;
     }
@@ -1834,6 +2036,11 @@ async function after(job) {
   // without it) - at the end of the line (the readers of these lines read from the start)
   // 12/10 (the move): ", moved M/H" (M moved now, H reminders in the head; "off": a chat begun before) - not with HEAD_MOVE_REMINDERS=0
   const tag = `, head ${job.headKey ? job.headKey.slice(0, 8) : "none"}, pin ${job.pin}` + (job.mv ? `, moved ${job.mv}` : "");
+  if (job.startupWarm) {
+    stats.warms++;
+    log(`#${job.n} startup warm: prompt ${fmt(top.prompt_tokens)} (reused ${fmt(top.reused)}, read ${fmt(top.prompt_read ?? (top.prompt_tokens || 0) - (top.reused || 0))} in ${((top.prompt_ms || 0) / 1000).toFixed(1)} s), ${top.finish}`);
+    return;
+  }
   if (job.warm) {     // 11/18 W11: Strata now holds the warm-up's conversation; the real ones start from its head checkpoint
     live = null;
     warmed = { id: top.id, seq: job.seq.slice(0, job.hn), pinned: job.pin === "own" || job.pin === "added" };   // 12/09 (fix 4, plan 3); 12/10 the head's length
@@ -1844,6 +2051,8 @@ async function after(job) {
     return;
   }
   warmed = null;
+  realRequestsThisEngine++;
+  realStartedThisEngine = true;
   // 12/10 13:3x (しおり): does Strata hold the head's end (the pin's checkpoint) now?  Yes after a head file or the warm-up, or when this
   // request read through the head's end with its pin (reused below the head's want); else as the conversation it continued (a conversation
   // file restored before it: no)
@@ -1858,6 +2067,7 @@ async function after(job) {
   live = { seq: job.seq, tokens: (top.prompt_tokens || 0) + (top.output_tokens || 0), fresh: false, noSave: !!job.compaction, chat: job.chat,
     pinned: job.pin === "own" || job.pin === "added", hn: job.hn, ...(job.forkPin ? { forkPin: true } : {}), ...(HEAD_FILE_KEEP ? { pinMem } : {}),   // 12/10 hn   // 12/09 (fix 4, plan 3): saved with the file (pin)
     ck: job.ck !== undefined ? job.ck : curKey() };   // 12/15 (a): the key it was read under (a pass: the key now)
+  if (!live.noSave) noteConvDirty(live);
   addUsage(job.chat, top);   // 11/27 (0.2.0, engine 2; the chat page's 11): this chat's running totals
   if (job.partial && (top.reused || 0) < 1000) {   // the restored file held no checkpoint at the system prompt's end
     job.partial.noRoot = true;
@@ -1910,9 +2120,25 @@ const sseError = (message, code) => `data: ${JSON.stringify({ error: { message, 
 function forward(job) {
   return new Promise((resolve) => {
     const { req, res } = job;
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const endCancelled = () => {
+      if (!res.writableEnded) {
+        const byUser = !!job.cancelledByUser;
+        const code = byUser ? 499 : 503;
+        const msg = byUser ? "Request cancelled by user" : "Request cancelled because Strata is stopping";
+        if (!res.headersSent) {
+          res.writeHead(code, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: msg, type: "cancelled", code: "cancelled" } }));
+        } else {
+          res.end(sseError(msg, code));
+        }
+      }
+    };
     const headers = { ...req.headers, host: UPSTREAM.host, "content-length": job.body.length };
     delete headers["transfer-encoding"];
-    const up = http.request({ host: UPSTREAM.hostname, port: UPSTREAM.port, method: "POST", path: req.url, headers }, (ur) => {
+    if (!job.abortController) job.abortController = new AbortController();
+    const up = http.request({ host: UPSTREAM.hostname, port: UPSTREAM.port, method: "POST", path: req.url, headers, signal: job.abortController.signal }, (ur) => {
       if (ur.statusCode === 503 && canHold(job)) {   // 11/6: Strata starting or not loaded: hold it, send it again
         const chunks = [];
         ur.on("data", (c) => chunks.push(c));
@@ -1931,11 +2157,11 @@ function forward(job) {
               res.writeHead(503, { "content-type": "application/json" });
               res.end(raw);
             } else res.end(sseError(message, 503));
-            resolve("done");
+            done("done");
             return;
           }
           job.held = `503 ${String(message).slice(0, 120)}`;
-          resolve("retry");
+          done("retry");
         });
         return;
       }
@@ -1955,18 +2181,33 @@ function forward(job) {
           res.end(sseError(message, ur.statusCode));
         });
       }
-      ur.on("close", () => resolve("done"));
+      ur.on("close", () => done("done"));
     });
     up.on("error", (e) => {
-      if (!job.started && canHold(job)) { job.held = e.message; return resolve("retry"); }   // 11/6: Strata is down
+      if (job.gone || job.cancelledByStop || job.cancelledByUser) {
+        job.started = true;
+        if (job.cancelledByStop || job.cancelledByUser) endCancelled();
+        return done("done");
+      }
+      if (!job.started && canHold(job)) { job.held = e.message; return done("retry"); }   // 11/6: Strata is down
       job.started = true;
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: `Strata did not answer: ${e.message}` } }));
       } else res.end(sseError(`Strata did not answer: ${e.message}`, 502));
-      resolve("done");
+      done("done");
     });
-    job.cancel = () => up.destroy();
+    up.on("close", () => {
+      if (!settled) {
+        job.started = true;
+        if (job.cancelledByStop || job.cancelledByUser) endCancelled();
+        done("done");
+      }
+    });
+    job.cancel = () => {
+      try { if (job.abortController && !job.abortController.signal.aborted) job.abortController.abort(new Error("cancelled")); } catch { /* ignore */ }
+      try { up.destroy(new Error("cancelled")); } catch { /* already destroyed */ }
+    };
     up.end(job.body);
   });
 }
@@ -1976,24 +2217,54 @@ let busy = false;
 let counter = 0;
 
 async function pump() {
-  if (busy) return;
+  if (busy || draining) return;
+  cancelIdleFlush();
   busy = true;
-  while (queue.length) {
-    const job = queue.shift();
+  while (queue.length && !draining) {
+    // 0.3.1 P1-10: on a fresh engine (no live/real requests yet), prioritize warm jobs ahead of queued real jobs.
+    let idx = 0;
+    if (!hasLiveOrReal()) {
+      const wi = queue.findIndex((q) => !q.gone && q.warm);
+      if (wi > 0) idx = wi;
+    }
+    const job = queue.splice(idx, 1)[0];
     if (job.gone) { log(`#${job.n} the client left while it waited`); continue; }
     job.waited = Date.now() - job.at;
-    if (job.warm && queue.some((q) => !q.warm && q.headKey && q.headKey !== job.headKey)) {   // 11/18 W11: another head is waiting
+    // 0.3.1 P1-10 HARD INVARIANT: never run any warm-up if a real conversation has already run on this engine.
+    if (job.warm && hasLiveOrReal()) {
+      stats.warms_dropped++;
+      log(`#${job.n} ${job.startupWarm ? "startup warm" : "warm head"} dropped: a real conversation is already active on this engine`);
+      if (job.startupWarm && job.res && !job.res.writableEnded) {
+        if (!job.res.headersSent) job.res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        job.res.end(JSON.stringify({ ok: true, skipped: true, why: "live_conversation_active", engine_gen: engineGen }));
+      }
+      continue;
+    }
+    if (job.warm && !job.startupWarm && queue.some((q) => !q.warm && q.headKey && q.headKey !== job.headKey)) {   // 11/18 W11: another head is waiting
       stats.warms_dropped++;
       log(`#${job.n} warm head dropped: a request with another head is waiting`);
       continue;
     }
+    job.startedAt = Date.now();
     if (job.warm) warming = job;
     running = job.warm ? null : job;   // 11/27 (engine 2): the chat in flight, from its restore to its end (GET /proxy/current)
     for (;;) {
       const h = await holdUntilUp(job);     // "timeout" after HOLD_MIN: the request then fails as it did before
+      if (h === "draining") {
+        if (!job.gone) queue.unshift(job);
+        break;
+      }
+      if (h === "yield_for_warm") {
+        if (!job.gone) queue.unshift(job);
+        break;
+      }
       if (h === "drop") {                   // 11/19 0.1.2: a warm-up never starts a stopped engine
         stats.warms_dropped++;
         log(`#${job.n} warm head dropped: Strata's engine is not running (the next request starts it)`);
+        if (job.startupWarm && job.res && !job.res.writableEnded) {
+          if (!job.res.headersSent) job.res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+          job.res.end(JSON.stringify({ ok: true, skipped: true, why: "engine_not_running", engine_gen: engineGen }));
+        }
         break;
       }
       if (h === "failed") {                 // 11/19 0.1.2: started LOAD_TRIES times and it stopped again each time
@@ -2002,26 +2273,46 @@ async function pump() {
           + "Close the app and open it again; if it happens again, see run\\strata-auto.log (the engine's log).");
         break;
       }
-      if (job.gone) break;
+      if (job.gone || draining) { if (!job.gone && draining) queue.unshift(job); break; }
+      // Re-check hard invariant after holdUntilUp before prepare/forward
+      if (job.warm && hasLiveOrReal()) {
+        stats.warms_dropped++;
+        log(`#${job.n} ${job.startupWarm ? "startup warm" : "warm head"} dropped before send: a real conversation is already active`);
+        if (job.startupWarm && job.res && !job.res.writableEnded) {
+          if (!job.res.headersSent) job.res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+          job.res.end(JSON.stringify({ ok: true, skipped: true, why: "live_conversation_active", engine_gen: engineGen }));
+        }
+        break;
+      }
+      if (!job.warm) realInFlight = true;
       try { await prepare(job); } catch (e) { log(`  prepare failed: ${e.stack || e.message}`); }
-      if (job.gone) break;
-      if (job.served) break;   // 15:5x (item 1): a warm-up served from a head file is not sent
+      if (job.gone || draining) { realInFlight = false; if (!job.gone && draining) queue.unshift(job); break; }
+      if (job.served) { realInFlight = false; break; }   // 15:5x (item 1): a warm-up served from a head file is not sent
+      if (!job.warm) realStartedThisEngine = true;
       const r = await forward(job);
       if (r === "retry") {        // Strata went away or is starting: what it holds is unknown, so prepare() again
+        realInFlight = false;
         log(`#${job.n} held: Strata refused or did not answer (${job.held}); sending it again when Strata answers`);
         live = null;
+        if (draining) { if (!job.gone) queue.unshift(job); break; }
         await sleep(2000);
         continue;
       }
+      if (job.cancelledByUser) { live = null; break; }
       try { await after(job); } catch (e) { log(`  after failed: ${e.stack || e.message}`); }
+      realInFlight = false;
       break;
     }
-    if (job.gone && !job.started) log(`#${job.n} the client left before it was sent`);
+    realInFlight = false;
+    if (job.gone && !job.started && !job.cancelledByStop) log(`#${job.n} the client left before it was sent`);
     if (job === warming) warming = null;
     if (job === running) running = null;
   }
   busy = false;
-  if (HEAD_EFFORT_PREFETCH) startPrefetch();   // 16:1x: nothing queued now
+  if (!draining) {
+    if (HEAD_EFFORT_PREFETCH) startPrefetch();   // 16:1x: nothing queued now
+    if (!busy && !queue.length) scheduleIdleFlush();   // 0.3.1 P1-6: background idle SSD flush when RAM cache deferred save
+  }
 }
 
 // 11/18 W11: a response that goes nowhere (the warm-up's answer is not needed)
@@ -2031,7 +2322,9 @@ class Sink extends Writable {
   _write(chunk, enc, cb) { cb(); }
 }
 
-function chat(req, res, body, warm = false) {
+function chat(req, res, body, warm = false, opts = {}) {
+  const startupWarm = !!(warm && opts && opts.startupWarm);
+  if (!warm) cancelIdleFlush();
   let j;
   try { j = JSON.parse(body.toString("utf8")); } catch { return passThrough(req, res, body); }
   if (!j || !Array.isArray(j.messages)) return passThrough(req, res, body);
@@ -2076,7 +2369,12 @@ function chat(req, res, body, warm = false) {
   const headKey = hb ? hash(hname ? { ...hb, model: null } : hb) : null;   // 11/18 W11: with the unified head the model (rank) does not make another head
   // 12/09 (fix 4, plan 2): how the pin went with this request (the log line's "pin")
   const pin = added ? "added" : j.strata_prefix === undefined ? "no" : j.strata_checkpoint === false ? "ckpt0" : "own";
-  const job = { n: ++counter, req, res, body, seq: seqOf(j), at: Date.now(), started: false, gone: false, warm, headKey, pin,
+  const estPromptTokens = Math.max(1, Math.round(body.length / 4));
+  const jobKind = startupWarm ? "startup_warm" : warm ? "warm_head" : isCompaction(j) ? "compaction"
+    : (chatId && !chatId.startsWith("session-") ? "subagent" : "chat");
+  const job = { n: ++counter, id: String(counter), req, res, body, seq: seqOf(j), at: Date.now(), startedAt: null,
+    started: false, gone: false, warm, startupWarm, headKey, pin, kind: jobKind, prompt_tokens: estPromptTokens,
+    abortController: new AbortController(), cancelledByUser: false,
     compaction: !warm && isCompaction(j), chat: chatId ?? null,   // 11/27
     hn, mv: MOVE_REMINDERS ? (mv ? `${mv.moved}/${mv.head}` : "off") : null,   // 12/10 (the move): moved now / reminders in the head; off = a chat begun before
     first: !warm && !j.messages.some((m) => m && m.role === "assistant"), mid: hname || (typeof j.model === "string" ? j.model : ""),   // 12/10 (しおり)
@@ -2085,7 +2383,7 @@ function chat(req, res, body, warm = false) {
     // strata-rN is read at the engine's start-up R: CUDA serve's default 7)
     tail: j.strata_tune && typeof j.strata_tune === "object" && j.strata_tune.tail_skip !== undefined && j.strata_tune.tail_skip !== null ? Number(j.strata_tune.tail_skip) : null };
   stats.requests++;
-  if (WARM_BY_MODEL) {   // 15:4x (item 3): the warm-up's head against a real first request's
+  if (WARM_BY_MODEL && !startupWarm) {   // 15:4x (item 3): the warm-up's head against a real first request's
     if (warm) {
       lastWarm = { key: headKey, how: String((req.headers && req.headers["x-sync-warm-how"]) || "recorded").replace(/[^a-z-]/g, "").slice(0, 20) || "recorded" };
       if (req.headers) delete req.headers["x-sync-warm-how"];   // the launcher's word for this relay only (not sent on to Strata)
@@ -2095,7 +2393,7 @@ function chat(req, res, body, warm = false) {
   if (!warm && HEAD_EFFORT_PREFETCH) cancelPrefetch(job);   // 16:1x: a real request: no prefetch from now on, the running one stops
   if (!warm) {
     recordHead(headKey, hb, chatId, WARM_BY_MODEL ? job.mid : undefined);
-    if (warming && headKey && headKey !== warming.headKey) {   // the running warm-up would only delay this request
+    if (warming && !warming.startupWarm && headKey && headKey !== warming.headKey) {   // the running warm-up would only delay this request
       log(`#${job.n} another head than the warm-up's: cancelling the warm-up #${warming.n}`);
       warming.gone = true;
       if (warming.cancel) warming.cancel();
@@ -2139,51 +2437,166 @@ function chat(req, res, body, warm = false) {
   pump();
 }
 
-// 11/9: POST /proxy/save-live - save the conversation Strata holds now, before Strata is stopped on purpose (stop-strata.ps1
-// calls it), so the next request after the restart restores it instead of reading the whole history again.  A request in
-// flight finishes first; requests that come meanwhile wait until the file is written.
-async function saveLive(res) {
+// 0.3.1 P1-9: POST /proxy/save-live[?force=1&wait_ms=...]
+// Sets draining=true immediately so pump() NEVER dispatches queued turns behind an active turn during shutdown,
+// and aborts long-running/prefilling turns promptly after a short grace window (default 8s, or 0s on force=1).
+async function saveLive(req, res) {
   const t0 = Date.now();
-  // 11/19 0.1.2: a warm-up is not worth waiting for (stopping waited up to 2 minutes for one), and a request waiting here for
-  // a stopped Strata has nothing to save: neither holds the stop
-  if (busy && warming && warming.cancel) {
+  const u = new URL(req.url, "http://x");
+  const force = u.searchParams.get("force") === "1" || u.searchParams.get("force") === "true"
+    || u.searchParams.get("fast") === "1" || u.searchParams.get("fast") === "true";
+  const waitParam = u.searchParams.get("wait_ms");
+  const graceMs = force ? 0
+    : (waitParam !== null && waitParam !== "" && Number.isFinite(Number(waitParam))
+      ? Math.max(0, Math.min(120000, Number(waitParam)))
+      : SAVE_LIVE_GRACE_MS);
+
+  // CRITICAL P1-9 race fix: stop pump() from picking any queued request immediately.
+  draining = true;
+  cancelIdleFlush();
+  if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+  warmGateActive = false;
+  warmGateUntil = 0;
+
+  // Cancel background prefetch and warm-up immediately.
+  if (prefetchRun && !prefetchRun.ctl.cancelled) {
+    const c = prefetchRun.ctl;
+    c.cancelled = true;
+    c.by = "save-live";
+    c.at = Date.now();
+    if (c.abort) c.abort.abort();
+  }
+  if (busy && warming) {
     log(`save-live: cancelling the warm-up #${warming.n}`);
     warming.gone = true;
-    warming.cancel();
+    if (warming.cancel) warming.cancel();
   }
-  let notRunning = false, lastLook = 0;
-  while (busy && !holding && Date.now() - t0 < 120000) {
-    if (Date.now() - lastLook >= 2000) {           // the engine stopped or is starting again: no request is running in it
+
+  let notRunning = false, lastLook = 0, cancelledInflight = false;
+  while (busy && !holding && Date.now() - t0 < graceMs) {
+    if (Date.now() - lastLook >= 1000) {
       lastLook = Date.now();
       if ((await strataState()) !== "up") { notRunning = true; break; }
     }
-    await sleep(200);
+    await sleep(100);
   }
+
+  // Fast stop during prefill or long request (or immediate on ?force=1): abort active request cleanly.
+  if (busy && !holding && !notRunning) {
+    if (warming) {
+      warming.gone = true;
+      if (warming.cancel) warming.cancel();
+    }
+    if (running) {
+      log(`save-live: cancelling in-flight #${running.n} (${force ? "force" : `grace ${graceMs} ms elapsed`})`);
+      running.gone = true;
+      running.cancelledByStop = true;
+      if (running.cancel) running.cancel();
+      cancelledInflight = true;
+    }
+    const tc0 = Date.now();
+    while (busy && !holding && Date.now() - tc0 < SAVE_LIVE_CANCEL_WAIT_MS) await sleep(50);
+  }
+
   let out;
-  if (busy && (holding || notRunning)) out = { saved: false, why: "Strata is not running (a request is waiting for it)" };
-  else if (busy) out = { saved: false, why: "a request is still running" };
-  else {
+  if (force) {
+    out = { saved: false, forced: true, cancelled_inflight: cancelledInflight, why: "force stop requested" };
+  } else if (cancelledInflight) {
+    out = { saved: false, cancelled_inflight: true, why: "cancelled in-flight request for fast stop" };
+  } else if (busy && (holding || notRunning)) {
+    out = { saved: false, why: "Strata is not running (a request is waiting for it)" };
+  } else if (busy) {
+    out = { saved: false, cancelled_inflight: cancelledInflight, why: "a request is still running" };
+  } else {
     busy = true;
     try {
-      if (!live) out = { saved: false, why: "nothing known" };
-      else if (live.noSave) out = { saved: false, why: "the last request was a summarization (compaction)" };   // 11/27
+      if (!live) out = { saved: false, why: "nothing known", ...(cancelledInflight ? { cancelled_inflight: true } : {}) };
+      else if (live.noSave) out = { saved: false, why: "the last request was a summarization (compaction)" };
       else if (live.fresh) out = { saved: true, why: "already saved", tokens: live.tokens };
       else if (live.tokens < MIN_SAVE_TOKENS) out = { saved: false, why: `short (${live.tokens} tokens)` };
-      else if (isLong(live.tokens) && !longSaveOk(live.tokens).ok) out = { saved: false, why: longSaveOk(live.tokens).why };   // 12/04
       else if (ramCacheMode() === "ram-only") out = { saved: false, why: "session_cache_mode is ram-only" };
       else if (slotsOff()) out = { saved: false, why: "Strata cannot save sessions now" };
       else {
         const top = await lastRequest();
         if (!(top && top.id === lastId)) { out = { saved: false, why: "Strata answered someone else since" }; live = null; }
-        else { await save(); out = { saved: !!(live && live.fresh), tokens: live && live.tokens }; }
+        else {
+          const room = diskRoomOk(live.tokens, live.ck || "", [], [], false);
+          if (!room.ok) out = { saved: false, low_disk: true, why: room.why };
+          else { await save(); out = { saved: !!(live && live.fresh), tokens: live && live.tokens, ...(cancelledInflight ? { cancelled_inflight: true } : {}) }; }
+        }
       }
     } catch (e) { out = { saved: false, why: e.message }; }
     busy = false;
+  }
+
+  // Keep draining briefly while stop_engine() terminates Strata, then release so queued turns can wait/resume after restart.
+  if (SAVE_LIVE_DRAIN_HOLD_MS <= 0) {
+    draining = false;
     pump();
+  } else {
+    drainTimer = setTimeout(() => {
+      drainTimer = null;
+      draining = false;
+      pump();
+    }, SAVE_LIVE_DRAIN_HOLD_MS);
+    if (typeof drainTimer.unref === "function") drainTimer.unref();
   }
   log(`save-live: ${JSON.stringify(out)} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
   res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(out));
+}
+
+// 0.3.1 P1-10: GET/POST /proxy/warm-gate + POST /proxy/startup-begin|end - launcher startup warm-up coordination.
+async function warmGateRoute(req, res, forcedAction = null) {
+  const send = (code, obj) => {
+    res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify(obj));
+  };
+  syncEngineIdReset();
+  if (!busy && !running && hasLiveOrReal()) {
+    await fetchMetrics();
+  }
+  if (req.method === "GET" && !forcedAction) {
+    return send(200, {
+      allow_warm: !hasLiveOrReal(),
+      warm_gate_active: isWarmGateOpen(),
+      has_live: !!live,
+      live_this_run: hasLiveOrReal(),
+      real_requests: realRequestsThisEngine,
+      real_started: realStartedThisEngine,
+      busy,
+      warming: !!warming,
+      draining,
+      engine_gen: engineGen,
+    });
+  }
+  const u = new URL(req.url, "http://x");
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  let body = {};
+  try { const raw = Buffer.concat(chunks).toString("utf8").trim(); if (raw) body = JSON.parse(raw); } catch { /* query fallback */ }
+  const action = String(forcedAction || body.action || u.searchParams.get("action") || "").toLowerCase();
+  if (action === "begin") {
+    if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+    draining = false;
+    if (hasLiveOrReal()) {
+      return send(200, { ok: true, allow_warm: false, warm_gate_active: false, why: "live_conversation_active", engine_gen: engineGen });
+    }
+    const rawMs = Number(body.timeout_ms ?? u.searchParams.get("timeout_ms") ?? WARM_GATE_DEFAULT_MS);
+    const ms = Number.isFinite(rawMs) ? Math.max(500, Math.min(300000, rawMs)) : WARM_GATE_DEFAULT_MS;
+    warmGateActive = true;
+    warmGateUntil = Date.now() + ms;
+    log(`warm-gate: opened for up to ${ms} ms (engine gen ${engineGen})`);
+    return send(200, { ok: true, allow_warm: true, warm_gate_active: true, until: warmGateUntil, engine_gen: engineGen });
+  }
+  if (action === "end") {
+    warmGateActive = false;
+    warmGateUntil = 0;
+    log(`warm-gate: closed (engine gen ${engineGen})`);
+    if (!draining) pump();
+    return send(200, { ok: true, warm_gate_active: false, engine_gen: engineGen });
+  }
+  return send(400, { ok: false, error: "warm-gate: action must be 'begin' or 'end'" });
 }
 
 // 11/27 (0.2.0, m1127-gui-delete): POST /proxy/forget {"chats": ["session-…", …]} - the relay deletes a chat completely (with the
@@ -2212,9 +2625,12 @@ async function forget(req, res) {
     ramParked = ramParked.filter((p) => !(p.chat && want.has(p.chat)));   // 12/22 GH#26: drop deleted chat from RAM mirror too
     const forgotLive = !!(live && live.chat && want.has(live.chat));
     let goneUsage = 0;   // 11/27 (engine 2): a deleted chat's running totals go too
-    for (const id of want) if (usage[id]) { delete usage[id]; goneUsage++; }
+    for (const id of want) {
+      ssdFlushTrack.delete(`chat:${id}`);
+      if (usage[id]) { delete usage[id]; goneUsage++; }
+    }
     if (goneUsage) writeUsage();
-    if (forgotLive) { live = null; lastId = null; }
+    if (forgotLive) { cancelIdleFlush(); live = null; lastId = null; }
     writeIndex();
     out = { removed: hit.map((e) => e.file), forgot_live: forgotLive, forgot_ram: beforeRam - ramParked.length, unknown: entries.filter((e) => !(e.chats || []).length).length };
   } catch (e) { out = { error: { message: e.message } }; }
@@ -2305,11 +2721,131 @@ function stopsView(req, res) {
 const usageRow = (x) => ({ requests: x.requests, input: x.input, cached: x.cached, output: x.output,
   prefill_tok_s: x.prompt_ms > 0 ? Math.round((10 * x.read) / (x.prompt_ms / 1000)) / 10 : null,
   decode_tok_s: x.decode_ms > 0 ? Math.round((10 * x.dgen) / (x.decode_ms / 1000)) / 10 : null });
+function refreshLowDiskFlag() {
+  if (!ssdSavePausedLowDisk) return;
+  const freeNow = freeBytesOf(DIR);
+  const need = (ssdSavePausedInfo && Number(ssdSavePausedInfo.needed_bytes)) || 0;
+  if (freeNow != null && freeNow - need >= CAP_FREE_FLOOR) {
+    ssdSavePausedLowDisk = false;
+    ssdSavePausedInfo = null;
+  }
+}
+// 0.3.1 P2-7: inspect & force-cancel running / queued proxy requests (including runaway subagents).
+function jobSnapshot(j, state) {
+  const now = Date.now();
+  return {
+    id: String(j.n),
+    n: j.n,
+    chat: j.chat || null,
+    kind: j.kind || (j.warm ? "warm_head" : "chat"),
+    state,
+    startedAt: j.startedAt || null,
+    queuedAt: j.at || null,
+    elapsed_ms: j.startedAt ? Math.max(0, now - j.startedAt) : 0,
+    wait_ms: j.at ? Math.max(0, (j.startedAt || now) - j.at) : 0,
+    prompt_tokens: j.prompt_tokens || 0,
+  };
+}
+function activeSnapshot() {
+  const active = [];
+  if (running && !running.gone) active.push(jobSnapshot(running, "running"));
+  if (warming && !warming.gone && warming !== running) active.push(jobSnapshot(warming, "running"));
+  const queued = queue.filter((q) => q && !q.gone).map((q) => jobSnapshot(q, "queued"));
+  return { ok: true, active, queued };
+}
+function endQueuedCancelled(job) {
+  const { res } = job;
+  job.started = true;
+  if (!res || res.writableEnded) return;
+  if (!res.headersSent) {
+    res.writeHead(499, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify({ error: { message: "Request cancelled by user", type: "cancelled", code: "cancelled" } }));
+  } else {
+    res.end(sseError("Request cancelled by user", 499));
+  }
+}
+function activeView(res) {
+  res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(JSON.stringify(activeSnapshot()));
+}
+async function cancelRoute(req, res) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  let body = {};
+  try {
+    const raw = Buffer.concat(chunks).toString("utf8").trim();
+    if (raw) body = JSON.parse(raw);
+  } catch {
+    res.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    return res.end(JSON.stringify({ ok: false, error: "cancel: invalid JSON body" }));
+  }
+  const all = body && body.all === true;
+  const targetId = body && body.id != null ? String(body.id) : null;
+  const chatSet = new Set();
+  if (body && typeof body.chat === "string" && body.chat) chatSet.add(body.chat);
+  if (body && Array.isArray(body.chats)) for (const c of body.chats) if (typeof c === "string" && c) chatSet.add(c);
+  if (!all && !targetId && !chatSet.size) {
+    res.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    return res.end(JSON.stringify({ ok: false, error: "cancel: specify { id }, { chat }, { chats }, or { all: true }" }));
+  }
+  const matches = (j) => {
+    if (!j || j.gone) return false;
+    if (all) return true;
+    if (targetId && String(j.n) === targetId) return true;
+    if (chatSet.size && j.chat && chatSet.has(j.chat)) return true;
+    return false;
+  };
+  const cancelled = [];
+  // 1. Remove matching queued requests first so cancelling the active one never starts a doomed queued sibling
+  for (let i = queue.length - 1; i >= 0; i--) {
+    const q = queue[i];
+    if (matches(q)) {
+      queue.splice(i, 1);
+      q.gone = true;
+      q.cancelledByUser = true;
+      if (q.abortController && !q.abortController.signal.aborted) {
+        try { q.abortController.abort(new Error("cancelled by user")); } catch { /* ignore */ }
+      }
+      endQueuedCancelled(q);
+      cancelled.push(jobSnapshot(q, "queued"));
+    }
+  }
+  // 2. Abort matching active request(s)
+  for (const act of [running, warming]) {
+    if (act && matches(act) && !cancelled.some((x) => x.n === act.n)) {
+      act.gone = true;
+      act.cancelledByUser = true;
+      if (act.abortController && !act.abortController.signal.aborted) {
+        try { act.abortController.abort(new Error("cancelled by user")); } catch { /* ignore */ }
+      }
+      if (act.cancel) act.cancel();
+      else endQueuedCancelled(act);
+      cancelled.push(jobSnapshot(act, "running"));
+    }
+  }
+  if (all && prefetchRun && !prefetchRun.ctl.cancelled) {
+    prefetchRun.ctl.cancelled = true;
+    prefetchRun.ctl.by = "cancel-all";
+    prefetchRun.ctl.at = Date.now();
+    if (prefetchRun.ctl.abort) prefetchRun.ctl.abort.abort();
+  }
+  if (cancelled.length) log(`cancel (${all ? "all" : targetId ? "#" + targetId : [...chatSet].join(",")}): cancelled ${cancelled.length} request(s)`);
+  const snap = activeSnapshot();
+  res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(JSON.stringify({ ok: true, cancelled, active_remaining: snap.active.length, queued_remaining: snap.queued.length }));
+}
 function currentView(res) {
+  refreshLowDiskFlag();
+  const snap = activeSnapshot();
   const body = { chat: (running && running.chat) || null, n: running ? running.n : null, since: running ? running.at : null,
     waiting: queue.filter((q) => !q.warm && !q.gone && q.chat).map((q) => q.chat),
+    active_count: snap.active.length,
+    queued_count: snap.queued.length,
     // 12/15 (b): {why: "other_settings" | "refused", tokens: the file's, images: the request's} while a request read again from the start runs
-    reread: running && running.chat && running.reread ? running.reread : null };
+    reread: running && running.chat && running.reread ? running.reread : null,
+    // 0.3.1 P1-8: surface low-disk SSD pause flag to Web UI via relay /m/strata
+    ssd_save_paused_low_disk: ssdSavePausedLowDisk,
+    ssd_save_paused_info: ssdSavePausedInfo };
   res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
 }
@@ -2328,17 +2864,28 @@ function usageView(req, res) {
   res.end(JSON.stringify({ chats, sum: usageRow(sum), at: Date.now() }));
 }
 
-function status(res) {
+async function status(res) {
+  syncEngineIdReset();
+  if (!busy && !running && hasLiveOrReal()) await fetchMetrics();
+  refreshLowDiskFlag();
+  const freeNow = freeBytesOf(DIR);
   const body = {
-    upstream: UPSTREAM.href, dir: DIR, slots: !slotsOff(), queue: queue.length, busy, warm_head: true,
+    upstream: UPSTREAM.href, dir: DIR, slots: !slotsOff(), queue: queue.length, busy, draining, warm_head: true,
+    startup_warm: true,
+    live_this_run: hasLiveOrReal(),
     cap_gib: Number(gib(capBytes())), files_gib: Number(gib(totalBytes())),   // 11/27
+    free_floor_gib: Number(gib(CAP_FREE_FLOOR)),
+    ...(freeNow != null ? { free_gib: Number(gib(freeNow)) } : {}),
+    ssd_save_paused_low_disk: ssdSavePausedLowDisk,
+    ...(ssdSavePausedInfo ? { ssd_save_paused_info: ssdSavePausedInfo } : {}),
+    warm_gate: { allow_warm: !hasLiveOrReal(), active: isWarmGateOpen(), real_requests: realRequestsThisEngine, real_started: realStartedThisEngine, engine_gen: engineGen },
     heads: heads.map((h) => ({ count: h.count, last: h.last, model: h.body.model, tools: (h.body.tools || []).length })),
     live: live && { messages: live.seq.length - 1, tokens: live.tokens, saved: live.fresh },
     files: entries.map((e) => ({ file: e.file, messages: e.seq.length - 1, tokens: e.tokens, gib: Number(gib(e.bytes || 0)), used: new Date(e.usedAt).toLocaleString("sv-SE"),
       chats: (e.chats || []).length,   // 11/27: how many chat ids a file carries (0: an older file); the ids themselves are not shown
       ...(curKey() ? { these_settings: keyOk(e, curKey()) } : {}) })),   // 12/15 (a): false = kept for other settings
     key: curKey() ? curKey().slice(0, 8) : null,   // 12/15 (a): the key now (null: no keys, as before)
-    ram_cache: {   // 12/22 GH#26: engine RAM conversation cache priority status
+    ram_cache: {   // 12/22 GH#26 + 0.3.1 P1-6: engine RAM conversation cache priority status
       mode: ramCacheMode(),
       active: isRamActive(ramLastCc),
       slots: ramLastCc ? (ramLastCc.slots ?? null) : null,
@@ -2346,6 +2893,8 @@ function status(res) {
       engine_parked: ramLastCc ? (ramLastCc.parked ?? 0) : 0,
       mirror_parked: ramParked.length,
       bytes: ramLastCc ? (ramLastCc.bytes ?? 0) : 0,
+      ssd_flush_interval_ms: SSD_FLUSH_INTERVAL_MS,
+      ssd_idle_flush_ms: SSD_IDLE_FLUSH_MS,
     },
     stats,
     decode_prewarm: { enabled: HEAD_DECODE_PREWARM, tokens: HEAD_DECODE_PREWARM_TOKENS, timeout_ms: HEAD_DECODE_PREWARM_TIMEOUT_MS, done: decodePrewarmDone, attempts: decodePrewarmAttempts },
@@ -2388,8 +2937,48 @@ const server = http.createServer((req, res) => {
   }
   if (req.method === "GET" && req.url === "/proxy/status") return status(res);
   if (req.method === "GET" && req.url === "/proxy/current") return currentView(res);   // 11/27 (engine 2)
+  if (req.method === "GET" && (req.url === "/proxy/active" || req.url.startsWith("/proxy/active?"))) return activeView(res);   // 0.3.1 P2-7
+  if (req.method === "POST" && (req.url === "/proxy/cancel" || req.url.startsWith("/proxy/cancel?"))) { cancelRoute(req, res); return; }   // 0.3.1 P2-7
   if (req.method === "GET" && req.url.startsWith("/proxy/usage")) return usageView(req, res);   // 11/27 (engine 2)
   if (req.method === "GET" && req.url.startsWith("/proxy/stops")) return stopsView(req, res);   // 0.2.1 #11
+  if ((req.method === "GET" || req.method === "POST") && (req.url === "/proxy/warm-gate" || req.url.startsWith("/proxy/warm-gate?"))) {
+    warmGateRoute(req, res);
+    return;
+  }
+  if (req.method === "POST" && (req.url === "/proxy/startup-begin" || req.url.startsWith("/proxy/startup-begin?"))) {
+    warmGateRoute(req, res, "begin");
+    return;
+  }
+  if (req.method === "POST" && (req.url === "/proxy/startup-end" || req.url.startsWith("/proxy/startup-end?"))) {
+    warmGateRoute(req, res, "end");
+    return;
+  }
+  const isStartupWarmHdr = !!(req.headers["x-strata-startup-warm"]
+    || (req.headers["x-sync-warm"] && (String(req.headers["x-sync-warm-kind"] || "").toLowerCase() === "startup" || req.headers["x-sync-warm-sync"] === "1")));
+  if (req.method === "POST" && /\/chat\/completions(\?|$)/.test(req.url) && isStartupWarmHdr) {   // 0.3.1 P1-10: launcher startup warm()
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      let j = null;
+      try { j = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* answered below */ }
+      if (!j || !Array.isArray(j.messages) || !j.messages.length) {
+        res.writeHead(400, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ error: { message: "startup warm: no messages" } }));
+      }
+      if (hasLiveOrReal()) {
+        stats.warms_dropped++;
+        log("startup warm skipped: a real conversation is already active on this engine");
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        return res.end(JSON.stringify({ ok: true, skipped: true, why: "live_conversation_active", has_live: !!live, real_requests: realRequestsThisEngine, engine_gen: engineGen }));
+      }
+      delete req.headers["x-strata-startup-warm"];
+      delete req.headers["x-sync-warm"];
+      delete req.headers["x-sync-warm-kind"];
+      delete req.headers["x-sync-warm-sync"];
+      chat(req, res, Buffer.from(JSON.stringify(j), "utf8"), true, { startupWarm: true });
+    });
+    return;
+  }
   if (req.method === "POST" && /\/chat\/completions(\?|$)/.test(req.url) && req.headers["x-sync-warm"]) {   // 11/18 W11: warm-up
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
@@ -2400,14 +2989,22 @@ const server = http.createServer((req, res) => {
         res.writeHead(400, { "content-type": "application/json" });
         return res.end(JSON.stringify({ error: { message: "warm-up: no messages" } }));
       }
+      if (hasLiveOrReal()) {
+        stats.warms_dropped++;
+        log("warm head skipped: a real conversation is already active on this engine");
+        res.writeHead(202, { "content-type": "application/json", "cache-control": "no-store" });
+        return res.end(JSON.stringify({ ok: true, skipped: true, queued: false, why: "live_conversation_active", has_live: !!live, real_requests: realRequestsThisEngine, engine_gen: engineGen }));
+      }
       delete req.headers["x-sync-warm"];
+      delete req.headers["x-sync-warm-kind"];
+      delete req.headers["x-sync-warm-sync"];
       res.writeHead(202, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ queued: true, queue: queue.length + (busy ? 1 : 0) }));
       chat(req, new Sink(), Buffer.from(JSON.stringify(j), "utf8"), true);
     });
     return;
   }
-  if (req.method === "POST" && req.url === "/proxy/save-live") { saveLive(res); return; }
+  if (req.method === "POST" && (req.url === "/proxy/save-live" || req.url.startsWith("/proxy/save-live?"))) { saveLive(req, res); return; }
   if (req.method === "POST" && req.url === "/proxy/forget") { forget(req, res); return; }   // 11/27 (m1127-gui-delete)
   if (req.method === "POST" && /\/chat\/completions(\?|$)/.test(req.url)) {
     const chunks = [];

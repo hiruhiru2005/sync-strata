@@ -1,4 +1,4 @@
-# Sync-Strata v0.3.0（Windows）の導入・更新・削除
+# Sync-Strata v0.3.1（Windows）の導入・更新・削除
 
 Sync-Strata は、自分の PC の GPU で動くローカルの LLM のアプリです。会話の画面（dsh）と FITQ v2.0.0 エンジンが一緒に入っています。
 
@@ -15,7 +15,7 @@ Sync-Strata は、自分の PC の GPU で動くローカルの LLM のアプリ
 
 ## 2. 導入（初回・修復・別の PC への導入は同じ手順）
 
-1. 落とした `SyncStrata-0.3.0.zip` を展開する（例: `D:\Downloads\SyncStrata-0.3.0\`）。
+1. 落とした `SyncStrata-0.3.1.zip` を展開する（例: `D:\Downloads\SyncStrata-0.3.1\`）。
 2. 中の `setup.cmd` をダブルクリック。
    - すでに入っている物を調べ、**足りない物・古い物・壊れた物だけ**を入れます。何度流しても同じ結果になります。
    - 最後に、部品ごとに「入れた／直した／飛ばした」を 1 行ずつ出します。
@@ -37,7 +37,7 @@ Sync-Strata は、自分の PC の GPU で動くローカルの LLM のアプリ
 - モデルと、設定・会話（`SYNC_HOME`）には触れません。
 - 新しい版があるときは、入れ替える前にアプリを止めます（`sync down --all`）。
 - 入れ替える前の版を 1 つ残します。新しい版で困ったら、スタートメニューの **Sync-Strata を前の版に戻す**（`rollback.cmd`）。
-- 置き場を直接指すときは `update.cmd -Source D:\Downloads\SyncStrata-0.3.0.zip` のように指定できます。
+- 置き場を直接指すときは `update.cmd -Source D:\Downloads\SyncStrata-0.3.1.zip` のように指定できます。
 
 ## 4. 削除
 

@@ -777,8 +777,9 @@ def probe():
     avail_eff = avail_usable + ((mine_ram - (reclaim or 0.0)) if running else 0.0)
     cfree_eff = (m["commit_free"] + (mine_com if running else 0.0)) if IS_WIN else None
     now = None
+    rw = None
     if last and experts:
-        rw = ((amd or {}).get("name"), m["ram_total"]) if (amd and IS_WIN) else None   # 11/22 レビュー L6: Windows の Radeon だけ
+        rw = ((non_nv or {}).get("name"), m["ram_total"]) if (IS_WIN and (non_nv or {}).get("vendor") == "amd") else None   # 11/22 レビュー L6 + 0.3.1 P0-3: Windows の Radeon だけ
         b, binding = _budget(avail_eff, cfree_eff, experts, seats, rw, last.get("ram_margin_gib"), last.get("budget_all"))
         _ss = (last or {}).get("seats_seen_gib")   # 12/12（(b) 案 1）: 表示の SSD の量は学んだ席で（枠 b は seats の計算のまま）
         now = {"budget_gib": b, "binding": binding, "on_file_gib": r2(max(0.0, experts - ((seats if _ss is None else _ss) or 0.0) - b))}

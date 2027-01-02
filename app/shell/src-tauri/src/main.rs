@@ -406,6 +406,7 @@ static TRAY_OK: AtomicBool = AtomicBool::new(false);
 static STOPPING: Mutex<()> = Mutex::new(());
 /// 閉じる小窓・状態の窓を作っている間 true（言語を読む間に二重に作らない）．
 static CLOSE_OPENING: AtomicBool = AtomicBool::new(false);
+static CLOSE_CHECKING: AtomicBool = AtomicBool::new(false);
 static STATUS_OPENING: AtomicBool = AtomicBool::new(false);
 
 fn build_window<'a>(app: &'a AppHandle, label: &str, page: &str, title: &str, w: f64, h: f64) -> tauri::Result<WebviewWindowBuilder<'a, tauri::Wry, AppHandle>> {
@@ -500,6 +501,50 @@ fn close_gui_windows(app: &AppHandle) {
 /// 裏で動き続ける物（エンジンか dsh）があるか．初回（モデルが無い）は dsh だけが動いている．
 fn background_up(v: &Value) -> bool {
     is_up(v, "engine") || is_up(v, "dsh")
+}
+
+/// 0.3.1 Issue #36: engine・dsh・relay がすべて停止済みなら true．
+fn all_background_stopped(v: &Value) -> bool {
+    !background_up(v) && !is_up(v, "relay")
+}
+
+/// 0.3.1 Issue #36: × 押下時，背景プロセスがすべて停止済みなら確認なしで即終了する．
+/// 起動中や状態取得失敗，いずれかが起動中のときは従来通り 4 択の閉じる画面を出す．
+fn handle_main_close(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("close") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    if CLOSE_OPENING.load(Ordering::SeqCst) {
+        return;
+    }
+    if STARTING.load(Ordering::SeqCst) {
+        show_close_dialog(app);
+        return;
+    }
+    if CLOSE_CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let stopped = {
+            let cfg = app.state::<Cfg>();
+            match status_json(&cfg) {
+                Ok(v) if all_background_stopped(&v) => {
+                    cfg.log("× 押下: 背景プロセスがすべて停止済みのため確認なしで終了");
+                    true
+                }
+                _ => false,
+            }
+        };
+        if stopped {
+            app.exit(0);
+            return;
+        }
+        CLOSE_CHECKING.store(false, Ordering::SeqCst);
+        show_close_dialog(&app);
+    });
 }
 
 /// 窓を閉じた後: エンジンか dsh が動いていればトレイに残り，両方止まったら終わる．
@@ -864,9 +909,9 @@ fn main() {
                 return;
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // × では閉じず，4 択を出す（閉じるのは destroy だけ）．
+                // × では閉じず，裏で何か動いていれば 4 択を出す．すべて停止済みならそのまま終わる．
                 api.prevent_close();
-                show_close_dialog(window.app_handle());
+                handle_main_close(window.app_handle());
             }
         })
         .build(tauri::generate_context!())
@@ -877,4 +922,35 @@ fn main() {
                 api.prevent_exit();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_all_background_stopped() {
+        assert!(all_background_stopped(&json!({
+            "engine": { "up": false },
+            "dsh": { "up": false },
+            "relay": { "up": false }
+        })));
+        assert!(!all_background_stopped(&json!({
+            "engine": { "up": true },
+            "dsh": { "up": false },
+            "relay": { "up": false }
+        })));
+        assert!(!all_background_stopped(&json!({
+            "engine": { "up": false },
+            "dsh": { "up": true },
+            "relay": { "up": false }
+        })));
+        assert!(!all_background_stopped(&json!({
+            "engine": { "up": false },
+            "dsh": { "up": false },
+            "relay": { "up": true }
+        })));
+        assert!(all_background_stopped(&json!({})));
+    }
 }

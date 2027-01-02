@@ -247,6 +247,16 @@ def _model(v):
     return v
 
 
+def _gpu_device(v):
+    """0.3.1 P2-5: Manual multi-GPU selector ('auto' | '' | 'cuda:<idx>' | 'hip:<idx>' | 'vulkan:<idx>')."""
+    s = str(v).strip().lower()
+    if s in ("", "auto"):
+        return "auto"
+    if not re.fullmatch(r"(cuda|hip|vulkan):\d+", s):
+        raise ValueError("auto または cuda:0・hip:0・vulkan:0 の形")
+    return s
+
+
 SCHEMA = {
     "model":            ("使うモデル（auto: PC を調べて，全部 RAM に載るいちばん大きいもの）", _model, None),
     "preset":           ("品質重視 quality（R7）か速度重視 speed（R4）．tail_skip の別名（tail_skip が auto のときだけ見る）", _choice("quality", "speed"), None),
@@ -316,6 +326,8 @@ SCHEMA = {
     # 画面が書いて別の部品が読む形）．起動の温め（sync_launch.head_warm_body）は，このエフォートの頭で温める（違うと頭の 1〜8 トークン目で外れ，
     # 最初の新しい会話が tools まで読み直す）．auto（既定）＝low（config.js の newSessionModel と同じ）．設定の画面には出さない
     "new_session_effort": ("新しい会話の最初のエフォート（会話の画面で最後に選んだ物を画面が書く．起動の温めもこのエフォートで温める）auto（既定．low）か low・medium・high など", _effort, "low"),
+    # 0.3.1 P2-5: Manual multi-GPU selector (shared contract with app/chat settings UI & sync env --json gpu_choices)
+    "gpu_device":       ("使う GPU の指定 auto（既定．自動選択）または cuda:0・hip:0・vulkan:0（sync env --json の gpu_choices の id）．次の起動から効く", _gpu_device, "auto"),
 }
 
 
@@ -1376,6 +1388,14 @@ def engine_parts_mismatch(exe=None):
                 return None
         elif b_s.startswith(("0.2.", "0.3.0-beta")):
             return None
+    # 0.3.1+: unchanged platform engines intentionally remain at an earlier 0.3.x patch (e.g. Win engine-cuda13 0.3.0,
+    # Win/Linux non-m5n HIP 0.3.0 alongside engine 0.3.1) to avoid redundant multi-GB downloads; still warn on stale
+    # 0.2.x engines, stale 0.3.0 *-m5n engines, or stale 0.3.0 Linux CUDA 13 (missing 0.3.1 GPU strata-vision).
+    if a_s.startswith("0.3.") and not a_s.startswith("0.3.0-beta") and b_s.startswith("0.3.") and not b_s.startswith("0.3.0-beta"):
+        _k = str(kind)
+        if not _k.endswith("-m5n"):
+            if OS.IS_WIN or not _k.startswith("cuda13"):
+                return None
     return (a, kind, b)
 
 
@@ -1433,7 +1453,7 @@ def refusal_files(base=None, shape=None):
             "range_from": frm, "kl_gated": _kl_gated, "single_vector_expected": _single_vec}
 
 
-def shape_engine(shape, backend=None, family=None):
+def shape_engine(shape, backend=None, family=None, engine_kind_override=None):
     """12/04 エンジン 3（Melc．管理の決め 16:55・16:58）+ 12/30 0.3.0 Vulkan Option 1: 形の違うモデル（Melc-L＝q4_lite・Balt＝m5n）のエンジン．
     {"engine_exe", "engine_lib_dirs", "vision_exe"}，無ければ None．作者の並び（layout.dev.json）は "shape_engines" の {形: {...}}"""
     if not shape:
@@ -1441,7 +1461,7 @@ def shape_engine(shape, backend=None, family=None):
     if LAYOUT.get("kind") == "installed":
         # 12/19 エンジン 3（0.3.0）: エンジンはモデルを取る時に入れるので，Sync のエンジン（engine-<種類>）が無い PC がある（手元が Melc だけ）．
         # その時は置き場から種類を読めないので，sync_env の選んだ種類（_layout の engine_kind）を使う．前は None で，形のエンジンを見つけなかった
-        kind = "vulkan" if backend == "vulkan" else (engine_kind() or LAYOUT.get("engine_kind"))
+        kind = "vulkan" if backend == "vulkan" else (engine_kind_override or engine_kind() or LAYOUT.get("engine_kind"))
         if not kind:
             return None
         if kind == "vulkan":
@@ -1778,8 +1798,15 @@ SEARCH_END = "# <<< sync-strata: web search"
 
 
 def search_plugin():
-    p = os.path.join(DSH_ROOT, "plugins", "dsh-rustxng", "index.js")
-    return p if os.path.isfile(p) else None
+    # 0.3.1: prefer updated plugin shipped in app/pack/plugins/ (tiny delta update without re-downloading 149 MiB dsh zip),
+    # falling back to legacy app/dsh/plugins/ for rollback/dev layouts.
+    for p in (
+        os.path.join(APP, "pack", "plugins", "dsh-rustxng", "index.js"),
+        os.path.join(DSH_ROOT, "plugins", "dsh-rustxng", "index.js"),
+    ):
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def search_profile_file():
@@ -1857,35 +1884,136 @@ def _rustxng_answers(exe, timeout=5):
     return re.sub(r"[^\x20-\x7e]", "?", line)[:80] if line else None
 
 
+def _download_rustxng_verified(dest_exe, want_sha256, timeout=60):
+    """0.3.1 (GH #33): Download RustXNG to a `.tmp` file next to `dest_exe` and verify exact SHA-256
+    BEFORE touching any existing binary. Returns (True, tmp_path) on success or (False, reason) on error."""
+    import hashlib
+    url = os.environ.get("SYNC_RUSTXNG_DOWNLOAD_URL") or search_asset_url()
+    d = os.path.dirname(os.path.abspath(dest_exe))
+    os.makedirs(d, exist_ok=True)
+    tmp = f"{dest_exe}.download-{os.getpid()}-{int(time.time() * 1000)}.tmp"
+    ok = False
+    verified = False
+    err = ""
+    try:
+        curl = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "curl.exe") if OS.IS_WIN else shutil.which("curl")
+        if curl and os.path.isfile(curl) and url.lower().startswith(("http://", "https://")):
+            r = subprocess.run(
+                [curl, "-fsSL", "--max-redirs", "5", "--connect-timeout", "5", "--max-time", str(timeout),
+                 "-A", "sync-strata", "-o", tmp, url],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout + 10, creationflags=0x08000000 if OS.IS_WIN else 0,
+            )
+            if r.returncode == 0 and os.path.isfile(tmp):
+                ok = True
+            else:
+                err = (r.stderr or r.stdout or f"curl rc={r.returncode}").strip()[:200]
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "sync-strata"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
+                while True:
+                    chunk = resp.read(1 << 18)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            ok = True
+        if not ok:
+            return False, err or "download failed"
+        h = hashlib.sha256()
+        with open(tmp, "rb") as fh:
+            for b in iter(lambda: fh.read(1 << 20), b""):
+                h.update(b)
+        got = h.hexdigest().lower()
+        if want_sha256 and got != str(want_sha256).lower():
+            return False, f"sha256 mismatch (expected {want_sha256[:12]}..., got {got[:12]}...)"
+        if not OS.IS_WIN:
+            os.chmod(tmp, 0o755)
+        verified = True
+        return True, tmp
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        if not verified:
+            try:
+                if os.path.lexists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+
+
 def search_pin_check(dsh_home, say=print):
     """DSH_HOME/bin の RustXNG 本体を固定の sha256 で照らす．合えば True．合わなくても RustXNG として答える本体は残して "kept"
     （12/07 GitHub #12）．答えない物は横の .bad-<時刻> へ移して False（次の検索で落とし直す．移せなければ前のとおり消す）．
+    0.3.1 (GH #33): 旧公式版からの入れ替えは「先に新しい版を .tmp に落として sha256 検証 → 成功後に差し替え」とし，
+    失敗時に既存バイナリを絶対に失わない．前版（v0.3.0）で .old だけ残って孤立した環境も自動復旧する．
     無ければ None"""
     import hashlib
     exe = os.path.abspath(os.path.join(dsh_home, "bin", "rustxng" + X))   # 相対の dsh_home でも cwd と重ならない（監査 中 2）
+    old = exe + ".old"
+    side = "windows" if OS.IS_WIN else "linux"
+    want = RUSTXNG["sha256"][side]
+    # 0.3.1 (GH #33): Heal stranded v0.3.0 installs where rustxng(.exe) was renamed to .old before download failed.
     if not os.path.isfile(exe):
+        if os.path.isfile(old):
+            if search_source_cached() == "ok":
+                ok_dl, res_dl = _download_rustxng_verified(exe, want)
+                if ok_dl:
+                    try:
+                        os.replace(res_dl, exe)
+                        gui_quiet(say, f"  （{exe} を v{RUSTXNG['version']} へ復旧・更新しました）")
+                        return True
+                    except OSError:
+                        try:
+                            if os.path.lexists(res_dl):
+                                os.remove(res_dl)
+                        except OSError:
+                            pass
+            try:
+                os.replace(old, exe)
+                gui_quiet(say, f"  （{os.path.basename(old)} から {os.path.basename(exe)} を復元しました）")
+                return "kept"
+            except OSError:
+                pass
         return None
     h = hashlib.sha256()
     with open(exe, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
-    side = "windows" if OS.IS_WIN else "linux"
-    want = RUSTXNG["sha256"][side]
     if h.hexdigest() != want:
-        # 0.2.2（12/13 エンジン 3）: 前の固定の公式版は，配布元に新しい版が見えている時（1 日 1 回の確かめの結果が "ok"）だけ横の .old へ移す．
-        # 見えていない・確かめていない時は，この起動はそのまま使う（落とせずに検索が止まるのを避ける）．文は窓に出さない（記録と端末だけ）
+        # 0.3.1 (GH #33): Atomic upgrade for old official pinned builds — download & verify v1.0.0 to .tmp FIRST,
+        # and only swap over `exe` (preserving `.old`) once the verified new binary is on disk.
         if h.hexdigest() in RUSTXNG.get("old_sha256", {}).get(side, ()):
             if search_source_cached() != "ok":
                 gui_quiet(say, f"  （{exe} は前の固定の版です．新しい版の配布元を確かめられるまで，このまま使います）")
                 return "kept"
-            old = exe + ".old"
+            ok_dl, res_dl = _download_rustxng_verified(exe, want)
+            if not ok_dl:
+                gui_quiet(say, f"  （v{RUSTXNG['version']} の取得に失敗したため {os.path.basename(exe)} はこのまま使います: {res_dl}）")
+                return "kept"
+            moved_old = False
             try:
-                os.replace(exe, old)
+                try:
+                    os.replace(exe, old)
+                    moved_old = True
+                except OSError:
+                    # If exe is currently running/locked, do not leave partial state
+                    raise
+                os.replace(res_dl, exe)
+                gui_quiet(say, f"  （{exe} を v{RUSTXNG['version']} へ更新しました（旧版は {os.path.basename(old)} に退避））")
+                return True
             except OSError as e:
+                if moved_old and not os.path.exists(exe) and os.path.exists(old):
+                    try:
+                        os.replace(old, exe)
+                    except OSError:
+                        pass
+                try:
+                    if os.path.lexists(res_dl):
+                        os.remove(res_dl)
+                except OSError:
+                    pass
                 gui_quiet(say, f"  （{exe} を新しい版に替えられません: {e}．このまま使います）")
                 return "kept"
-            gui_quiet(say, f"  （{exe} は前の固定の版なので {os.path.basename(old)} へ移しました．次の検索で v{RUSTXNG['version']} を落とします）")
-            return False
         ver = _rustxng_answers(exe)
         if ver:
             gui_quiet(say, f"  （{exe} は固定の版と違いますが，RustXNG として動くので残します: {ver}）")

@@ -673,6 +673,12 @@ function openModelSheet(current, onSelect) {
         h("span", { class: "msel-effort-label" }, tr("Effort")),
         h("span", { class: "msel-effort-val" }, effName),
         h("span", { class: "msel-chev", html: ICONS.chevron }))
+      : null,
+    // 0.3.1 P2-4: direct 1-click entry to v2 model download / management sheet right inside the model selector
+    typeof openStrataSheet === "function"
+      ? h("button", { class: "msel-effort msel-manage", type: "button", "data-manage-models": "1", onclick: () => { s.close(true); openStrataSheet(); } },
+        h("span", { class: "msel-effort-label with-icon-inline" }, icon("download", "small"), tr("Add / Manage models")),
+        h("span", { class: "msel-chev", html: ICONS.chevron }))
       : null]);
   function close() { s.close(); }
 }

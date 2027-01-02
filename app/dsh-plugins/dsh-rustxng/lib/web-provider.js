@@ -14,6 +14,7 @@
  * setting is touched.
  */
 import { WEB_ABORTED, WEB_PROVIDER_ERROR, RustxngError } from './rustxng-client.js';
+import { FALLBACK_NOTE, directFallbackSearch, isFallbackDisabled } from './fallback-search.js';
 
 /** Stable provider id registered in the search registry (and written to `web.searchProvider`). */
 export const RUSTXNG_SEARCH_PROVIDER_ID = 'rustxng';
@@ -36,7 +37,43 @@ export const WEB_SETTINGS_NS = 'web';
  * @param {(message: string) => void} [options.log] Debug sink.
  * @returns {{id: string, available: () => boolean, search: (request: object, signal?: AbortSignal) => Promise<object>}}
  */
-export function createRustxngSearchProvider({ isEnabled, getSelection, client, log, ensureStarted, canStart, handOver } = {}) {
+const BENIGN_START_REASONS = new Set(['auto-start is off', 'already managed', 'the instance already answers']);
+
+function readStartupError(getLastError, startOutcome, startThrown) {
+  if (typeof getLastError === 'function') {
+    try {
+      const value = getLastError();
+      if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    } catch {
+      /* ignore diagnostic lookup failure */
+    }
+  }
+  if (startThrown !== undefined) {
+    const msg = startThrown instanceof Error ? startThrown.message : String(startThrown);
+    if (msg.trim() !== '') return msg.trim();
+  }
+  if (
+    startOutcome !== null &&
+    typeof startOutcome === 'object' &&
+    startOutcome.started === false &&
+    typeof startOutcome.reason === 'string'
+  ) {
+    const reason = startOutcome.reason.trim();
+    if (reason !== '' && !BENIGN_START_REASONS.has(reason)) return reason;
+  }
+  return undefined;
+}
+
+export function createRustxngSearchProvider({
+  isEnabled,
+  getSelection,
+  client,
+  log,
+  ensureStarted,
+  canStart,
+  handOver,
+  getLastError,
+} = {}) {
   /** How long a failed probe stays authoritative for `available()`. */
   const FAILURE_TTL_MS = 15000;
 
@@ -60,9 +97,8 @@ export function createRustxngSearchProvider({ isEnabled, getSelection, client, l
         const { reachable, checkedAt } = client.state;
         if (reachable === false && typeof checkedAt === 'number' && Date.now() - checkedAt < FAILURE_TTL_MS) {
           // A supervisable instance is down: still offer the capability, because `search()`
-          // starts it on demand. Otherwise the seam would hide the provider exactly when the
-          // idle timer had just stopped the process.
-          return typeof canStart === 'function' && canStart() === true;
+          // starts it on demand (or falls back to direct HTTP search when RustXNG is unavailable).
+          return (typeof canStart === 'function' && canStart() === true) || !isFallbackDisabled();
         }
         return true;
       } catch {
@@ -79,10 +115,17 @@ export function createRustxngSearchProvider({ isEnabled, getSelection, client, l
         // transaction, so this is the first place a settings write is even allowed.
         await handOver().catch(() => {});
       }
+      let startOutcome;
+      let startThrown;
       if (typeof ensureStarted === 'function') {
-        // Best effort: a failure here falls through to the normal error path below.
-        await ensureStarted().catch(() => {});
+        // Best effort: capture any startup/download failure so primaryError can surface it.
+        try {
+          startOutcome = await ensureStarted();
+        } catch (err) {
+          startThrown = err;
+        }
       }
+      const limit = Number.isFinite(request?.maxResults) ? Math.max(1, Number(request.maxResults)) : undefined;
       let outcome;
       try {
         outcome = await client.search(
@@ -90,17 +133,58 @@ export function createRustxngSearchProvider({ isEnabled, getSelection, client, l
             query: request?.query,
             // The seam applies `request.maxResults` itself, but slicing here keeps the
             // payload small; the provider limit is the configured default.
-            limit: Number.isFinite(request?.maxResults) ? Math.max(1, Number(request.maxResults)) : undefined,
+            limit,
           },
           signal,
         );
       } catch (error) {
-        if (signal?.aborted === true) {
+        if (signal?.aborted === true || error?.code === WEB_ABORTED) {
           throw new RustxngError('RustXNG search was canceled', WEB_ABORTED, { cause: error });
         }
-        throw error instanceof RustxngError
-          ? error
-          : new RustxngError(`RustXNG search failed: ${String(error)}`, WEB_PROVIDER_ERROR, { cause: error });
+        const baseError =
+          error instanceof RustxngError
+            ? error
+            : new RustxngError(`RustXNG search failed: ${String(error)}`, WEB_PROVIDER_ERROR, { cause: error });
+        const startupError = readStartupError(getLastError, startOutcome, startThrown);
+        const primaryError =
+          startupError !== undefined && !baseError.message.includes(startupError)
+            ? new RustxngError(`${baseError.message}\nStartup detail: ${startupError}`, baseError.code, {
+                cause: baseError,
+              })
+            : baseError;
+        const query = String(request?.query ?? '').trim();
+        if (query === '' || isFallbackDisabled()) {
+          throw primaryError;
+        }
+        log?.(`[rustxng] RustXNG unavailable (${primaryError.message}); using direct fallback search`);
+        try {
+          const fallback = await directFallbackSearch({ query, limit }, { signal, log });
+          if (fallback.sources.length > 0) {
+            return {
+              sources: fallback.sources,
+              truncated: fallback.truncated === true,
+              content: FALLBACK_NOTE,
+              note: FALLBACK_NOTE,
+            };
+          }
+          throw new RustxngError(
+            `${primaryError.message}\nDirect fallback search also returned no results for ${JSON.stringify(query)}.`,
+            WEB_PROVIDER_ERROR,
+            { cause: primaryError },
+          );
+        } catch (fallbackError) {
+          if (signal?.aborted === true || fallbackError?.code === WEB_ABORTED) {
+            throw new RustxngError('RustXNG search was canceled', WEB_ABORTED, { cause: fallbackError });
+          }
+          if (fallbackError instanceof RustxngError && fallbackError.message.includes(primaryError.message)) {
+            throw fallbackError;
+          }
+          throw new RustxngError(
+            `${primaryError.message}\nDirect fallback search failed: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+            WEB_PROVIDER_ERROR,
+            { cause: fallbackError },
+          );
+        }
       }
 
       if (outcome.sources.length === 0 && outcome.content === undefined) {

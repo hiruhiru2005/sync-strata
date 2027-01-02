@@ -265,6 +265,7 @@ const Setup = (() => {
         } else {
           out.push(h("div", { class: "model-acts" }, btn("ghost", tr("Move to another folder…"), () => openPrompt({
             title: tr("Folder to move to"), value: "", placeholder: "", okLabel: tr("Check"), note: tr("A models, a sessions and an engines folder are made inside it."),
+            ...(typeof pickFolderInto === "function" ? { extraAction: { label: tr("Browse…"), onClick: pickFolderInto } } : {}),
             onSubmit: async (text) => {
               const dest = String(text || "").trim();
               const r = await dataCall("POST", "plan", `dest=${encodeURIComponent(dest)}`);
@@ -323,8 +324,44 @@ const Setup = (() => {
       const idOf = (m) => (typeof m === "string" ? m : m.id);
       const models = (cur.models || []).filter((m) => !pendingOf(m) || String(cur.settings.model) === idOf(m))
         .map((m) => (typeof m === "string" ? [m, (modelOf(m) || {}).name || m] : [m.id, m.name || m.id]));
+      // 0.3.1 P2-5: Manual GPU selector dropdown (gpu_device <-> sync env --json gpu_choices)
+      const gpuChoices = Array.isArray(cur.gpu_choices) && cur.gpu_choices.length
+        ? cur.gpu_choices
+        : (Spec.v && Array.isArray(Spec.v.gpu_choices) ? Spec.v.gpu_choices : []);
+      const curGpuRaw = cur.settings && cur.settings.gpu_device != null ? String(cur.settings.gpu_device).trim() : "";
+      const curGpu = !curGpuRaw || curGpuRaw === "auto" ? "auto" : curGpuRaw;
+      let gpuRow = null;
+      if (gpuChoices.length > 0 || (cur.settings && "gpu_device" in cur.settings)) {
+        const gpuLabel = (g) => {
+          const parts = [g.name || g.id];
+          const meta = [];
+          if (g.backend) meta.push(String(g.backend).toUpperCase());
+          if (Number(g.vram_gib) > 0) meta.push(`${I18n.num(Math.round(Number(g.vram_gib) * 10) / 10)} GB`);
+          if (g.integrated) meta.push(tr("Integrated"));
+          return meta.length ? `${parts[0]} (${meta.join(" · ")})` : parts[0];
+        };
+        const opts = [h("option", { value: "auto" }, tr("Automatic"))];
+        for (const g of gpuChoices) {
+          if (!g || !g.id) continue;
+          opts.push(h("option", { value: String(g.id) }, gpuLabel(g)));
+        }
+        if (curGpu !== "auto" && !gpuChoices.some((g) => g && String(g.id) === curGpu)) {
+          opts.push(h("option", { value: curGpu }, curGpu));
+        }
+        const selEl = h("select", {
+          class: "set-select", "aria-label": tr("GPU device"), "data-setting": "gpu_device",
+          onchange: (e) => save({ gpu_device: e.target.value }),
+        }, ...opts);
+        selEl.value = curGpu;
+        gpuRow = h("div", { class: "set-group set-row" },
+          h("div", { class: "set-row-head" },
+            h("div", { class: "set-label" }, tr("GPU device")),
+            selEl),
+          h("div", { class: "set-note muted small" }, tr("Choose which GPU runs Strata on multi-GPU PCs. Automatic selects the best GPU.")));
+      }
       const startupCard = setCard(tr("Model & Startup"), [
         choice(tr("Model"), "model", [["auto", tr("Automatic")], ...models], tr("Automatic: the model that suits this PC")),
+        gpuRow,
         choice(tr("Tail skip at start"), "tail_skip", [["auto", tr("Automatic")], ...SHOWN_R.filter((r) => r === 10 || !(Spec.v && Spec.v.tail_skip_off)).map((r) => [r, Spec.v && Spec.rec(String(cur.settings.model) !== "auto" ? modelOf(cur.settings.model) : null) === r ? `${rLabel(r)} · ${tr("Recommended for this PC")}` : rLabel(r)])],
           tr("Applies only when another program uses the API.")),
       ]);
@@ -490,6 +527,7 @@ const Setup = (() => {
           const r = await fetch("/m/shutdown?what=all", { method: "POST", headers: { "x-dsh-mobile": "1" }, credentials: "same-origin", cache: "no-store" });
           const b = await r.json().catch(() => ({}));
           if (!r.ok || !b.ok) throw new Error(b.error || tr("Failed (HTTP {0})", [r.status]));
+          if (typeof Store !== "undefined" && typeof Store.markStopped === "function") Store.markStopped();
           toast(tr("Stopping everything"));
         } catch (e) { toast(e.message); }
       }, "bad"),

@@ -311,6 +311,67 @@ def is_igpu_name(name):
     return bool(_IGPU_NAME_RE.search(s))
 
 
+def hags_mode():
+    """0.3.1 P0-1: Read Windows HAGS (Hardware-Accelerated GPU Scheduling) registry value
+    HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\HwSchMode.
+    Returns int (2 = ON, 1 = OFF, 0 = value absent on Windows -> OFF) or None on non-Windows / unreadable error.
+    SYNC_HAGS_MODE env override ('1', '2', 'off', 'on', 'unknown') is honored for testing and diagnostics."""
+    ov = (os.environ.get("SYNC_HAGS_MODE") or "").strip().lower()
+    if ov:
+        if ov in ("on", "true", "enabled"):
+            return 2
+        if ov in ("off", "false", "disabled"):
+            return 1
+        if ov in ("none", "unknown"):
+            return None
+        try:
+            return int(ov)
+        except ValueError:
+            pass
+    if not IS_WIN:
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers") as k:
+            val, _ = winreg.QueryValueEx(k, "HwSchMode")
+            return int(val)
+    except FileNotFoundError:
+        return 0
+    except Exception:
+        return None
+
+
+def hags_warning_lines(mode=None, lang="ja", fallback=None):
+    """0.3.1 P0-1: Clear warning + Windows Settings steps when Windows HAGS is OFF (HwSchMode != 2)."""
+    m_txt = "未設定" if mode in (None, 0) else str(mode)
+    m_en = "unset" if mode in (None, 0) else str(mode)
+    if str(lang or "ja").lower().startswith("en"):
+        lines = [
+            f"Windows Hardware-Accelerated GPU Scheduling (HAGS) is OFF (HwSchMode={m_en}). "
+            "With HAGS off, CUDA runs (Balt v2 / Sync v2) can hit CUDA error 702 / doorbell timeout / flag B timeout.",
+            "How to enable: Windows Settings -> System -> Display -> Graphics -> Default graphics settings "
+            "(or Advanced graphics settings) -> turn ON \"Hardware-accelerated GPU scheduling\", then restart Windows.",
+        ]
+        if fallback:
+            lines.append(
+                f"Applied safe fallback automatically for this launch ({fallback}). "
+                "Enable HAGS and restart for full default speed (override: SYNC_IGNORE_HAGS_OFF=1)."
+            )
+        return lines
+    lines = [
+        f"Windows の「ハードウェア アクセラレータによる GPU スケジューリング（HAGS）」が無効です（HwSchMode={m_txt}）。"
+        "このままでは CUDA 実行時（Balt v2 / Sync v2）に CUDA error 702 / doorbell timeout / flag B timeout で停止することがあります。",
+        "有効化手順: Windows の [設定] → [システム] → [ディスプレイ] → [グラフィック] → [既定のグラフィック設定を変更する]"
+        "（または [グラフィックの詳細設定]）で「ハードウェア アクセラレータによる GPU スケジューリング」をオンにし、PC を再起動してください。",
+    ]
+    if fallback:
+        lines.append(
+            f"この起動では停止を避けるため安全設定を自動適用しました（{fallback}）。"
+            "HAGS をオンにして再起動すると既定の高速設定で動作します（無効化: SYNC_IGNORE_HAGS_OFF=1）。"
+        )
+    return lines
+
+
 def preflight(pack_dir=None, do_ssd=True, amd_name=None):
     # 11/26（レビュー #15）: amd_name（計算に使う Radeon の名前．sync doctor が渡す）があれば，nvidia-smi の GPU（画面用の NVIDIA など）の値で
     # 席・予約・画面・PCIe の幅の見立てを作らず，固定の上限もその Radeon の DXGI の値で出す
@@ -362,7 +423,18 @@ def preflight(pack_dir=None, do_ssd=True, amd_name=None):
     d["video_adapters"] = p.get("video")
     names = [(v.get("name") or "") for v in p.get("video") or []]
     d["igpu_present"] = any(is_igpu_name(n) for n in names)
-    d["hags"] = {2: "on", 1: "off"}.get(p.get("hags"), "不明")
+    _hm_raw = p.get("hags")
+    if (os.environ.get("SYNC_HAGS_MODE") or "").strip():
+        _hm_raw = hags_mode()
+    elif _hm_raw is None and IS_WIN:
+        _hm_raw = hags_mode()
+    else:
+        try:
+            _hm_raw = int(_hm_raw) if _hm_raw is not None else None
+        except (TypeError, ValueError):
+            _hm_raw = hags_mode() if IS_WIN else None
+    d["hags_mode"] = _hm_raw
+    d["hags"] = {2: "on", 1: "off", 0: "off"}.get(_hm_raw, "不明")
     d["power_plan"] = p.get("power_plan")
     apps = []
     for x in p.get("procs") or []:
@@ -450,6 +522,8 @@ def preflight(pack_dir=None, do_ssd=True, amd_name=None):
     if s.get("qd1_ms_median"):
         adv.append(f"SSD の読み: 専門家 1 人分（1.25 MiB）が 1 件ずつで中央 {s['qd1_ms_median']} ms（90% 点 {s['qd1_ms_p90']}），8 件同時で {s['qd8_gbps']} GB/s．"
                    + ("1 件 0.6 ms を超える: SSD に残る専門家があると 1 窓に数 ms 待つ．" if s["qd1_ms_median"] > 0.6 else ""))
+    if IS_WIN and gp and not amd_name and d.get("hags_mode") is not None and d.get("hags_mode") != 2:
+        adv.extend(hags_warning_lines(d.get("hags_mode"), lang="ja"))
     if eng:
         adv.insert(0, "Strata が動いている最中の調べ: RAM は Strata の分を足し戻し，VRAM は画面の分を 0.9 GiB と置いた見積もり．確かな値は止めてから．")
     d["advice"] = adv

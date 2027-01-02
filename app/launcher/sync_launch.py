@@ -106,6 +106,12 @@ AUTO_ENV_VULKAN_STRIP = (
         "STRATA_QL_PREFETCH", "STRATA_QL_PREFETCH_MODE", "STRATA_QL_PF_SRC", "STRATA_QL_PF_HOSTFLAG",
         "STRATA_QL_PF_LAND", "STRATA_QL_PF_QUEUE", "STRATA_QL_PREFETCH_STATS", "STRATA_QL_PF_AUTO",
         "STRATA_QL_SWAP_PACE", "STRATA_QL_PIN_BISECT", "STRATA_PARTIAL_PIN", "STRATA_PARTIAL_PIN_GIB",
+        # 0.3.1 P0-2B (GH #7, K3 audit): W16/W17/W22 switches are CUDA-only (`m5n_main.cpp:900` exits rc=2 on non-CUDA)
+        "E1_W16_EXPERT", "E1_W16_PLANES", "E1_W16_FUSE", "E1_W16_INT_HEAD",
+        "E1_W16_SCORE_DECODE", "E1_W16_AUDIT",
+        "E1_W17_WIDE", "E1_W17_GDP",
+        "E1_W22_BAL_MIN1", "E1_W22_JOIN_HITS", "E1_W22_VRAM_RESERVE_MIB",
+        "E1_W22_MAX_GRAPHS", "E1_W22_COST", "E1_W22_CPU_US", "E1_W22_KERN_US_PE",
     )
 )
 VULKAN_DROP_ARGS = {
@@ -1163,7 +1169,19 @@ def resolve_backend(ev=None, engine=None, pick=None, hip_probe_fn=None, app=None
     return bk
 
 
-def resolve_engine_for_pick(pick, ev=None, explicit_engine=None, hip_probe_fn=None, app=None, exe_suffix=None):
+def _effective_gpu_device(pick=None, gpu_device=None):
+    """0.3.1 P2-5: Resolve active `gpu_device` ('cuda:0'|'hip:0'|'vulkan:0') or None when auto/unset."""
+    raw = gpu_device if gpu_device is not None else ((pick or {}).get("gpu_device") if isinstance(pick, dict) else None)
+    if raw is None:
+        try:
+            raw = H.effective().get("gpu_device")
+        except Exception:
+            raw = None
+    s = str(raw or "").strip().lower()
+    return None if s in ("", "auto") else s
+
+
+def resolve_engine_for_pick(pick, ev=None, explicit_engine=None, hip_probe_fn=None, app=None, exe_suffix=None, gpu_device=None):
     """Resolve the exact engine binary & backend for a model pick across CUDA, HIP, and Vulkan
     (supporting both Windows .exe and Linux binaries cleanly; gracefully returning engine_exe=None if absent)."""
     import sync_env as _SE
@@ -1176,11 +1194,11 @@ def resolve_engine_for_pick(pick, ev=None, explicit_engine=None, hip_probe_fn=No
             ev = _SE.check()
         except Exception:
             ev = {}
-    eng_kind = (ev or {}).get("engine") or LAY.get("engine_kind") or H.engine_kind()
     req = _SE.requested_backend()
 
     if explicit_engine and explicit_engine != ENGINE:
-        bk = "vulkan" if is_vulkan_exe(explicit_engine) else (req or _SE.backend_for_engine(eng_kind) or "cuda")
+        eng_kind = (ev or {}).get("engine") or LAY.get("engine_kind") or H.engine_kind()
+        bk = "vulkan" if is_vulkan_exe(explicit_engine) else ("hip" if is_hip_exe(explicit_engine) else (req or _SE.backend_for_engine(eng_kind) or "cuda"))
         return {
             "backend": bk,
             "engine_exe": explicit_engine,
@@ -1190,7 +1208,20 @@ def resolve_engine_for_pick(pick, ev=None, explicit_engine=None, hip_probe_fn=No
             "fallback_reason": None,
         }
 
-    bk = resolve_backend(ev=ev, engine=None, pick=pick, hip_probe_fn=None, app=root_app, exe_suffix=x)
+    _gd_applied = False
+    _gd_id = None
+    if not req:
+        _gd = _effective_gpu_device(pick, gpu_device)
+        if _gd:
+            ev, _gd_ch, _gd_warn = _SE.apply_gpu_device(ev, _gd)
+            if _gd_warn:
+                print(f"[sync] warning: {_gd_warn}", file=sys.stderr)
+            elif _gd_ch:
+                _gd_applied = True
+                _gd_id = _gd_ch["id"]
+
+    eng_kind = (ev or {}).get("engine") or LAY.get("engine_kind") or H.engine_kind()
+    bk = (_SE.backend_for_engine(eng_kind) if _gd_applied else None) or resolve_backend(ev=ev, engine=None, pick=pick, hip_probe_fn=None, app=root_app, exe_suffix=x)
     if bk == "vulkan":
         vk = H.vulkan_engine(shape=shape, family=family, app=root_app, exe_suffix=x)
         part = f"engine-vulkan-{shape}" if shape else "engine-vulkan"
@@ -1201,6 +1232,7 @@ def resolve_engine_for_pick(pick, ev=None, explicit_engine=None, hip_probe_fn=No
             "vision_exe": vk["vision_exe"] if vk else None,
             "part": part,
             "fallback_reason": None,
+            **({"gpu_device": _gd_id} if _gd_id else {}),
         }
 
     # CUDA or HIP component resolution
@@ -1210,7 +1242,7 @@ def resolve_engine_for_pick(pick, ev=None, explicit_engine=None, hip_probe_fn=No
     vis_exe = None
     if app is None and exe_suffix is None:
         if shape:
-            se = H.shape_engine(shape, backend=bk, family=family)
+            se = H.shape_engine(shape, backend=bk, family=family, engine_kind_override=eng_kind)
             if se:
                 cand_exe, lib_dirs, vis_exe = se["engine_exe"], se["engine_lib_dirs"], se.get("vision_exe")
         elif eng_kind:
@@ -1232,7 +1264,7 @@ def resolve_engine_for_pick(pick, ev=None, explicit_engine=None, hip_probe_fn=No
 
     # Graceful AMD HIP -> Vulkan runtime fallback when HIP binary/runtime is missing,
     # hip_probe returns empty, OR strata-device reports all devices unrunnable (e.g. gfx1200 on 5-arch HIP build!).
-    if bk == "hip" and req != "hip":
+    if bk == "hip" and req != "hip" and not _gd_applied:
         hip_broken = False
         why_fb = None
         if not cand_exe:
@@ -1280,6 +1312,7 @@ def resolve_engine_for_pick(pick, ev=None, explicit_engine=None, hip_probe_fn=No
         "vision_exe": vis_exe,
         "part": part,
         "fallback_reason": None,
+        **({"gpu_device": _gd_id} if _gd_id else {}),
     }
 
 
@@ -1337,7 +1370,7 @@ def engine_part(p):
     return f"engine-{k}-{p['shape']}" if p.get("shape") else f"engine-{k}"
 
 
-def choose(pre, preset, want, ram_max=None, reserve_mib=None, keep_free_gib=0.0, seat_ctx_kv=None):
+def choose(pre, preset, want, ram_max=None, reserve_mib=None, keep_free_gib=0.0, seat_ctx_kv=None, lc_kv_gib=0.0):
     """pack と設定を決める．理由を日本語の行で返す．seat_ctx_kv（0.2.1 #14）＝今度の起動の (文脈の長さ, K/V の形)．文と表示の席に，
     同じ形で学んだ席を使う（None なら見込み）"""
     g0 = (pre.get("gpus") or [{}])[0]
@@ -1390,10 +1423,12 @@ def choose(pre, preset, want, ram_max=None, reserve_mib=None, keep_free_gib=0.0,
             print(f"[sync] warn: rampeak.learn_runtime failed: {_e}", file=sys.stderr)
     peaks = rampeak.load()
 
+    _total_keep_gib = float(keep_free_gib or 0) + float(lc_kv_gib or 0)
+
     def room_of(mid):
         m, how = rampeak.margin_gib(mid, total_ram, base_margin, engine_headroom_gib(), peaks)
-        return avail - m - float(keep_free_gib or 0), m, how
-    room = avail - base_margin - float(keep_free_gib or 0)   # （手元に pack が無いときの説明の行だけ）
+        return avail - m - _total_keep_gib, m, how
+    room = avail - base_margin - _total_keep_gib   # （手元に pack が無いときの説明の行だけ）
     # 11/17 G: Windows のコミット（メモリ＋ページファイルの上限）の空きでも枠を決める（エンジンは 空き − 2.25 に削る．知り合いの PC で 16〜19 GiB を頼んで 7〜13 GiB しか取れなかった）
     cfree = pre["ram"].get("commit_free_gib") if H.OS.IS_WIN else None
     commit_room = None if cfree is None else max(0.0, cfree - wintune.ENGINE_COMMIT_GIB - wintune.COMMIT_HEADROOM_GIB)
@@ -1632,7 +1667,7 @@ def choose(pre, preset, want, ram_max=None, reserve_mib=None, keep_free_gib=0.0,
     # 枠 1,024 MiB を明示する（make_config）．コミットの調整の後で見込む（枠を下げた page_cache_room で）．11/18 に預け置きを切のままにした
     # PC（conv_cache_short：バッファーなしでコミットが足りない）には渡さない
     pick["conv_cache_mib"] = None if pick.get("conv_cache_short") else conv_cache_fix(
-        keep_free_gib, pick.get("page_cache_room_gib"), float(pick.get("ram_margin_gib") or base_margin))
+        _total_keep_gib, pick.get("page_cache_room_gib"), float(pick.get("ram_margin_gib") or base_margin))
     # 12/22 GH#26: multi-agent RAM parking slots (0 B RAM when idle; memory remains strictly bounded by --conversation-cache-mib & floor).
     # Parent 1 + 4 subagents = 5 active chats (4 parked + 1 live leaves zero headroom for a 5th subagent or side helper).
     # >= 64 GiB RAM -> 8 parked slots; >= 44 GiB RAM (48 GB PCs) -> 6 parked slots; < 44 GiB (32 GB PCs) -> engine default (4).
@@ -2024,9 +2059,34 @@ def learned_profile(model_id):
     return H.path("engine-data", f"expert-profile-{model_id}.bin")
 
 
+def is_hip_exe(exe_path):
+    """0.3.1 P0-2 (#34 mixed-GPU): Detect explicit HIP engine binary paths (e.g. `.../engine-hip-rx9070-m5n/bin/strata.exe`
+    or `.../win-hip/...`) so passing `--engine .../engine-hip-*` on a mixed NVIDIA+AMD PC still infers `backend='hip'`
+    and enforces `STRATA_M5N_PIN_STRICT12=0` & HIP defaults."""
+    if not exe_path:
+        return False
+    norm = str(exe_path).replace("\\", "/").lower()
+    parts = [p for p in norm.split("/") if p]
+    return any(p.startswith("engine-hip") or p.endswith("-hip") or p == "hip" for p in parts)
+
+
+def hags_off_cuda(backend, hags_mode=None):
+    """0.3.1 P0-1: Return (is_off, mode) when running Windows + CUDA with HAGS disabled (HwSchMode != 2).
+    Explicit opt-out via SYNC_IGNORE_HAGS_OFF=1."""
+    if not H.OS.IS_WIN or backend not in (None, "cuda"):
+        return False, None
+    if str(os.environ.get("SYNC_IGNORE_HAGS_OFF") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return False, hags_mode
+    m = wintune.hags_mode() if hags_mode is None else hags_mode
+    if m is not None and m != 2:
+        return True, m
+    return False, m
+
+
 def pcie_mode_for(asked, backend, kind, shape=None):
     """11/22: --pcie-mode に入れる値と，その理由．asked は設定 pcie_mode・sync up --pcie-mode（None＝auto）．
-    12/30 0.3.0 P0 (Degima-R9700 gfx1201): strata-m5n (M5N_SHAPES) only supports --pcie-mode auto|dma (rejects 'kernel').
+    12/30 0.3.0 P0 + 0.3.1 K3 audit: strata-m5n (`m5n_main.cpp:608-613`) ONLY accepts `--pcie-mode auto|dma`
+    and rejects `kernel` with rc=2 — NEVER pass `kernel` for M5N_SHAPES.
     戻り値 (値, 理由)．値が None なら雛形のまま（今の雛形は dma）"""
     if shape in M5N_SHAPES:
         if asked == "dma":
@@ -2567,7 +2627,7 @@ def m5n_vision_config(c, pick, args, se=None, sp=None):
     return args
 
 
-def make_config(pick, engine, extra_env, context=None, dry=False, refusal=None, extra_cfg=None):
+def make_config(pick, engine, extra_env, context=None, dry=False, refusal=None, extra_cfg=None, gpu_device=None):
     # 11/26（Gemini のレビュー #18）: dry（sync up --dry）は状態を変えない: 設定は cfg\dry.json に書き，PCIe の覚えの置き場も移さない
     c = json.load(open(TEMPLATE, encoding="utf-8"))
     args = list(c["args"])
@@ -2712,42 +2772,107 @@ def make_config(pick, engine, extra_env, context=None, dry=False, refusal=None, 
     _kind = None                                     # 11/22: エンジンの種類（hip-rdna2・vulkan など．表 PCIE_MODE_AUTO が見る）
     _need_hip_probe = False
     _is_vulkan = bool(_vk_hint)
-    try:                                             # 11/16 係 S3 + 12/30 0.3.0 Vulkan Option 1
+    _gd_choice = None
+    _gd_env = {}
+    try:                                             # 11/16 係 S3 + 12/30 0.3.0 Vulkan Option 1 + 0.3.1 P2-5 gpu_device
         import sync_env as _SE
         _ev = _SE.check()
-        _kind = _ev.get("engine")
         _req_bk = _SE.requested_backend()
-        if _req_bk == "vulkan" or is_vulkan_exe(engine) or _kind == "vulkan":
-            _is_vulkan = True
-        if _is_vulkan:
-            c["backend"] = "vulkan"
-            c.pop("gpu", None)
-            c.pop("gpus_asked", None)
-            if not _exe_supports_cvec(engine):
-                args = _strip_cli_flags(args, {
-                    "--control-vector-scaled": 1,
-                    "--control-vector-layer-range": 2,
-                    "--cvec-mode": 1,
-                    "--cvec-dir": 1,
-                })
-                if isinstance(c.get("env"), dict):
+        _explicit_eng = bool(pick.get("_explicit_engine"))
+        if not _req_bk and not _explicit_eng:
+            _gd_raw = _effective_gpu_device(pick, gpu_device)
+            if _gd_raw:
+                _ev, _gd_choice, _gd_warn = _SE.apply_gpu_device(_ev, _gd_raw)
+                if _gd_warn:
+                    print(f"[sync] warning: {_gd_warn}", file=sys.stderr)
+                    pick["gpu_device_warning"] = _gd_warn
+                    if isinstance(pick.get("limits"), dict):
+                        pick["limits"]["gpu_device_warning"] = _gd_warn
+                elif _gd_choice:
+                    pick["gpu_device_applied"] = _gd_choice["id"]
+                    if isinstance(pick.get("limits"), dict):
+                        pick["limits"]["gpu_device"] = _gd_choice["id"]
+        _kind = _ev.get("engine")
+        if _gd_choice:
+            _gbk = _gd_choice["backend"]
+            _gidx = int(_gd_choice["index"])
+            if engine == ENGINE:
+                _res_gd = resolve_engine_for_pick(pick, ev=_ev, gpu_device=_gd_choice["id"])
+                if _res_gd.get("engine_exe"):
+                    engine = _res_gd["engine_exe"]
+                    if _res_gd.get("engine_lib_dirs"):
+                        c["lib_dirs"] = _res_gd["engine_lib_dirs"]
+            if _gbk == "vulkan":
+                _is_vulkan = True
+                c["backend"] = "vulkan"
+                c.pop("gpu", None)
+                c.pop("gpus_asked", None)
+                _gd_env["STRATA_VK_DEVICE"] = str(_gidx)
+                _gd_env["GGML_VK_VISIBLE_DEVICES"] = str(_gidx)
+                if not _exe_supports_cvec(engine):
+                    args = _strip_cli_flags(args, {
+                        "--control-vector-scaled": 1,
+                        "--control-vector-layer-range": 2,
+                        "--cvec-mode": 1,
+                        "--cvec-dir": 1,
+                    })
+                    if isinstance(c.get("env"), dict):
+                        c["env"].pop("STRATA_QL_CVEC2", None)
+                    if isinstance(pick.get("limits"), dict):
+                        pick["limits"]["vulkan_cvec_skipped"] = True
+                elif isinstance(c.get("env"), dict) and c["env"].get("STRATA_QL_CVEC2") and not _exe_supports_cvec2(engine):
                     c["env"].pop("STRATA_QL_CVEC2", None)
-                if isinstance(pick.get("limits"), dict):
-                    pick["limits"]["vulkan_cvec_skipped"] = True
-            elif isinstance(c.get("env"), dict) and c["env"].get("STRATA_QL_CVEC2") and not _exe_supports_cvec2(engine):
-                c["env"].pop("STRATA_QL_CVEC2", None)
-        elif _ev["gpu"].get("vendor") == "nvidia" and _ev["gpu"].get("index") is not None:
-            c["gpu"] = int(_ev["gpu"]["index"])      # 11/18: 選んだ NVIDIA の GPU の番号（nvidia-smi の番号．server.py が CUDA_DEVICE_ORDER=PCI_BUS_ID で渡す）
-        elif _ev["gpu"].get("vendor") == "amd" and str(_ev.get("engine") or "").startswith("hip"):
-            c["backend"] = "hip"
-            # 11/16 エンジン 1: ひな形の "gpu": 0 が残ると，番号が取れなかったとき HIP_VISIBLE_DEVICES=0（内蔵）で起きて落ち，
-            # server.py の起動ごとの自動の選び（hip_auto_devices）も働かない．HIP では外し，番号が取れたときだけ渡す
-            c.pop("gpu", None)
-            c.pop("gpus_asked", None)
-            _need_hip_probe = True
+            elif _gbk == "hip":
+                _is_vulkan = False
+                c["backend"] = "hip"
+                c.pop("gpu", None)
+                c.pop("gpus_asked", None)
+                c["hip_ordinal"] = _gidx
+                _gd_env["HIP_VISIBLE_DEVICES"] = str(_gidx)
+                _gd_env["ROCR_VISIBLE_DEVICES"] = str(_gidx)
+                _need_hip_probe = True
+            elif _gbk == "cuda":
+                _is_vulkan = False
+                c["backend"] = "cuda"
+                c["gpu"] = _gidx
+                _gd_env["CUDA_VISIBLE_DEVICES"] = str(_gidx)
+        else:
+            if _req_bk == "vulkan" or is_vulkan_exe(engine) or _kind == "vulkan":
+                _is_vulkan = True
+            if _is_vulkan:
+                c["backend"] = "vulkan"
+                c.pop("gpu", None)
+                c.pop("gpus_asked", None)
+                if not _exe_supports_cvec(engine):
+                    args = _strip_cli_flags(args, {
+                        "--control-vector-scaled": 1,
+                        "--control-vector-layer-range": 2,
+                        "--cvec-mode": 1,
+                        "--cvec-dir": 1,
+                    })
+                    if isinstance(c.get("env"), dict):
+                        c["env"].pop("STRATA_QL_CVEC2", None)
+                    if isinstance(pick.get("limits"), dict):
+                        pick["limits"]["vulkan_cvec_skipped"] = True
+                elif isinstance(c.get("env"), dict) and c["env"].get("STRATA_QL_CVEC2") and not _exe_supports_cvec2(engine):
+                    c["env"].pop("STRATA_QL_CVEC2", None)
+            elif is_hip_exe(engine) or (_ev["gpu"].get("vendor") == "amd" and str(_ev.get("engine") or "").startswith("hip")):
+                # 0.3.1 P0-2 (#34 mixed-GPU): honor explicit `--engine .../engine-hip-*` even when an NVIDIA GPU is also present
+                c["backend"] = "hip"
+                # 11/16 エンジン 1: ひな形の "gpu": 0 が残ると，番号が取れなかったとき HIP_VISIBLE_DEVICES=0（内蔵）で起きて落ち，
+                # server.py の起動ごとの自動の選び（hip_auto_devices）も働かない．HIP では外し，番号が取れたときだけ渡す
+                c.pop("gpu", None)
+                c.pop("gpus_asked", None)
+                _need_hip_probe = True
+            elif _ev["gpu"].get("vendor") == "nvidia" and _ev["gpu"].get("index") is not None:
+                c["gpu"] = int(_ev["gpu"]["index"])      # 11/18: 選んだ NVIDIA の GPU の番号（nvidia-smi の番号．server.py が CUDA_DEVICE_ORDER=PCI_BUS_ID で渡す）
     except Exception:
         if _is_vulkan:
             c["backend"] = "vulkan"
+            c.pop("gpu", None)
+            c.pop("gpus_asked", None)
+        elif is_hip_exe(engine):
+            c["backend"] = "hip"
             c.pop("gpu", None)
             c.pop("gpus_asked", None)
     # 12/30 0.3.0 E1-P0: Melc v2 (q4_lite) AND Sync v2 (fitq2-v200 / slim PLE shard) ALWAYS use minimal Qwen-VL vocab stub
@@ -2773,7 +2898,7 @@ def make_config(pick, engine, extra_env, context=None, dry=False, refusal=None, 
     if _need_hip_probe and _SE is not None:
         try:
             _ord, _hip_arch, _hip_devs = _SE.hip_probe(engine, c.get("lib_dirs"))
-            if _ord is not None:
+            if _ord is not None and c.get("hip_ordinal") is None:
                 c["hip_ordinal"] = _ord
             if _hip_arch:
                 c["hip_arch"] = _hip_arch
@@ -2890,14 +3015,15 @@ def make_config(pick, engine, extra_env, context=None, dry=False, refusal=None, 
             pick["limits"]["conv_cache_extra_gib"] = float(pick["conv_cache_extra_gib"])
     if _buffered:   # 11/18 E1: ひな形の STRATA_QL_KEEP_UNBUFFERED=1（起動後も experts.v2.bin をマッピングし直さない）が
         env["STRATA_QL_KEEP_UNBUFFERED"] = "0"   # UNBUFFERED_LOAD=0 より強く効き，ファイルの側が直接読みのままだった（11/18 の測りで確認）
-    try:      # 11/18: Pascal（cc 6.x．CUDA 12 のキット）は，答えを変えずに prompt の読みを速くする本家の 2 つの旗を入れる
-        import sync_env as _SE2   # （STRATA_PATTN_SM60＝int8 K/V の prompt の注意を 1 本の核で．STRATA_DENSE_F32＝密な投影を cublasSgemm で．どちらも本家が P40 で測った）．
-        _g2 = _SE2.check()["gpu"]  # STRATA_QL_GDN_KH_SM6X は Pascal で測っていないので入れない．V100（cc 7.0）は対象外
-        if _g2.get("vendor") == "nvidia" and 0 < float(_g2.get("cc") or 0) < 7.0:
-            env.setdefault("STRATA_PATTN_SM60", "1")
-            env.setdefault("STRATA_DENSE_F32", "1")
-    except Exception:
-        pass
+    if c.get("backend") not in ("hip", "vulkan"):
+        try:      # 11/18: Pascal（cc 6.x．CUDA 12 のキット）は，答えを変えずに prompt の読みを速くする本家の 2 つの旗を入れる
+            import sync_env as _SE2   # （STRATA_PATTN_SM60＝int8 K/V の prompt の注意を 1 本の核で．STRATA_DENSE_F32＝密な投影を cublasSgemm で．どちらも本家が P40 で測った）．
+            _g2 = _SE2.check()["gpu"]  # STRATA_QL_GDN_KH_SM6X は Pascal で測っていないので入れない．V100（cc 7.0）は対象外
+            if _g2.get("vendor") == "nvidia" and 0 < float(_g2.get("cc") or 0) < 7.0:
+                env.setdefault("STRATA_PATTN_SM60", "1")
+                env.setdefault("STRATA_DENSE_F32", "1")
+        except Exception:
+            pass
     if c.get("backend") == "hip":   # 11/19: Radeon（HIP・ROCm）は GPU の処理の順番の競合がある（内蔵 Radeon gfx1036 で返事が全部 0・本番の道は
         # メモリー違反で落ちる．11/19 の Linux メイン機での切り分け）．カーネルを投げた後に終わるまで待つ
         # AMD_SERIALIZE_KERNEL=2 で毎回同じ返事になり，0・落ちが消えた（prefill +4〜5%，decode は下書きの当たりが上がり速くなった）．
@@ -3227,13 +3353,31 @@ def make_config(pick, engine, extra_env, context=None, dry=False, refusal=None, 
             setarg("--tail-scope", "token")
         if "--kv-grow" not in args:
             args.append("--kv-grow")
-        # 6b) 12/30 0.3.0 P0 (Degima-R9700 gfx1201):
-        #  - strata-m5n rejects --pcie-mode kernel (supports auto | dma only); normalize any kernel -> dma.
+        # 6b) 12/30 0.3.0 P0 (Degima-R9700 gfx1201) + 0.3.1 P0-2 (GH #7 RX 9070 XT, K3 audit):
+        #  - strata-m5n (`m5n_main.cpp:608-613`) ONLY accepts `--pcie-mode auto|dma`; always normalize `kernel` -> `dma`.
         #  - STRATA_M5N_PIN_STRICT12=1 requires CUDA (HIP rejects with `PIN_STRICT12 requires CUDA`); force "0" on all non-CUDA backends!
+        #  - Windows Radeon HIP m5n: guard WDDM boot-prewarm graph timeout (702 / doorbell timeout) with `--graphs 0`
+        #    unless user explicitly opts into graphs (`--graphs` / `SYNC_M5N_HIP_WIN_GRAPHS=1`).
         if "--pcie-mode" in args[:-1] and str(args[args.index("--pcie-mode") + 1]).strip().lower() == "kernel":
             setarg("--pcie-mode", "dma")
         if c.get("backend") not in (None, "cuda") and "STRATA_M5N_PIN_STRICT12" not in _extra_keys:
             env["STRATA_M5N_PIN_STRICT12"] = "0"
+        if (H.OS.IS_WIN and c.get("backend") == "hip"
+                and str(os.environ.get("SYNC_M5N_HIP_WIN_GRAPHS") or "").strip().lower() not in ("1", "true", "yes", "on")):
+            # models.dist.json ships ["--graphs", "1"] and E1_W22_GRAPH="1" for Balt-v2-*; always override on Win HIP
+            # unless user explicitly opts in via SYNC_M5N_HIP_WIN_GRAPHS=1.
+            setarg("--graphs", "0")
+            if "E1_W22_GRAPH" not in _extra_keys and os.environ.get("E1_W22_GRAPH") is None:
+                env["E1_W22_GRAPH"] = "0"
+            if isinstance(pick.get("limits"), dict):
+                pick["limits"]["win_hip_m5n_graphs_off"] = True
+        # 6c) 0.3.1 P0-1 (@Superkikki_kyo RTX 4060 8 GB + 32 GB RAM Balt-v2-M CUDA speculation):
+        #  Cap W22 CUDA graphs from 6 -> 2 on <10 GiB Windows WDDM cards to reduce TDR pressure during speculation
+        #  (user --env / os.environ E1_W22_MAX_GRAPHS always wins).
+        if H.OS.IS_WIN and c.get("backend") in (None, "cuda") and _vg_kv is not None and 0.0 < _vg_kv < 10.0:
+            if "E1_W22_MAX_GRAPHS" not in _extra_keys and os.environ.get("E1_W22_MAX_GRAPHS") is None:
+                env.setdefault("E1_W22_MAX_GRAPHS", "2")
+            pick["low_vram_balt_win_note"] = True
         # 7) Ensure all E1-D2 verified 0.3.0-beta.3 (Updated) Mega production default envs are present
         #    (respect user os.environ / --env; keep E1_W22_MAX_GRAPHS unset for Win32 default 8)
         for _mk, _mv in (
@@ -3596,6 +3740,31 @@ def make_config(pick, engine, extra_env, context=None, dry=False, refusal=None, 
             if _sk not in _sm_extra and os.environ.get(_sk) is None:
                 env.setdefault(_sk, _sv)
     args = low_vram_config(c, args, env, pick)      # 12/27: 小さい VRAM の型だけ．利用者の --env は下で上書きする
+    # 0.3.1 P0-1 (GH #32 / X RTX 5080 / RTX 4060): Windows + CUDA with HAGS OFF (HwSchMode != 2) triggers
+    # CUDA error 702 / doorbell timeout / flag B timeout under default CUDA graphs & DMA mode.
+    # Auto-apply safe fallback (`--graphs 0` on m5n; `--pcie-mode kernel` on Sync/Melc & kernel-capable m5n)
+    # unless user opts out via SYNC_IGNORE_HAGS_OFF=1.
+    _hags_off, _hags_m = hags_off_cuda(c.get("backend"), pick.get("_hags_mode"))
+    if _hags_off and c.get("backend") != "vulkan" and not is_vulkan_exe(engine):
+        _hags_applied = []
+        if shape in M5N_SHAPES:
+            # strata-m5n accepts auto|dma only (never pass --pcie-mode kernel); --graphs 0 resolves HAGS-off CUDA 702 / doorbell timeout.
+            # models.dist.json already puts ["--graphs", "1"] and E1_W22_GRAPH="1" on Balt-v2-*, so always override unconditionally
+            # (opt-out is already handled above via SYNC_IGNORE_HAGS_OFF=1 in hags_off_cuda()).
+            _hags_extra = {str(kv).split("=", 1)[0] for kv in (extra_env or [])}
+            setarg("--graphs", "0")
+            if "E1_W22_GRAPH" not in _hags_extra and os.environ.get("E1_W22_GRAPH") is None:
+                env["E1_W22_GRAPH"] = "0"
+            _hags_applied.append("--graphs 0")
+        else:
+            if pick.get("pcie_mode") != "dma":
+                setarg("--pcie-mode", "kernel")
+                _hags_applied.append("--pcie-mode kernel")
+                if isinstance(pick.get("limits"), dict):
+                    pick["limits"]["pcie_mode"] = {"mode": "kernel", "why": "auto:win-cuda-hags-off"}
+        pick["hags_fallback"] = {"mode": _hags_m, "applied": _hags_applied}
+        if isinstance(pick.get("limits"), dict):
+            pick["limits"]["hags_off_fallback"] = pick["hags_fallback"]
     if c.get("backend") == "vulkan" or is_vulkan_exe(engine):
         # 12/30 0.3.0 Option 1 Vulkan: final sanitize BEFORE user --env overrides so launch_args/template
         # CUDA/HIP quirks (--pcie-frac, --pcie-mode, hardcoded --mtp-max-t 4, AUTO_ENV_CUDA_ONLY/HIP_ONLY)
@@ -3630,10 +3799,21 @@ def make_config(pick, engine, extra_env, context=None, dry=False, refusal=None, 
         args.extend(["--conversation-cache-mib", "0"])
         for _vk_k in AUTO_ENV_VULKAN_STRIP:
             env.pop(_vk_k, None)
+        # 0.3.1 P0-2B (GH #7, K3 audit): Strip ALL E1_W16_* / E1_W17_* / E1_W22_* CUDA-only switches (from
+        # models.dist.json launch_env, M5N defaults, or inherited host os.environ) so strata-m5n-vulkan never
+        # exits rc=2 (`W16 projection switches require CUDA`).
+        for _vk_k in [k for k in list(env) if str(k).startswith(("E1_W16_", "E1_W17_", "E1_W22_"))]:
+            env.pop(_vk_k, None)
+        for _vk_k, _vk_v in os.environ.items():
+            if str(_vk_k).startswith(("E1_W16_", "E1_W17_", "E1_W22_")) and str(_vk_v or "").strip() not in ("", "0"):
+                env[_vk_k] = "0"
         env["STRATA_ROUTE_TAIL_SKIP"] = "0"
         _vk_dev = (os.environ.get("SYNC_VULKAN_DEVICE") or "").strip()
         if _vk_dev:
+            env.setdefault("STRATA_VK_DEVICE", _vk_dev)
             env.setdefault("GGML_VK_VISIBLE_DEVICES", _vk_dev)
+    for _gk, _gv in _gd_env.items():
+        env[_gk] = _gv
     for kv in extra_env:
         k, _, v = kv.partition("=")
         env[k] = v
@@ -3804,7 +3984,41 @@ def without_think_off(body, pick):
     return b
 
 
-def warm(R, key="", pick=None):
+def _proxy_json(proxy_port, endpoint, method="GET", body=None, timeout=3.0):
+    """0.3.1 P1-10: Best-effort JSON call to local session-proxy. Returns dict or None on error/404."""
+    if not proxy_port:
+        return None
+    try:
+        data = body if (body is None or isinstance(body, (bytes, bytearray))) else json.dumps(body).encode("utf-8")
+        hdr = {"Content-Type": "application/json"} if data is not None and len(data) > 0 else {}
+        req = urllib.request.Request(f"http://127.0.0.1:{int(proxy_port)}{endpoint}", data=data, headers=hdr, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            return json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return None
+
+
+def _proxy_busy_or_live(proxy_port):
+    """0.3.1 P1-10: Check whether session-proxy is already serving/queuing a real conversation or holds a live
+    conversation on the current engine run. Returns (should_skip, reason, status_dict_or_none)."""
+    st = _proxy_json(proxy_port, "/proxy/status", timeout=3.0)
+    if st is None:
+        return False, "no-proxy", None
+    if st.get("busy") or int(st.get("queue") or 0) > 0:
+        return True, "proxy-busy", st
+    if st.get("live_this_run"):
+        return True, "live-this-run", st
+    cur = _proxy_json(proxy_port, "/proxy/current", timeout=2.0)
+    if isinstance(cur, dict) and (cur.get("chat") or (cur.get("waiting") or [])):
+        return True, "proxy-active-chat", st
+    return False, "idle", st
+
+
+def warm(R, key="", pick=None, proxy_port=None):
+    """0.3.1 P1-10: Startup warm-up coordinated with session-proxy so warm() NEVER bypasses proxy and clobbers
+    a live user conversation (e.g. 315K-tok KV cache wipe on restart).
+    Returns True if warm-up ran, False if failed or safely skipped because a real conversation is active/live."""
     body = {"model": "strata", "stream": False, "max_tokens": 48, "temperature": 0.7, "reasoning_effort": "none",
             "chat_template_kwargs": {"enable_thinking": False}, "strata_tune": {"tail_skip": H.engine_tail(R)},
             "strata_checkpoint": False,   # 11/18 夕: 1 回きり＝会話の預け置きに入れない（実測で 1 つ 236 MB を取っていた）
@@ -3813,9 +4027,29 @@ def warm(R, key="", pick=None):
     hdr = {"Content-Type": "application/json"}
     if key:
         hdr["Authorization"] = "Bearer " + key
-    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=json.dumps(body).encode(), headers=hdr)
+    target_url = f"http://127.0.0.1:{PORT}/v1/chat/completions"
+    if proxy_port and listening(proxy_port):
+        skip, why, st = _proxy_busy_or_live(proxy_port)
+        if skip:
+            quiet(f"  （起動ウォームアップをスキップしました: {why}）")
+            return False
+        # Lane B v0.3.1 coordination contract: when session-proxy advertises `startup_warm: true`,
+        # route startup warm-up THROUGH session-proxy synchronously with `x-sync-warm-kind: startup`
+        # so proxy serializes/skips atomically against incoming user traffic.
+        if st and st.get("startup_warm"):
+            target_url = f"http://127.0.0.1:{int(proxy_port)}/v1/chat/completions"
+            hdr["x-sync-warm"] = "1"
+            hdr["x-sync-warm-kind"] = "startup"
+            hdr["x-sync-warm-sync"] = "1"
+    req = urllib.request.Request(target_url, data=json.dumps(body).encode(), headers=hdr)
     try:
-        urllib.request.urlopen(req, timeout=300).read()
+        raw = urllib.request.urlopen(req, timeout=300).read()
+        try:
+            j = json.loads(raw.decode("utf-8", "replace"))
+            if isinstance(j, dict) and j.get("skipped"):
+                return False
+        except Exception:
+            pass
         return True
     except Exception:
         return False
@@ -4109,8 +4343,10 @@ def long_context_pick(pick, why, s, pre, co=None, kv_set="auto"):
         # Validate RAM headroom via choose() and deduct BALT_LC_STARTUP_KV_GIB from conv_free_gib just like Melc.
         res = s["vram_reserve_mib"] if s.get("vram_reserve_mib") is not None else int(pick.get("reserve") or 0) or None
         pinned_b = BALT_LC_STARTUP_KV_GIB
+        # 0.3.1: Pass BALT_LC_STARTUP_KV_GIB via lc_kv_gib (NOT coexist keep_free_gib!) so Balt --kv-grow
+        # (0 B startup host KV until >65K tokens) keeps Patch Set 30 Split-Arena zero-SSD RAM ceiling + B8/B6 fast flags!
         p2, w2 = choose(pre, s.get("preset") or "quality", pick["id"], s.get("ram_max_gib"), res,
-                        (co["keep_gib"] if co else 0.0) + pinned_b, seat_ctx_kv=(LC_CONTEXT, "fp8"))
+                        (co["keep_gib"] if co else 0.0), seat_ctx_kv=(LC_CONTEXT, "fp8"), lc_kv_gib=pinned_b)
         if not p2 or p2.get("id") != pick["id"] or float(p2.get("ram_room_raw_gib", 1.0)) <= 0:
             return refuse("長い文脈（100 万トークン）に要る RAM と VRAM を取れないので、普通の長さで起動します。", "fit")
         if s.get("vram_reserve_mib") is None:
@@ -4523,34 +4759,56 @@ def head_warm_body():
 
 
 def warm_head(s, key="", pick=None):
-    """11/18 W11: dsh の本物の頭で温める．会話の中継（dsh と同じ宛先）へ x-sync-warm の頼みを送ると，中継が受け付けて（202）順番に
+    """11/18 W11 + 0.3.1 P1-10: dsh の本物の頭で温める．会話の中継（dsh と同じ宛先）へ x-sync-warm の頼みを送ると，中継が受け付けて（202）順番に
     エンジンへ送る＝起動の道具は待たない（本物の頼みはその後ろに並び，頭が読み終われば使い回せる）．
-    返すのは (送ったか, 理由の 1 語)．記録が無い・中継が古い／止まっている／断られたときは (False, …)＝何もしない"""
+    0.3.1 P1-10: 実会話がすでに動いている／待機中／この起動で読み込み済み（busy/queue/current/live_this_run）なら無条件スキップし，
+    絶対に実会話の KV キャッシュを上書き破壊しない．
+    返すのは (送ったか, 理由の 1 語)．記録が無い・中継が古い／止まっている／使用中／断られたときは (False, …)＝何もしない"""
     body = without_think_off(head_warm_body(), pick)   # 12/18: ほかのモデルの頭の「切」も Balt-M には low で
     if body is None:
         return False, "no-record"
     pp = s["proxy_port"]
-    try:
-        st = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pp}/proxy/status", timeout=5).read().decode("utf-8", "replace"))
-    except Exception:
+    skip, why, st = _proxy_busy_or_live(pp)
+    if st is None:
         return False, "no-proxy"
+    if skip:
+        return False, why
     if not st.get("warm_head"):
         return False, "old-proxy"      # 古い中継は x-sync-warm を知らず，頼みが終わるまで返らない
-    hdr = {"Content-Type": "application/json", "x-sync-warm": "1"}
+    hdr = {"Content-Type": "application/json", "x-sync-warm": "1", "x-sync-warm-kind": "head"}
     if WARM_HOW and (HEAD_WARM_BY_MODEL or WARM_HOW == "sample"):   # 16:4x: 見本（sample）は HEAD_WARM_BY_MODEL=0 でも
         hdr["x-sync-warm-how"] = WARM_HOW     # 12/10 15:4x: 中継が「warm head matched / differed (how)」に書く
     if key:
         hdr["Authorization"] = "Bearer " + key
     req = urllib.request.Request(f"http://127.0.0.1:{pp}/v1/chat/completions", data=json.dumps(body).encode(), headers=hdr)
     try:
-        return urllib.request.urlopen(req, timeout=15).status == 202, "queued"
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read()
+            try:
+                j = json.loads(raw.decode("utf-8", "replace"))
+                if isinstance(j, dict) and j.get("skipped"):
+                    return False, str(j.get("why") or "skipped")
+            except Exception:
+                pass
+            return resp.status == 202, "queued"
     except Exception:
         return False, "refused"
 
 
-def stop_engine(port):
-    """エンジンを止める（11/15 app1115）．自分で起こした偽物・ほかの物（procs.json の engine）は番号で，
-    本物（serve\\server.py）は stop-strata.ps1 で（-Port を渡す）．止めたら 0"""
+def stop_engine(port, fast=False, save_timeout=None):
+    """エンジンを止める（11/15 app1115 + 0.3.1 P1-9）．自分で起こした偽物・ほかの物（procs.json の engine）は番号で，
+    本物（serve\\server.py）は stop-strata.ps1 で（-Port を渡す）．
+    0.3.1 P1-9: `fast=True`（または `SYNC_FAST_STOP=1`）時は `POST /proxy/save-live?fast=1` を短いタイムアウト（既定 5 秒）で呼び，
+    読み込み中の 120 秒フリーズを防ぐ．通常停止時も既定タイムアウトを 30 秒に抑える（`SYNC_SAVE_LIVE_TIMEOUT` で変更可）．止めたら 0"""
+    fast = bool(fast) or str(os.environ.get("SYNC_FAST_STOP") or "").strip().lower() in ("1", "true", "yes", "on")
+    if save_timeout is None:
+        if fast:
+            save_timeout = 5.0
+        else:
+            try:
+                save_timeout = float(os.environ.get("SYNC_SAVE_LIVE_TIMEOUT") or 30.0)
+            except ValueError:
+                save_timeout = 30.0
     rec = H.procs().get("engine")
     if rec and H.alive("engine") and not rec.get("real"):
         H.stop("engine")
@@ -4567,11 +4825,12 @@ def stop_engine(port):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
         H.stop("engine")
         return r.returncode
-    # 11/15 S2: 入れた先（stop-strata.ps1 が無い）: 会話の中継に途中の会話を残させてから，記録した server.py とその子を番号で止める
+    # 11/15 S2 + 0.3.1 P1-9: 入れた先（stop-strata.ps1 が無い）: 会話の中継に途中の会話を残させてから，記録した server.py とその子を番号で止める
     try:
         pp = H.effective()["proxy_port"]
         if listening(pp):
-            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{pp}/proxy/save-live", data=b"", method="POST"), timeout=150).read()
+            ep = "/proxy/save-live?fast=1" if fast else "/proxy/save-live"
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{pp}{ep}", data=b"", method="POST"), timeout=save_timeout).read()
     except Exception:
         pass
     if not H.alive("engine"):
@@ -5006,16 +5265,21 @@ def main(argv=None):
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--pcie-mode", dest="pcie_mode", default=None, choices=("auto", "dma", "kernel"),
                     help="エンジンの PCIe の受け渡しの方式（この起動だけ．設定 pcie_mode より先．11/22 GitHub Issue #2 の試し）")
+    ap.add_argument("--gpu-device", dest="gpu_device", default=None,
+                    help="使う GPU の指定（auto または cuda:0・hip:0・vulkan:0．この起動だけ．設定 gpu_device より先．0.3.1 P2-5）")
     if CS:
         CS.add_once_args(ap)            # 12/07: --long-context --long-sessions --refusal-reduction --script-guard --script-guard-words --coexist
     ap.add_argument("--stop", action="store_true", help="（前からの名前）エンジンを止める．sync down --engine と同じ")
+    ap.add_argument("--fast", "--force", dest="fast_stop", action="store_true", help="（--stop 時）保存の長い待機をせず素早く停止する（0.3.1 P1-9）")
     a = ap.parse_args(argv)
+    _cli_explicit_engine = (a.engine != ENGINE)
     global PORT, JSON_OUT
     JSON_OUT = a.json
     try:
         s = H.effective({"preset": a.preset, "tail_skip": a.tail_skip, "model": a.model, "ram_max_gib": a.ram_max_gib, "vram_reserve_mib": a.vram_reserve_mib,
                          "context": a.context, "api_port": a.port, "api_host": a.host, "ram_squeeze": a.ram_squeeze,
                          "pcie_mode": a.pcie_mode,   # 11/22: --pcie-mode
+                         "gpu_device": a.gpu_device,   # 0.3.1 P2-5: --gpu-device
                          **({k: getattr(a, k, None) for _, k, _, _ in CS.ONCE} if CS else {})})   # 12/07: この起動だけの切り替え
         H._sync_ctx.cli_kv(s, a.kv_format, H)   # 11/15 係 C: --kv
     except (ValueError, KeyError) as e:
@@ -5055,6 +5319,15 @@ def main(argv=None):
         return done(5, moving=_why, error=sync_move.WHY_TEXT[_why])
     import sync_env      # 11/15 夜: 対応外の PC では起こさずに理由を返す（終了コード 8．アプリの枠の「起動の失敗」に出る）
     ev = sync_env.check()
+    _gd_sel = s.get("gpu_device")
+    if _gd_sel and _gd_sel != "auto" and not sync_env.requested_backend() and not _cli_explicit_engine:
+        ev, _gd_ch, _gd_warn = sync_env.apply_gpu_device(ev, _gd_sel)
+        if _gd_warn:
+            say("  ！" + _gd_warn)
+            result["gpu_device_warning"] = _gd_warn
+        elif _gd_ch:
+            say(f"  設定 gpu_device={_gd_ch['id']}（{_gd_ch['name']}）を使います。")
+            result["gpu_device"] = _gd_ch["id"]
     if not ev["ok"]:
         for it in ev["blockers"]:
             say("この PC では使えません。" + sync_env.text(it, sync_i18n.lang()))
@@ -5076,7 +5349,7 @@ def main(argv=None):
         return done(2)
     os.makedirs(ROOT, exist_ok=True)
     if a.stop:
-        return done(stop_engine(PORT))
+        return done(stop_engine(PORT, fast=bool(getattr(a, "fast_stop", False))))
     if health() and not a.dry:
         say("エンジンはすでに起動しています。")
         # 12/04 エンジン 3（検閲解除の直し 1．管理の GO 17:31）: 使い回すエンジンは前の設定のまま．「拒否を減らす」を変えた後なら，そう言う
@@ -5168,7 +5441,7 @@ def main(argv=None):
     if _ev_bk == "vulkan":
         VULKAN_ENGINE = True
         RADEON_ENGINE = False
-        if not pre.get("gpus") or ev["gpu"].get("vendor") != "nvidia":
+        if not pre.get("gpus") or ev["gpu"].get("vendor") != "nvidia" or ev.get("gpu_device"):
             vg = ev["gpu"].get("vram_gib")
             pre["gpus"] = [vulkan_assumed_gpu(ev)]
             say(f"  Vulkan（{ev['gpu'].get('name')}）の VRAM を {vg if vg else '不明'} GiB として設定します。")
@@ -5283,7 +5556,14 @@ def main(argv=None):
     else:
         for w in why:
             say("  ・" + w)
-    notes = [x for x in pre.get("advice", []) if not x.startswith("Sync-M は") and not x.startswith("ただし")]
+    notes = [
+        x for x in pre.get("advice", [])
+        if not x.startswith("Sync-M は")
+        and not x.startswith("ただし")
+        and "HwSchMode=" not in x
+        and not x.startswith("有効化手順:")
+        and not x.startswith("How to enable:")
+    ]
     for x in notes:
         if not in_gui_window():
             say("  ！" + x)
@@ -5322,7 +5602,12 @@ def main(argv=None):
     # 12/04 エンジン 3（Melc．管理の決め 16:58）: 形の違うモデル（Melc-L＝q4_lite）は，その形のエンジン（engine-<種類>-<形>）で起こす．
     # 入っていない時と，要る共通の部品（一覧の needs）がそろっていない時は起こさない（本家の shape engine と同じく，起動では何も落とさない）．
     # --engine で exe を名指しした時は，その exe のまま（作者の試し）．下の Radeon の照らしは，この exe の置き場で効く
-    _resolved_eng = resolve_engine_for_pick(pick, ev=ev, explicit_engine=(a.engine if a.engine != ENGINE else None))
+    _resolved_eng = resolve_engine_for_pick(
+        pick,
+        ev=ev,
+        explicit_engine=(a.engine if _cli_explicit_engine else None),
+        gpu_device=s.get("gpu_device"),
+    )
     if _resolved_eng.get("backend") == "vulkan":
         VULKAN_ENGINE = True
         RADEON_ENGINE = False
@@ -5444,8 +5729,24 @@ def main(argv=None):
     pick["kv_format"] = s.get("kv_format")   # 11/15 係 C
     pick["pcie_mode"] = s.get("pcie_mode")   # 11/22: 設定 pcie_mode・--pcie-mode（None＝auto．make_config が表 PCIE_MODE_AUTO で決める）
     pick["session_cache_mode"] = s.get("session_cache_mode")   # 12/27: 設定 session_cache_mode・--session-cache-mode（auto 以外は conv_ssd_first が変えない）
+    pick["_hags_mode"] = pre.get("hags_mode")   # 0.3.1 P0-1: pass probed HwSchMode into make_config for CUDA HAGS-off guard
+    pick["gpu_device"] = s.get("gpu_device")   # 0.3.1 P2-5: pass persistent/CLI gpu_device into make_config
+    pick["_explicit_engine"] = _cli_explicit_engine
     prev_ctx = config_context(f"{ROOT}/cfg/auto.json")      # 11/17 G: 前の起動の文脈の長さ（変わったら画面に出す）
-    cfg, log = make_config(pick, a.engine, a.env, s["context"], dry=a.dry, refusal=s.get("refusal_reduction"), extra_cfg=_xcfg)
+    cfg, log = make_config(pick, a.engine, a.env, s["context"], dry=a.dry, refusal=s.get("refusal_reduction"), extra_cfg=_xcfg, gpu_device=s.get("gpu_device"))
+    # 0.3.1 P0-1: Emit clear HAGS OFF warning + Windows Settings enable steps (+ fallback note) on Windows CUDA
+    if pick.get("hags_fallback"):
+        _hf = pick["hags_fallback"]
+        _fb_desc = ", ".join(_hf.get("applied") or []) or None
+        for _hl in wintune.hags_warning_lines(_hf.get("mode"), lang=sync_i18n.lang(), fallback=_fb_desc):
+            say("  ！" + _hl)
+        result["hags_warning"] = _hf
+    elif H.OS.IS_WIN and _ev_bk not in ("hip", "vulkan") and pre.get("hags_mode") is not None and pre.get("hags_mode") != 2:
+        for _hl in wintune.hags_warning_lines(pre.get("hags_mode"), lang=sync_i18n.lang()):
+            say("  ！" + _hl)
+        result["hags_warning"] = {"mode": pre.get("hags_mode"), "applied": []}
+    if pick.get("low_vram_balt_win_note") and not pick.get("hags_fallback"):
+        quiet("  （VRAM 10 GiB 未満の Windows CUDA + Balt v2: WDDM TDR 回避のため E1_W22_MAX_GRAPHS=2 を適用．HAGS オンを推奨．推論中に CUDA error 702 が出る場合は --graphs 0 や Melc v2 をお試しください）")
     if pick.get("dmtp5_missing"):     # 12/27
         why.append("下書きの部品（DMTP-5）が無いので、標準の下書きで起動します。")
     if pick.get("conv_tier") == "ssd":     # 12/27
@@ -5482,6 +5783,20 @@ def main(argv=None):
     step_mark(3)
     say_n(3, f"{pick['name']} を読み込んでいます（30 秒〜2 分）…")
     fake = bool(os.environ.get("SYNC_ENGINE_CMD"))
+    # 0.3.1 P1-10: Tell session-proxy that launcher startup (engine boot + warm + warm_head) is in progress so
+    # pending held user requests stay paused until startup completes (harmless no-op on older proxies; always released).
+    _startup_gate = {"on": False, "pp": s["proxy_port"]}
+
+    def _release_startup_gate():
+        if _startup_gate["on"]:
+            _startup_gate["on"] = False
+            _proxy_json(_startup_gate["pp"], "/proxy/startup-end", method="POST", body=b"", timeout=3.0)
+
+    if gui and not fake and listening(s["proxy_port"]):
+        if _proxy_json(s["proxy_port"], "/proxy/startup-begin", method="POST", body=b"", timeout=3.0) is not None:
+            _startup_gate["on"] = True
+            import atexit
+            atexit.register(_release_startup_gate)
     # 11/17 F: 起動に失敗した（または席が極端に少ない遅い起動になった）ら，VRAM が空くのを待ち，設定を少しずつ緩めてやり直す（上限 START_ATTEMPTS 回）．
     # 緩めるのは VRAM の予約と RAM の枠だけ．文脈の長さ・K/V の形式は緩めない（本人の決まり）．モデルは替えない（使う人に聞いてから）
     cur = dict(pick)
@@ -5626,6 +5941,7 @@ def main(argv=None):
         _vw = rec.get("vram_warning")      # 11/22 レビュー B1: warn で続けて起きなかったときは，VRAM を持つアプリをもう一度知らせる
         if _vw:
             say("  ！" + _vw["msg"] + "そのアプリを閉じてから、もう一度起動してください。")
+        _release_startup_gate()
         return done(5, error="エンジンが起きませんでした" + ("。" + _stop["say"].rstrip("。") if _stop else "")
                     + ("。" + _vw["msg"] + "そのアプリを閉じてから、もう一度起動してください。" if _vw else ""), stop=_stop,
                     log=log, pick=picked, suggest_model=smaller[0]["id"] if smaller else None)   # 軽いモデルは聞いてから（替えない）
@@ -5645,8 +5961,10 @@ def main(argv=None):
             if pr is not None and pr < 300:
                 break
         start = os.path.getsize(log)
-        warm(pick["R"], key, pick)
-        warm(pick["R"], key, pick)
+        _wpp = s["proxy_port"] if gui else None
+        _w1 = warm(pick["R"], key, pick, proxy_port=_wpp)
+        if _w1:
+            warm(pick["R"], key, pick, proxy_port=_wpp)
         d = wintune.diagnose(log, start)
         quiet("  " + (d.get("findings") or [d.get("error", "")])[0])
         # 11/27（4）: 混在 CPU の印と，この起動の腕の温めの測り（decode の tok/s・短い頼みの読みの tok/s）
@@ -5670,11 +5988,14 @@ def main(argv=None):
             say("  ！" + _stop["say"])
             quiet("  （" + _stop["code"] + ": " + _stop["detail"] + "）")
             rec["stop"] = result["stop"] = _stop
-        wh = warm_head(s, key, pick) if gui else (False, "api-only")     # 11/18 W11: dsh の頭での温め（裏．上の 2 回は落ち着くのを待つ役目のまま）
+        wh = warm_head(s, key, pick) if (gui and _w1) else (False, "api-only" if not gui else "warm-skipped")     # 11/18 W11 + 0.3.1 P1-10
         if wh[0]:
             quiet("  最初の会話に備えて，dsh の指示文を裏で読み込んでいます．")
+        _release_startup_gate()
         rec.update(after={"page_reads_s": pr, "avail_mib": av, "diagnose": d, "warm_head": wh[1]})
         json.dump(rec, open(f"{ROOT}/last.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    else:
+        _release_startup_gate()
     step_mark(5)
     for line in api_info(s["api_host"], PORT, bool(key)):
         quiet(line)

@@ -44,6 +44,12 @@ THRESHOLD_RATIO = 0.9
 # 11/27 11:1x 本人の決定: 0.2.0 の既定は full（直した指示．本文が無いときは同じ形で 1 回 → region で 1 回のやり直し．部品の側）．
 COMPACTION_PLUGIN = "dsh-compaction-sync"
 COMPACTION_REPLAY = "full"
+# 2027-01-01 v0.3.1 (P1-7 & P1-8): Disable cloud-API-oriented preset plugins that destroy local KV caches:
+#  - tool-result-pruner: in-place replacement of past tool results invalidates prefix KV (800K-tok full reread)
+#    and skips LLM compaction when pruned count dips just below threshold.
+#  - tool-subagent-fork: clones full ~300K-tok parent history into parallel forks causing permanent cache thrashing;
+#    keep clean lightweight `subagent` (provider: spawn) as the single delegation path.
+DISABLED_PRESET_ENTRIES = ("tool-result-pruner", "tool-subagent-fork")
 KV_WARN = re.compile(r"WARNING: past (\d+) cells the K/V needs more VRAM than the cache can give")
 
 
@@ -375,14 +381,61 @@ def _fix_compaction(lines, n, plugin=None, replay=COMPACTION_REPLAY):
     return count
 
 
+def _disable_entries(lines, ids=DISABLED_PRESET_ENTRIES):
+    """0.3.1 (P1-7 & P1-8): Mark matching nested preset entries (e.g. tool-result-pruner, tool-subagent-fork)
+    as `disabled: true` in place. Returns count of entries disabled."""
+    wanted = set(ids or ())
+    if not wanted:
+        return 0
+    count, i = 0, 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)- id:\s*(['\"]?)([^'\"\s#]+)\2\s*$", lines[i])
+        if not m or m.group(3) not in wanted:
+            i += 1
+            continue
+        ind = len(m.group(1))
+        sp = " " * (ind + 2)
+        j = i + 1
+        keep = []
+        while j < len(lines) and (not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip()) > ind):
+            keep.append(lines[j])
+            j += 1
+        body = []
+        set_disabled = False
+        for x in keep:
+            d = len(x) - len(x.lstrip())
+            if x.strip() and d == ind + 2 and re.match(r"^disabled\s*:", x.strip()):
+                body.append(f"{sp}disabled: true")
+                set_disabled = True
+            else:
+                body.append(x)
+        if not set_disabled:
+            # Insert right after `name:` if present, else at top of entry body
+            pos = 0
+            for idx, x in enumerate(body):
+                d = len(x) - len(x.lstrip())
+                if x.strip() and d == ind + 2 and x.strip().startswith("name:"):
+                    pos = idx + 1
+                    break
+            body.insert(pos, f"{sp}disabled: true")
+        lines[i + 1:j] = body
+        i += 1 + len(body)
+        count += 1
+    return count
+
+
 def build_overlay(dump_text, ctx, plugin=None, replay=COMPACTION_REPLAY):
     n = dsh_numbers(ctx)
     blocks = []
+    disabled_total = 0
     for eid, lines in _top_entries(dump_text):
         if not eid.startswith("preset-"):
             continue
         lines = list(lines)
-        if _fix_compaction(lines, n, plugin, replay):
+        c_fix = _fix_compaction(lines, n, plugin, replay)
+        c_dis = _disable_entries(lines, DISABLED_PRESET_ENTRIES)
+        disabled_total += c_dis
+        if c_fix or c_dis:
             blocks.append("\n".join(lines))
     if not blocks:
         return None
@@ -390,20 +443,26 @@ def build_overlay(dump_text, ctx, plugin=None, replay=COMPACTION_REPLAY):
             f"# dsh の --dump-config の preset-* の塊を写し，compaction-basic の config だけ替えた物（手で直さない．次の起動で作り直す）．\n")
     if plugin:
         head += f"# 11/27: 要約の部品は {COMPACTION_PLUGIN}（要約の依頼に会話と同じ思考の強さ．replay: {replay}）．\n"
+    if disabled_total:
+        head += f"# 0.3.1 (P1-7/P1-8): ローカル KV キャッシュ保護のため {', '.join(DISABLED_PRESET_ENTRIES)} を disabled: true に固定．\n"
     return head + "\n".join(blocks) + "\n"
 
 
 def compaction_plugin():
-    """11/27: 配布物の dsh の plugins/ にある dsh-compaction-sync の index.js を file:// の URL で．無ければ None（dsh の元の要約のまま）．
-    道のりのまま（F:/…）だと，preset の中の行を読む cordis-plugin-loader は素の import() で読むので，Windows では「f: という scheme は
-    扱えない」（ERR_UNSUPPORTED_ESM_URL_SCHEME）で読めず，その preset の会話が作れなくなる（agent-preset/invalid … never started．11/27 の確かめ）"""
+    """11/27 + 0.3.1: app/pack/plugins/（優先・小さい差分更新用）または app/dsh/plugins/ の dsh-compaction-sync/index.js を file:// URL で．
+    無ければ None（dsh の元の要約のまま）．道のりのまま（F:/…）だと Windows の ESM import() で ERR_UNSUPPORTED_ESM_URL_SCHEME になる"""
     try:
         import pathlib
         import sync_home as H
-        p = os.path.join(H.DSH_ROOT, "plugins", COMPACTION_PLUGIN, "index.js")
+        for p in (
+            os.path.join(H.APP, "pack", "plugins", COMPACTION_PLUGIN, "index.js"),
+            os.path.join(H.DSH_ROOT, "plugins", COMPACTION_PLUGIN, "index.js"),
+        ):
+            if os.path.isfile(p):
+                return pathlib.Path(os.path.abspath(p)).as_uri()
     except Exception:
         return None
-    return pathlib.Path(os.path.abspath(p)).as_uri() if os.path.isfile(p) else None
+    return None
 
 
 def plugin_loads(node, uri, env, timeout=60):

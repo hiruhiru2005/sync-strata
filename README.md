@@ -8,7 +8,7 @@ Sync-Strata runs **Mistral-5-Nano (95B MoE)**, **Qwen3.8-Flash-Next (~128B MoE)*
 The engine is a fork of [Strata](https://github.com/Niko1221/Strata). In v0.3.0, the quantization format and engine have been upgraded to **FITQ v2.0.0**, offering **3 families × 4 sizes (12 models total)**: **Balt v2** (`Mistral-5-Nano`), **Sync v2** (`Qwen3.8-Flash-Next`), and **Melc v2** (`Qwen4-35B-A3B`).
 A chat app ([dsh](https://www.npmjs.com/package/@deepseek-ai/dsh)) comes with the engine, and you can use it from the desktop app, your phone, the command line, or an OpenAI-compatible API.
 
-> **v0.3.0 platform status**: Supports Windows and Linux across **NVIDIA CUDA 13** (RTX 30/40/50 series), **AMD Radeon HIP** (RDNA 2/3/4 with 7-arch `-generic` native support, verified on RX 9060 XT / R9700 with zero `HSA_OVERRIDE_GFX_VERSION`), and portable **Vulkan** (discrete GPUs + Intel Xe-LPG / AMD Radeon 680M iGPUs). FITQ v2.0.0 model packs require Sync-Strata 0.3.0+ and are not compatible with upstream Strata or llama.cpp.
+> **v0.3.1 platform status**: Supports Windows and Linux across **NVIDIA CUDA 13** (RTX 30/40/50 series, `sm_80+`), **AMD Radeon HIP** (RDNA 2/3/4 with 7-arch `-generic` native support, verified on RX 9060 XT / R9700 with zero `HSA_OVERRIDE_GFX_VERSION`), and portable **Vulkan** (discrete NVIDIA/AMD/Intel GPUs including RTX 20 / GTX 16 across all 3 families **Balt v2**, **Sync v2**, and **Melc v2**, plus Intel Xe-LPG / AMD Radeon 680M iGPUs). FITQ v2.0.0 model packs require Sync-Strata 0.3.0+ and are not compatible with upstream Strata or llama.cpp.
 
 ## Requirements
 
@@ -28,15 +28,16 @@ Setup probes your GPU and downloads only the matching engine (Windows and Linux)
 
 | GPU | Backend | Status |
 |---|---|---|
-| NVIDIA RTX 30, 40 and 50 series | CUDA 13 | Supported (verified on real RTX 3080 12 GB, RTX 3060 Ti 8 GB, and RTX 5090) |
-| NVIDIA RTX 20 and GTX 16 series | CUDA 13 | Expected to work (not checked on real hardware) |
+| NVIDIA RTX 30, 40 and 50 series (`sm_80+`) | CUDA 13 (official binary) | Supported (verified on real RTX 3080 12 GB, RTX 3060 Ti 8 GB, and RTX 5090; NVIDIA Vulkan is also supported across **Balt v2**, **Sync v2**, and **Melc v2**) |
+| NVIDIA RTX 20 and GTX 16 series (`sm_75`) | Vulkan (official binary) | Supported via Vulkan across all 3 families (**Balt v2**, **Sync v2**, **Melc v2**; Vision not supported on Vulkan). The official CUDA 13 binary requires `sm_80+` — local `-DCMAKE_CUDA_ARCHITECTURES=75` builds from [sync-strata-engine](https://github.com/hiruhiru2005/sync-strata-engine) or staying on `v0.2.1` are also possible |
 | NVIDIA GTX 10 series, Tesla P100, V100, Titan V | CUDA 12 | Experimental (not checked on real hardware) |
 | AMD Radeon RX 6000 / 7000 / 9000 series & R9700 (discrete) | HIP (7-arch `-generic`) | Supported (verified natively on Linux R9700 32 GB `gfx1201` and RX 9060 XT 16 GB `gfx1200` with zero `HSA_OVERRIDE`; Windows HIP builds included) |
 | AMD Ryzen AI Max integrated Radeon (Strix Halo: 8060S, etc.) | HIP (UMA-aware) | Supported (includes UMA memory de-duplication and dedicated launch guards) |
 | Intel Arc / Intel iGPU (Xe-LPG, etc.) & AMD APU (Radeon 680M, etc.) | Vulkan (Option A / C1) | Supported (verified on real Intel Core Ultra 7 155U Xe-LPG & Ryzen 7 7735U 680M APU; Vision not supported on Vulkan) |
 | NVIDIA Maxwell or older (GTX 900 and earlier), CPUs without AVX2 | — | Not supported |
 
-- Only one GPU is used even when multiple GPUs are present. Discrete supported GPUs are prioritized (`NVIDIA → AMD HIP → Vulkan`), including systems with both a Ryzen iGPU and a discrete Radeon.
+- **NVIDIA Vulkan across all 3 families**: Official Vulkan binaries support **Balt v2**, **Sync v2**, and **Melc v2** on NVIDIA GPUs (including RTX 20 / GTX 16 `sm_75` where the prebuilt CUDA 13 binary requires `sm_80+`), as well as AMD and Intel GPUs (Vision is not supported on Vulkan).
+- Only one GPU is used even when multiple GPUs are present. By default, discrete supported GPUs are prioritized (`NVIDIA → AMD HIP → Vulkan`), including systems with both a Ryzen iGPU and a discrete Radeon; starting in v0.3.1 you can also pick a specific GPU manually in Settings.
 - Macs are not supported.
 - On headless machines (e.g. over SSH), start with `sync up --no-gui` (`./sync.sh up --no-gui` on Linux).
 
@@ -45,8 +46,10 @@ Setup probes your GPU and downloads only the matching engine (Windows and Linux)
 ### Windows
 
 1. Download `SyncStrata-<version>.zip` from [Releases](https://github.com/hiruhiru2005/sync-strata/releases) and unzip it (verified even in non-ASCII paths, though a shorter path is recommended).
-2. Double-click `setup.cmd` inside. It installs only what is missing, so re-running it is safe.
+2. Double-click `setup.cmd` inside. It installs only what is missing (so re-running it is safe) and registers the launcher directory in your user `PATH` automatically (`v0.3.1+`).
 3. Open **Sync-Strata** on the desktop. First launch recommends the best model for your RAM and VRAM (downloaded from Hugging Face).
+
+> **CLI `sync` troubleshooting (Windows)**: Because `setup.cmd` updates your user `PATH` (`v0.3.1+`), if `sync` is not recognized in an already-open terminal, close and reopen Command Prompt / PowerShell, or run `"%LOCALAPPDATA%\Programs\SyncStrata\app\launcher\sync.cmd"` directly.
 
 ### Linux
 

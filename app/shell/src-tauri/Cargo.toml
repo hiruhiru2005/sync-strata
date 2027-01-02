@@ -1,7 +1,7 @@
 # Sync-Strata のアプリの枠（11/15 係 T）．本家 Strata の apps/desktop/src-tauri を写して，窓・常駐・1 つだけ起動・インストーラーだけに削った物．
 [package]
 name = "sync-strata"
-version = "0.1.0"
+version = "0.3.1"
 description = "Sync-Strata（ローカル LLM）のアプリの枠"
 edition = "2021"
 rust-version = "1.77"

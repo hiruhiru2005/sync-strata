@@ -8,7 +8,7 @@ Sync-Strata は、**Mistral-5-Nano（95B の MoE）**・**Qwen3.8-Flash-Next（~
 エンジンは [Strata](https://github.com/Niko1221/Strata) のフォークです。v0.3.0 では量子化とエンジンを **FITQ v2.0.0** へ刷新し、**Balt v2**（Mistral-5-Nano）・**Sync v2**（Qwen3.8-Flash-Next）・**Melc v2**（Qwen4-35B-A3B）の **3 系統 × 4 サイズ（S / M / L / XL、計 12 モデル）** を用意しています。
 会話の画面（[dsh](https://www.npmjs.com/package/@deepseek-ai/dsh)）とエンジンが同梱されていて、GUI・スマホ・CLI・OpenAI 互換の API から使えます。
 
-> **v0.3.0 の対応状況**: Windows と Linux に対応し、**NVIDIA CUDA 13**（RTX 30 / 40 / 50 系）・**AMD Radeon HIP**（RDNA 2 / 3 / 4、7 ターゲット `-generic` 構成で RX 9060 XT / R9700 等もネイティブ起動）・**Vulkan**（単体 GPU および Intel Xe-LPG / AMD Radeon 680M などの内蔵 GPU）に対応しています。FITQ v2.0.0 のモデルパックは Sync-Strata 0.3.0 以降専用で、本家 Strata や llama.cpp とは互換がありません。
+> **v0.3.1 の対応状況**: Windows と Linux に対応し、**NVIDIA CUDA 13**（RTX 30 / 40 / 50 系、`sm_80+`）・**AMD Radeon HIP**（RDNA 2 / 3 / 4、7 ターゲット `-generic` 構成で RX 9060 XT / R9700 等もネイティブ起動）・**Vulkan**（RTX 20 / GTX 16 を含む NVIDIA / AMD / Intel 単体 GPU で **Balt v2**・**Sync v2**・**Melc v2** の全 3 系統に対応、さらに Intel Xe-LPG / AMD Radeon 680M などの内蔵 GPU にも対応）を利用できます。FITQ v2.0.0 のモデルパックは Sync-Strata 0.3.0 以降専用で、本家 Strata や llama.cpp とは互換がありません。
 
 ## 動作環境
 
@@ -28,15 +28,16 @@ setup が PC の GPU を調べて、合うエンジンだけをダウンロー�
 
 | GPU | バックエンド | 状態 |
 |---|---|---|
-| NVIDIA RTX 30 系・40 系・50 系 | CUDA 13 | 対応（RTX 3080 12 GB・RTX 3060 Ti 8 GB・RTX 5090 で実機確認済） |
-| NVIDIA RTX 20 系・GTX 16 系 | CUDA 13 | 動く見込み（実機では未確認） |
+| NVIDIA RTX 30 系・40 系・50 系（`sm_80+`） | CUDA 13（公式バイナリ） | 対応（RTX 3080 12 GB・RTX 3060 Ti 8 GB・RTX 5090 で実機確認済。NVIDIA Vulkan でも **Balt v2**・**Sync v2**・**Melc v2** の全 3 系統に対応） |
+| NVIDIA RTX 20 系・GTX 16 系（`sm_75`） | Vulkan（公式バイナリ） | Vulkan 経由で全 3 系統（**Balt v2**・**Sync v2**・**Melc v2**）に対応（Vulkan 環境は Vision 非対応）。公式 CUDA 13 バイナリは `sm_80+` 必須のため、CUDA で試す場合は [sync-strata-engine](https://github.com/hiruhiru2005/sync-strata-engine) から `-DCMAKE_CUDA_ARCHITECTURES=75` でローカルビルドするか `v0.2.1` をご利用ください |
 | NVIDIA GTX 10 系・Tesla P100・V100・Titan V | CUDA 12 | 試験的な機能（実機では未確認） |
 | AMD Radeon RX 6000 / 7000 / 9000 系・R9700（単体 GPU） | HIP（7 ターゲット `-generic`） | 対応（Linux で R9700 32 GB `gfx1201`・RX 9060 XT 16 GB `gfx1200` を `HSA_OVERRIDE` なしで実機確認済。Windows 版は HIP エンジン提供） |
 | AMD Ryzen AI Max 内蔵 Radeon（Strix Halo: 8060S 等） | HIP（UMA 対応） | 対応（UMA メモリ二重計上防止・専用設定を統合） |
 | Intel Arc / Intel 内蔵 GPU（Xe-LPG 等）・AMD 内蔵 GPU（Radeon 680M 等） | Vulkan（Option A / C1） | 対応（Intel Core Ultra 7 155U Xe-LPG・Ryzen 7 7735U 680M APU で実機確認済。Vulkan 環境は Vision 非対応） |
 | NVIDIA Maxwell 以前（GTX 900 系以前）・AVX2 が無い CPU | — | 非対応 |
 
-- GPU が何枚あっても、使うのは 1 枚だけです。対応する単体 GPU（NVIDIA → AMD HIP → Vulkan）を優先し、Ryzen iGPU と単体 Radeon が混在する環境でも単体 GPU を自動選択します。
+- **NVIDIA Vulkan の全 3 系統対応**: 公式の Vulkan バイナリは、NVIDIA GPU（公式 CUDA 13 バイナリが `sm_80+` 必須となる RTX 20 / GTX 16 `sm_75` を含む）および AMD / Intel GPU のいずれでも **Balt v2**・**Sync v2**・**Melc v2** の全 3 系統に対応しています（Vulkan 環境は Vision 非対応）。
+- GPU が何枚あっても、使うのは 1 枚だけです。既定では対応する単体 GPU（NVIDIA → AMD HIP → Vulkan）を優先し、Ryzen iGPU と単体 Radeon が混在する環境でも単体 GPU を自動選択します（v0.3.1 以降は設定画面から利用する GPU を手動選択することもできます）。
 - Mac には対応していません。
 - 画面の無い PC（SSH でつなぐサーバーなど）は、`sync up --no-gui`（Linux は `./sync.sh up --no-gui`）で起動します。ウィンドウは開かず、エンジンと dsh だけを起動します。
 
@@ -45,8 +46,10 @@ setup が PC の GPU を調べて、合うエンジンだけをダウンロー�
 ### Windows
 
 1. [Releases](https://github.com/hiruhiru2005/sync-strata/releases) から `SyncStrata-<版>.zip` をダウンロードして展開します（日本語を含むパスでも動作を確認していますが、短めのパスを推奨します）。
-2. 中の `setup.cmd` をダブルクリックします。足りないコンポーネントだけをインストールするので、何度実行しても同じ結果になります。
+2. 中の `setup.cmd` をダブルクリックします。足りないコンポーネントだけをインストールするので何度実行しても安全で、v0.3.1 以降はランチャーのフォルダをユーザー環境変数 `PATH` へ自動登録します。
 3. デスクトップの **Sync-Strata** を開きます。最初は PC の RAM・VRAM に合わせたおすすめモデルの案内が出ます（Hugging Face からダウンロードします）。
+
+> **Windows で `sync` コマンドが見つからない場合**: v0.3.1 の `setup.cmd` はユーザー `PATH` を自動登録しますが、実行前から開いていたコマンドプロンプトや PowerShell には即時には反映されません。新しい端末を開き直すか、`"%LOCALAPPDATA%\Programs\SyncStrata\app\launcher\sync.cmd"` を直接実行してください。
 
 ### Linux
 

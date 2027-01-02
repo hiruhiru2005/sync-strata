@@ -172,10 +172,11 @@ GUI = {
     "script_guard": "（新）setup.js「言語混在防止」",
     "script_guard_words": "（新）setup.js「英単語の混ざりも抑える」",
     "new_session_effort": "（12/09 直し 2）composer.js のモデルの選び・エフォートの選び（最後に選んだエフォートを画面が書く．設定の画面には出ない）",
+    "gpu_device": "setup.js「GPU の選択」（gpu_choices）",
 }
 UP_FLAG = {   # the flags sync_launch.main has today (12/07 app-1115) and the new ones (ONCE)
     "model": "--model", "tail_skip": "--tail-skip（--preset は別名）", "ram_max_gib": "--ram-max-gib", "vram_reserve_mib": "--vram-reserve-mib",
-    "ram_squeeze": "--ram-squeeze", "context": "--context", "kv_format": "--kv",
+    "ram_squeeze": "--ram-squeeze", "context": "--context", "kv_format": "--kv", "gpu_device": "--gpu-device",
     **{key: flag for flag, key, _, _ in ONCE},
 }
 NO_UP = {     # settings with no one-start flag, and why
